@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Graphite Orbit" Manufacturer="Graphite Orbit"
+           Version="$(var.ProductVersion)" Scope="perMachine"
+           UpgradeCode="E54C39D1-7BF4-4988-A835-C75FF293D410">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="此计算机上已安装更新版本的 Graphite Orbit。" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="OrbitIcon.ico" SourceFile="!(bindpath.payload)\app_icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OrbitIcon.ico" />
+
+    <WixVariable Id="WixUIBannerBmp" Value="!(bindpath.installer)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="!(bindpath.installer)\dialog.bmp" />
+
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="CMDLINE_INSTALLFOLDER" Secure="yes" />
+    <SetProperty Id="CMDLINE_INSTALLFOLDER" Value="[INSTALLFOLDER]" Sequence="both"
+                 Before="AppSearch" Condition="INSTALLFOLDER" />
+    <Property Id="SAVED_INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindSavedInstallFolder" Root="HKLM"
+                      Key="Software\Graphite Orbit" Name="InstallDir"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <SetDirectory Id="INSTALLFOLDER" Value="[SAVED_INSTALLFOLDER]" Sequence="both"
+                  Condition="SAVED_INSTALLFOLDER AND NOT CMDLINE_INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Graphite Orbit" />
+    </StandardDirectory>
+
+    <UI>
+      <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+    </UI>
+
+    <Feature Id="GraphiteOrbit" Title="Graphite Orbit">
+      <ComponentGroupRef Id="ApplicationFiles" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <Component>
+        <File Id="OrbitExecutable" Source="!(bindpath.payload)\graphite_orbit.exe" KeyPath="yes">
+          <Shortcut Id="OrbitStartMenu" Directory="ProgramMenuFolder"
+                    Name="Graphite Orbit" Advertise="yes"
+                    Icon="OrbitIcon.ico" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Component>
+        <File Id="OrbitRustDll" Source="!(bindpath.payload)\orbit_ffi.dll" />
+      </Component>
+      <Component>
+        <RegistryValue Root="HKLM" Key="Software\Graphite Orbit"
+                       Name="InstallDir" Type="string"
+                       Value="[INSTALLFOLDER]" KeyPath="yes" />
+      </Component>
+      <Files Include="!(bindpath.payload)\**">
+        <Exclude Files="!(bindpath.payload)\graphite_orbit.exe" />
+        <Exclude Files="!(bindpath.payload)\orbit_ffi.dll" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

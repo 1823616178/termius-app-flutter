@@ -1,0 +1,883 @@
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+
+import '../theme/flutter_material.dart';
+import '../models/typography_preferences.dart';
+import '../state/workbench_controller.dart';
+import '../theme/orbit_fonts.dart';
+import '../theme/orbit_theme.dart';
+import '../utils/platform_file_io.dart';
+import 'orbit_ui.dart';
+
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key, required this.controller});
+
+  final WorkbenchController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final p = controller.preferences;
+    final s = controller.strings;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 640;
+
+        return Container(
+          color: c.appBg,
+          padding: EdgeInsets.all(compact ? 14 : 24),
+          child: SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 780),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t('settings.title'),
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 18),
+                  _SectionCard(
+                    title: s.t('typography.panel'),
+                    children: _panelTypography(context),
+                  ),
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: s.t('settings.terminal'),
+                    children: [
+                      _RowSetting(
+                        label: '终端配色方案',
+                        trailing: OrbitDropdown<String>(
+                          value: p.terminalTheme,
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'orbit-vivid',
+                              child: Text('Orbit Vivid（默认）'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'obsidian-gold',
+                              child: Text('黑曜鎏金 Obsidian Gold'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'jade-ink',
+                              child: Text('青玉玄墨 Jade Ink'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'nord-slate',
+                              child: Text('北欧石板 Nord Slate'),
+                            ),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              controller.updatePreferences(
+                                p.copyWith(terminalTheme: v),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                      _RowSetting(
+                        label: s.t('settings.terminalGpuRendering'),
+                        description: s.t('settings.terminalGpuRenderingHint'),
+                        trailing: Switch(
+                          value: p.terminalGpuRendering,
+                          onChanged: (value) => controller.updatePreferences(
+                            controller.preferences.copyWith(terminalGpuRendering: value),
+                          ),
+                        ),
+                      ),
+                      ..._terminalTypography(context),
+                      _RowSetting(
+                        label: '终端刷新率上限',
+                        trailing: OrbitDropdown<int>(
+                          value: p.terminalFrameRate,
+                          items: const [
+                            DropdownMenuItem(value: 30, child: Text('30 FPS')),
+                            DropdownMenuItem(value: 60, child: Text('60 FPS')),
+                            DropdownMenuItem(value: 90, child: Text('90 FPS')),
+                            DropdownMenuItem(value: 120, child: Text('120 FPS')),
+                            DropdownMenuItem(value: 144, child: Text('144 FPS')),
+                            DropdownMenuItem(value: 240, child: Text('240 FPS')),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              controller.updatePreferences(
+                                p.copyWith(terminalFrameRate: v),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                      _RowSetting(
+                        label: '选中终端文字自动复制到剪贴板',
+                        trailing: Switch(
+                          value: p.copyOnSelect,
+                          onChanged: (v) => controller.updatePreferences(
+                            p.copyWith(copyOnSelect: v),
+                          ),
+                        ),
+                      ),
+                      _RowSetting(
+                        label: '高对比度主题',
+                        trailing: Switch(
+                          value: p.highContrast,
+                          onChanged: (v) => controller.updatePreferences(
+                            p.copyWith(highContrast: v),
+                          ),
+                        ),
+                      ),
+                      _RowSetting(
+                        label: '界面语言',
+                        trailing: OrbitDropdown<String>(
+                          value: p.locale,
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'zh-CN',
+                              child: Text('简体中文'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'en-US',
+                              child: Text('English'),
+                            ),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              controller.updatePreferences(
+                                p.copyWith(locale: v),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: s.t('settings.sftp'),
+                    children: [
+                      _RowSetting(
+                        label: '默认显示隐藏文件（以 . 开头）',
+                        trailing: Switch(
+                          value: p.sftpShowHidden,
+                          onChanged: (v) => controller.updatePreferences(
+                            p.copyWith(sftpShowHidden: v),
+                          ),
+                        ),
+                      ),
+                      _RowSetting(
+                        label: s.t('settings.sftpPreserveMtime'),
+                        trailing: Switch(
+                          value: p.sftpPreserveMtime,
+                          onChanged: (v) => controller.updatePreferences(
+                            p.copyWith(sftpPreserveMtime: v),
+                          ),
+                        ),
+                      ),
+                      _RowSetting(
+                        label: s.t('settings.sftpConcurrency'),
+                        trailing: OrbitDropdown<int>(
+                          value: const {1, 2, 4, 6, 8, 12}.contains(p.sftpConcurrency)
+                              ? p.sftpConcurrency
+                              : 4,
+                          items: const [
+                            DropdownMenuItem(value: 1, child: Text('1 路 (串行)')),
+                            DropdownMenuItem(value: 2, child: Text('2 路并发')),
+                            DropdownMenuItem(value: 4, child: Text('4 路并发（推荐）')),
+                            DropdownMenuItem(value: 6, child: Text('6 路并发')),
+                            DropdownMenuItem(value: 8, child: Text('8 路并发')),
+                            DropdownMenuItem(value: 12, child: Text('12 路并发')),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              controller.updatePreferences(
+                                p.copyWith(sftpConcurrency: v),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                      _RowSetting(
+                        label: '全局传输限速（0 = 不限速，支持传输中实时生效）',
+                        trailing: OrbitDropdown<int>(
+                          value: const {
+                            0,
+                            1024 * 1024,
+                            5 * 1024 * 1024,
+                            20 * 1024 * 1024,
+                            50 * 1024 * 1024,
+                            100 * 1024 * 1024,
+                          }.contains(p.sftpSpeedLimitBps)
+                              ? p.sftpSpeedLimitBps
+                              : 0,
+                          items: const [
+                            DropdownMenuItem(value: 0, child: Text('不限速')),
+                            DropdownMenuItem(
+                              value: 1024 * 1024,
+                              child: Text('1 MB/s'),
+                            ),
+                            DropdownMenuItem(
+                              value: 5 * 1024 * 1024,
+                              child: Text('5 MB/s'),
+                            ),
+                            DropdownMenuItem(
+                              value: 20 * 1024 * 1024,
+                              child: Text('20 MB/s'),
+                            ),
+                            DropdownMenuItem(
+                              value: 50 * 1024 * 1024,
+                              child: Text('50 MB/s'),
+                            ),
+                            DropdownMenuItem(
+                              value: 100 * 1024 * 1024,
+                              child: Text('100 MB/s'),
+                            ),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              controller.updatePreferences(
+                                p.copyWith(sftpSpeedLimitBps: v),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (isDesktopPlatform) ...[
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: s.t('settings.tray'),
+                      children: [
+                        _RowSetting(
+                          label: '最小化时隐藏到系统托盘（后台零积压静默运行）',
+                          trailing: Switch(
+                            value: p.tray.minimizeToTray,
+                            onChanged: (v) => controller.updatePreferences(
+                              p.copyWith(
+                                tray: p.tray.copyWith(minimizeToTray: v),
+                              ),
+                            ),
+                          ),
+                        ),
+                        _RowSetting(
+                          label: '点击标题栏关闭按钮行为',
+                          trailing: OrbitDropdown<String>(
+                            value: p.tray.closeAction,
+                            items: const [
+                              DropdownMenuItem(
+                                value: 'quit',
+                                child: Text('直接退出应用'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'tray',
+                                child: Text('最小化到后台托盘'),
+                              ),
+                              DropdownMenuItem(
+                                value: 'minimize',
+                                child: Text('最小化到任务栏'),
+                              ),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) {
+                                controller.updatePreferences(
+                                  p.copyWith(
+                                    tray: p.tray.copyWith(closeAction: v),
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    _SectionCard(
+                      title: s.t('settings.migration'),
+                      children: [
+                        _RowSetting(
+                          label: controller.legacyDbDetected
+                              ? '检测到旧版 Electron 数据库（orbit.sqlite），可无损导入主机与分组'
+                              : '未自动检测到默认路径下的旧版数据库',
+                          trailing: ElevatedButton.icon(
+                            onPressed: controller.legacyDbDetected
+                                ? controller.importLegacyDb
+                                : null,
+                            icon: const Icon(LucideIcons.download, size: 14),
+                            label: Text(s.t('settings.importNow')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  List<Widget> _panelTypography(BuildContext context) {
+    final c = context.orbit;
+    final p = controller.preferences.panelTypography;
+    final t = controller.strings.t;
+    void save(PanelTypography value) => controller.updatePreferences(
+      controller.preferences.copyWith(panelTypography: value),
+    );
+    return [
+      _fontSetting(
+        context,
+        t('typography.bodyFont'),
+        p.body,
+        FontRole.panel,
+        (v) => save(p.copyWith(body: v)),
+      ),
+      _fontSetting(
+        context,
+        t('typography.headingFont'),
+        p.heading,
+        FontRole.display,
+        (v) => save(p.copyWith(heading: v)),
+      ),
+      _TypographySlider(
+        t('typography.size'),
+        p.size,
+        11,
+        20,
+        18,
+        (v) => save(p.copyWith(size: v)),
+        unit: ' px',
+      ),
+      _TypographySlider(
+        t('typography.lineHeight'),
+        p.lineHeight,
+        1.15,
+        1.9,
+        15,
+        (v) => save(p.copyWith(lineHeight: v)),
+      ),
+      _TypographySlider(
+        t('typography.spacing'),
+        p.letterSpacing,
+        -0.5,
+        3,
+        35,
+        (v) => save(p.copyWith(letterSpacing: v)),
+        unit: ' px',
+      ),
+      _choice(
+        t('typography.weight'),
+        p.weight,
+        PanelTypography.weights,
+        (v) => save(p.copyWith(weight: v)),
+      ),
+      _toggle(
+        t('typography.panelCopy'),
+        p.copyOnSelect,
+        (v) => save(p.copyWith(copyOnSelect: v)),
+      ),
+      _toggle(
+        t('typography.customColors'),
+        p.colorsEnabled,
+        (v) => save(p.copyWith(colorsEnabled: v)),
+      ),
+      if (p.colorsEnabled)
+        ..._colorSettings(
+          context,
+          p.colors,
+          (v) => save(p.copyWith(colors: v)),
+        ),
+      Container(
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: c.appBg,
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(color: c.borderSubtle),
+        ),
+        child: Text.rich(
+          TextSpan(
+            children: [
+              TextSpan(
+                text: t('typography.headingSample'),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const TextSpan(text: '\nSSH / SFTP • 0123456789 • 中文排版'),
+            ],
+          ),
+        ),
+      ),
+      TextButton.icon(
+        onPressed: () => save(const PanelTypography()),
+        icon: const Icon(LucideIcons.rotateCcw, size: 13),
+        label: Text(t('typography.reset')),
+      ),
+    ];
+  }
+
+  List<Widget> _terminalTypography(BuildContext context) {
+    final c = context.orbit;
+    final p = controller.preferences;
+    final term = p.terminalTypography;
+    final t = controller.strings.t;
+    final families = resolveFontStack(term.font, FontRole.terminal);
+    void save(TerminalTypography value) => controller.updatePreferences(
+      controller.preferences.copyWith(terminalTypography: value),
+    );
+    return [
+      _fontSetting(
+        context,
+        t('typography.terminalFont'),
+        term.font,
+        FontRole.terminal,
+        (v) => save(term.copyWith(font: v)),
+      ),
+      _TypographySlider(t('typography.size'), p.terminalFontSize, 10, 28, 18, (
+        v,
+      ) {
+        controller.updatePreferences(
+          controller.preferences.copyWith(terminalFontSize: v),
+        );
+      }, unit: ' px'),
+      _TypographySlider(
+        t('typography.lineHeight'),
+        p.terminalLineHeight,
+        1.0,
+        1.8,
+        40,
+        (v) {
+          controller.updatePreferences(
+            controller.preferences.copyWith(terminalLineHeight: v),
+          );
+        },
+      ),
+      _TypographySlider(
+        t('typography.spacing'),
+        term.letterSpacing,
+        -1,
+        4,
+        10,
+        (v) => save(term.copyWith(letterSpacing: v)),
+        unit: ' px',
+      ),
+      _choice(
+        t('typography.weight'),
+        term.weight,
+        PanelTypography.weights,
+        (v) => save(term.copyWith(weight: v)),
+      ),
+      _choice(
+        t('typography.boldWeight'),
+        term.boldWeight,
+        TerminalTypography.boldWeights,
+        (v) => save(term.copyWith(boldWeight: v)),
+      ),
+      _choice(
+        t('typography.contrast'),
+        term.minimumContrast,
+        [1.0, 2.5, 4.5, 7.0],
+        (v) => save(term.copyWith(minimumContrast: v)),
+      ),
+      _toggle(t('typography.ligatures'), p.terminalLigatures, (v) {
+        controller.updatePreferences(
+          controller.preferences.copyWith(terminalLigatures: v),
+        );
+      }),
+      _toggle(
+        t('typography.customColors'),
+        term.colorsEnabled,
+        (v) => save(term.copyWith(colorsEnabled: v)),
+      ),
+      if (term.colorsEnabled)
+        ..._colorSettings(
+          context,
+          term.colors,
+          (v) => save(term.copyWith(colors: v)),
+        ),
+      Container(
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(vertical: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: term.colorsEnabled
+              ? typographyColor(term.colors['background']!)
+              : c.terminalBg,
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(color: c.borderControl),
+        ),
+        child: Text(
+          'ssh deploy@server  →  中文\nif (count >= 10 && ok != false) => run();',
+          textScaler: TextScaler.noScaling,
+          style: TextStyle(
+            color: term.colorsEnabled
+                ? typographyColor(term.colors['foreground']!)
+                : c.textPrimary,
+            fontFamily: families.first,
+            fontFamilyFallback: families.skip(1).toList(),
+            fontSize: p.terminalFontSize,
+            height: p.terminalLineHeight,
+            letterSpacing: term.letterSpacing,
+            fontWeight: typographyWeight(term.weight),
+            fontFeatures: [
+              FontFeature('liga', p.terminalLigatures ? 1 : 0),
+              FontFeature('calt', p.terminalLigatures ? 1 : 0),
+            ],
+          ),
+        ),
+      ),
+      TextButton.icon(
+        onPressed: () => controller.updatePreferences(
+          controller.preferences.copyWith(
+            terminalTypography: const TerminalTypography(),
+            terminalFontSize: 14,
+            terminalLineHeight: 1.28,
+            terminalLigatures: true,
+          ),
+        ),
+        icon: const Icon(LucideIcons.rotateCcw, size: 13),
+        label: Text(t('typography.reset')),
+      ),
+    ];
+  }
+
+  Widget _fontSetting(
+    BuildContext context,
+    String label,
+    FontChoice choice,
+    FontRole role,
+    ValueChanged<FontChoice> save,
+  ) {
+    final t = controller.strings.t;
+    final ids = {
+      if (role == FontRole.display) 'follow-panel',
+      ...fontPresets.entries
+          .where((e) => e.value.roles.contains(role))
+          .map((e) => e.key),
+      ...systemFontIds(role),
+      'custom',
+      choice.id,
+    };
+    String display(String id) => switch (id) {
+      'embedded-lxgw-wenkai' => t('typography.wenkai'),
+      'embedded-lxgw-wenkai-mono' => t('typography.wenkaiMono'),
+      'embedded-smiley-sans' => t('typography.smileySans'),
+      'system-default-ui' => t('typography.system'),
+      'system-default-display' => t('typography.systemHeading'),
+      'follow-panel' => t('typography.followPanel'),
+      'custom' =>
+        choice.custom.isEmpty ? t('typography.customFont') : choice.custom,
+      _ =>
+        fontPresets[id]?.family ??
+            (id.startsWith('os:') ? id.substring(3) : id),
+    };
+    return _RowSetting(
+      label: label,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (choice.id == 'custom') ...[
+            OrbitIconAction(
+              tooltip: t('typography.customFont'),
+              icon: LucideIcons.pencil,
+              onTap: () async {
+                final value = await _editValue(
+                  context,
+                  t('typography.customFont'),
+                  choice.custom,
+                );
+                if (context.mounted && value != null) {
+                  save((id: 'custom', custom: value));
+                }
+              },
+            ),
+            const SizedBox(width: 4),
+          ],
+          OrbitDropdown<String>(
+            width: 218,
+            isExpanded: true,
+            value: choice.id,
+            items: [
+              for (final id in ids)
+                DropdownMenuItem(
+                  value: id,
+                  child: Text(display(id), overflow: TextOverflow.ellipsis),
+                ),
+            ],
+            onChanged: (id) async {
+              if (id == null) return;
+              if (id == 'custom') {
+                final value = await _editValue(
+                  context,
+                  t('typography.customFont'),
+                  choice.custom,
+                );
+                if (context.mounted && value != null) {
+                  save((id: id, custom: value));
+                }
+              } else {
+                save((id: id, custom: choice.custom));
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _choice<T>(
+    String label,
+    T current,
+    List<T> values,
+    ValueChanged<T> save,
+  ) => _RowSetting(
+    label: label,
+    trailing: OrbitDropdown<T>(
+      value: current,
+      items: [
+        for (final v in {...values, current})
+          DropdownMenuItem(value: v, child: Text('$v')),
+      ],
+      onChanged: (v) {
+        if (v != null) save(v);
+      },
+    ),
+  );
+
+  Widget _toggle(String label, bool value, ValueChanged<bool> save) =>
+      _RowSetting(
+        label: label,
+        trailing: Switch(value: value, onChanged: save),
+      );
+
+  List<Widget> _colorSettings(
+    BuildContext context,
+    Map<String, String> colors,
+    ValueChanged<Map<String, String>> save,
+  ) => [
+    for (final entry in colors.entries)
+      _RowSetting(
+        label: controller.strings.t('typography.color.${entry.key}'),
+        trailing: OutlinedButton.icon(
+          icon: Container(
+            width: 12,
+            height: 12,
+            decoration: BoxDecoration(
+              color: typographyColor(entry.value),
+              borderRadius: BorderRadius.circular(2.5),
+              border: Border.all(color: context.orbit.borderControl),
+            ),
+          ),
+          label: Text(
+            entry.value,
+            style: const TextStyle(fontFamily: 'JetBrains Mono', fontSize: 12),
+          ),
+          onPressed: () async {
+            final value = await _editValue(
+              context,
+              controller.strings.t('typography.color.${entry.key}'),
+              entry.value,
+              color: true,
+            );
+            if (context.mounted && value != null) {
+              save({...colors, entry.key: value});
+            }
+          },
+        ),
+      ),
+  ];
+
+  Future<String?> _editValue(
+    BuildContext context,
+    String title,
+    String value, {
+    bool color = false,
+  }) {
+    final t = controller.strings.t;
+    final form = GlobalKey<FormState>();
+    var draft = value;
+    return showDialog<String>(
+      context: context,
+      animationStyle: OrbitMotion.animationStyleOf(context),
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Form(
+          key: form,
+          child: OrbitFocusRing(
+            child: TextFormField(
+              initialValue: value,
+              autofocus: true,
+              decoration: InputDecoration(
+                hintText: color ? '#d4af63' : t('typography.customHint'),
+              ),
+              onChanged: (text) => draft = text.trim(),
+              validator: (text) {
+                if (color && !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(draft)) {
+                  return t('typography.colorInvalid');
+                }
+                return null;
+              },
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(t('typography.cancel')),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (form.currentState!.validate()) Navigator.pop(context, draft);
+            },
+            child: Text(t('typography.apply')),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TypographySlider extends StatefulWidget {
+  const _TypographySlider(
+    this.label,
+    this.value,
+    this.min,
+    this.max,
+    this.divisions,
+    this.save, {
+    this.unit = '',
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final ValueChanged<double> save;
+  final String unit;
+
+  @override
+  State<_TypographySlider> createState() => _TypographySliderState();
+}
+
+class _TypographySliderState extends State<_TypographySlider> {
+  double? _dragValue;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = (_dragValue ?? widget.value).clamp(widget.min, widget.max);
+    return _RowSetting(
+      label: '${widget.label} (${value.toStringAsFixed(2)}${widget.unit})',
+      trailing: SizedBox(
+        width: 220,
+        child: Slider(
+          value: value,
+          min: widget.min,
+          max: widget.max,
+          divisions: widget.divisions,
+          onChanged: (v) => setState(() => _dragValue = v),
+          onChangeEnd: (v) {
+            setState(() => _dragValue = null);
+            widget.save(v);
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _SectionCard extends StatelessWidget {
+  const _SectionCard({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: c.surface1,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 3,
+                height: 15,
+                decoration: BoxDecoration(
+                  color: c.accentPrimary,
+                  borderRadius: BorderRadius.circular(1.5),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ...children,
+        ],
+      ),
+    );
+  }
+}
+
+class _RowSetting extends StatelessWidget {
+  const _RowSetting({required this.label, this.description, required this.trailing});
+
+  final String label;
+  final String? description;
+  final Widget trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final heading = Text(label, style: TextStyle(color: c.textSecondary, fontSize: 13));
+    final hint = description;
+    final text = hint == null
+        ? heading
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              heading,
+              const SizedBox(height: 4),
+              Text(hint, style: TextStyle(color: c.textMuted, fontSize: 12)),
+            ],
+          );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final stack = constraints.maxWidth < 460;
+        return Container(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: c.borderSubtle)),
+          ),
+          child: stack
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    text,
+                    const SizedBox(height: 6),
+                    Align(alignment: Alignment.centerRight, child: trailing),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: text),
+                    trailing,
+                  ],
+                ),
+        );
+      },
+    );
+  }
+}

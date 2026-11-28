@@ -1,0 +1,16 @@
+[package]
+name = "orbit-ssh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+orbit-core = { path = "../orbit-core" }
+orbit-vt = { path = "../orbit-vt" }
+parking_lot.workspace = true
+russh.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true

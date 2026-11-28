@@ -1,0 +1,277 @@
+use thiserror::Error;
+
+use crate::models::{HostInput, SftpEntryKind};
+
+#[derive(Debug, Error)]
+pub enum ValidationError {
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub fn normalize_ssh_host(address: &str) -> String {
+    let trimmed = address.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn resolve_keepalive_interval_ms(keepalive: u32) -> u64 {
+    if keepalive == 0 {
+        0
+    } else {
+        u64::from(keepalive.min(3600)) * 1000
+    }
+}
+
+pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ValidationError::Invalid("主机名称长度需在 1–80 个字符之间".into()));
+    }
+    let address = input.address.trim();
+    if address.is_empty() || address.len() > 253 {
+        return Err(ValidationError::Invalid("主机地址长度需在 1–253 个字符之间".into()));
+    }
+    if address
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || (c as u32) < 0x20)
+    {
+        return Err(ValidationError::Invalid("地址不能包含空格、路径或控制字符".into()));
+    }
+    if address.contains('@') {
+        return Err(ValidationError::Invalid(
+            "地址只需填写主机名或 IP，用户名请填在下方字段".into(),
+        ));
+    }
+    if input.port == 0 {
+        return Err(ValidationError::Invalid("请输入 1–65535 的有效端口".into()));
+    }
+    let username = input.username.trim();
+    if username.is_empty() || username.chars().count() > 128 {
+        return Err(ValidationError::Invalid("用户名长度需在 1–128 个字符之间".into()));
+    }
+    if input.keepalive > 3600 {
+        return Err(ValidationError::Invalid("保活间隔不能超过 3600 秒".into()));
+    }
+    if input.group.trim().chars().count() > 60 {
+        return Err(ValidationError::Invalid("分组名称最多 60 个字符".into()));
+    }
+    if input.notes.chars().count() > 2000 {
+        return Err(ValidationError::Invalid("备注最多 2000 个字符".into()));
+    }
+    if let Some(pwd) = &input.password {
+        if pwd.len() > 16384 {
+            return Err(ValidationError::Invalid("密码长度超出限制".into()));
+        }
+        if input.clear_password && !pwd.is_empty() {
+            return Err(ValidationError::Invalid(
+                "输入新密码时不能同时勾选移除已保存密码".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_segments<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut stack = Vec::new();
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(part);
+    }
+    stack
+}
+
+pub fn normalize_remote_posix_path(input: &str) -> Result<String, ValidationError> {
+    if input.contains('\0') {
+        return Err(ValidationError::Invalid("路径不能包含空字符".into()));
+    }
+    let replaced = input.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return Ok("/".to_string());
+    }
+    if replaced == "~" {
+        return Ok("~".to_string());
+    }
+    if let Some(rest) = replaced.strip_prefix("~/") {
+        let segs = normalize_segments(rest.split('/'));
+        return if segs.is_empty() {
+            Ok("~".to_string())
+        } else {
+            Ok(format!("~/{}", segs.join("/")))
+        };
+    }
+    let segs = normalize_segments(replaced.split('/'));
+    Ok(format!("/{}", segs.join("/")))
+}
+
+pub fn join_remote_posix_path(base: &str, part: &str) -> Result<String, ValidationError> {
+    let normalized_base = normalize_remote_posix_path(if base.is_empty() { "/" } else { base })?;
+    if part.contains('\0') {
+        return Err(ValidationError::Invalid("路径不能包含空字符".into()));
+    }
+    if normalized_base == "~" || normalized_base.starts_with("~/") {
+        let mut merged: Vec<String> = normalized_base
+            .strip_prefix("~/")
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for seg in part.replace('\\', "/").split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                merged.pop();
+            } else {
+                merged.push(seg.to_string());
+            }
+        }
+        return if merged.is_empty() {
+            Ok("~".to_string())
+        } else {
+            Ok(format!("~/{}", merged.join("/")))
+        };
+    }
+    normalize_remote_posix_path(&format!("{normalized_base}/{part}"))
+}
+
+pub fn parent_remote_posix_path(remote_path: &str) -> Result<String, ValidationError> {
+    let normalized = normalize_remote_posix_path(remote_path)?;
+    if normalized == "/" || normalized == "~" {
+        return Ok(normalized);
+    }
+    match normalized.rfind('/') {
+        Some(0) | None => Ok(if normalized.starts_with("~/") {
+            "~".to_string()
+        } else {
+            "/".to_string()
+        }),
+        Some(idx) => Ok(normalized[..idx].to_string()),
+    }
+}
+
+pub fn remote_base_name(remote_path: &str) -> Result<String, ValidationError> {
+    let normalized = normalize_remote_posix_path(remote_path)?;
+    if normalized == "/" || normalized == "~" {
+        return Ok(String::new());
+    }
+    Ok(normalized
+        .rfind('/')
+        .map(|i| normalized[i + 1..].to_string())
+        .unwrap_or(normalized))
+}
+
+pub fn sanitize_download_filename(raw_name: &str) -> String {
+    let no_null = raw_name.replace('\0', "");
+    let leaf = no_null
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let mut cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "downloaded_file".to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
+    if is_reserved {
+        cleaned = format!("_{cleaned}");
+    }
+    cleaned.chars().take(240).collect()
+}
+
+pub fn format_octal_mode(mode: u32) -> String {
+    format!("{:04o}", mode & 0o7777)
+}
+
+/// Safely quotes a remote POSIX path for pasting/executing in a Bourne/POSIX shell.
+pub fn quote_posix_shell_arg(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'+')
+        })
+    {
+        return raw.to_string();
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+pub fn format_unix_permissions(mode: u32, kind: SftpEntryKind) -> String {
+    let type_char = match kind {
+        SftpEntryKind::Directory => 'd',
+        SftpEntryKind::Symlink => 'l',
+        _ => '-',
+    };
+    let bits = mode & 0o777;
+    let mut out = String::with_capacity(10);
+    out.push(type_char);
+    out.push(if bits & 0o400 != 0 { 'r' } else { '-' });
+    out.push(if bits & 0o200 != 0 { 'w' } else { '-' });
+    out.push(match (bits & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (true, false) => 'x',
+        (false, true) => 'S',
+        (false, false) => '-',
+    });
+    out.push(if bits & 0o040 != 0 { 'r' } else { '-' });
+    out.push(if bits & 0o020 != 0 { 'w' } else { '-' });
+    out.push(match (bits & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (true, false) => 'x',
+        (false, true) => 'S',
+        (false, false) => '-',
+    });
+    out.push(if bits & 0o004 != 0 { 'r' } else { '-' });
+    out.push(if bits & 0o002 != 0 { 'w' } else { '-' });
+    out.push(match (bits & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (true, false) => 'x',
+        (false, true) => 'T',
+        (false, false) => '-',
+    });
+    out
+}

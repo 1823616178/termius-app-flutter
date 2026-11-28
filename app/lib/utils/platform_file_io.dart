@@ -1,0 +1,228 @@
+import 'dart:ffi';
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+bool get isDesktopPlatform =>
+    Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+bool get isMobilePlatform => Platform.isAndroid || Platform.isIOS;
+
+const _uploadStagingFolderName = 'orbit_sftp_uploads';
+const _externalEditFolderName = 'orbit_sftp_edit';
+
+/// Picks one or more local files and returns real filesystem paths readable by
+/// the Rust `orbit-sftp` core.
+///
+/// On Android/iOS, `file_selector` returns `content://` URIs; this streams them
+/// via chunked `openRead()` into a temporary staging directory (zero whole-file
+/// heap allocation, preventing large-file OOMs).
+Future<List<String>> pickSftpUploadFiles() async {
+  final files = await openFiles();
+  if (files.isEmpty) return const [];
+
+  if (!isMobilePlatform) {
+    return files
+        .map((f) => f.path)
+        .where((path) => path.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  final tempRoot = await getTemporaryDirectory();
+  final batchDir = Directory(
+    p.join(
+      tempRoot.path,
+      _uploadStagingFolderName,
+      'batch_${DateTime.now().microsecondsSinceEpoch}',
+    ),
+  );
+
+  final resolved = <String>[];
+  for (var i = 0; i < files.length; i++) {
+    final file = files[i];
+    if (file.path.isNotEmpty &&
+        !file.path.startsWith('content://') &&
+        File(file.path).existsSync()) {
+      resolved.add(file.path);
+      continue;
+    }
+    if (!batchDir.existsSync()) {
+      batchDir.createSync(recursive: true);
+    }
+    final safeName = _sanitizeFileName(file.name, fallback: 'upload_$i');
+    var target = File(p.join(batchDir.path, safeName));
+    if (target.existsSync()) {
+      final subDir = Directory(p.join(batchDir.path, 'item_$i'));
+      subDir.createSync(recursive: true);
+      target = File(p.join(subDir.path, safeName));
+    }
+    final sink = target.openWrite();
+    try {
+      await sink.addStream(file.openRead());
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    resolved.add(target.path);
+  }
+  return resolved;
+}
+
+/// Removes a staged mobile upload file (and its empty batch directory) once a
+/// transfer finishes or is cancelled.
+Future<void> cleanupStagedUploadFile(String localPath) async {
+  if (localPath.isEmpty || !localPath.contains(_uploadStagingFolderName)) return;
+  try {
+    final f = File(localPath);
+    if (await f.exists()) {
+      await f.delete();
+    }
+    final parent = f.parent;
+    if (parent.path.contains(_uploadStagingFolderName) && await parent.exists()) {
+      final remaining = await parent.list().isEmpty;
+      if (remaining) {
+        await parent.delete();
+      }
+    }
+  } catch (_) {
+    // Best-effort temp cleanup.
+  }
+}
+
+/// Sweeps stale SFTP staging & external-edit temporary directories on startup.
+Future<void> cleanupStaleSftpTempDirs({Duration maxAge = const Duration(hours: 6)}) async {
+  try {
+    final tempRoot = await getTemporaryDirectory();
+    final cutoff = DateTime.now().subtract(maxAge);
+    for (final folder in [_uploadStagingFolderName, _externalEditFolderName]) {
+      final root = Directory(p.join(tempRoot.path, folder));
+      if (!await root.exists()) continue;
+      await for (final entity in root.list(followLinks: false)) {
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoff)) {
+            await entity.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (_) {
+    // Non-fatal on restricted environments or tests.
+  }
+}
+
+/// Creates an isolated local file path for desktop "Edit in External Editor".
+Future<File> allocateExternalEditTempFile(String sessionTag, String remoteName) async {
+  final tempRoot = await getTemporaryDirectory();
+  final safeSession = _sanitizeFileName(sessionTag, fallback: 'session');
+  final dir = Directory(
+    p.join(
+      tempRoot.path,
+      _externalEditFolderName,
+      '${safeSession}_${DateTime.now().millisecondsSinceEpoch}',
+    ),
+  );
+  await dir.create(recursive: true);
+  final safeName = _sanitizeFileName(remoteName, fallback: 'remote_file.txt');
+  return File(p.join(dir.path, safeName));
+}
+
+/// Launches the OS default editor/viewer for [filePath] without shell-injection risk.
+Future<bool> openWithSystemDefaultApp(String filePath) async {
+  if (!isDesktopPlatform || filePath.isEmpty) return false;
+  try {
+    if (Platform.isWindows) {
+      await Process.start(
+        'rundll32.exe',
+        ['url.dll,FileProtocolHandler', filePath],
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } else if (Platform.isMacOS) {
+      await Process.start('open', [filePath], mode: ProcessStartMode.detached);
+      return true;
+    } else if (Platform.isLinux) {
+      await Process.start('xdg-open', [filePath], mode: ProcessStartMode.detached);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+/// Picks a local folder path for SFTP upload on desktop platforms.
+/// Returns `null` on mobile where SAF tree URIs cannot be walked via `std::fs`.
+Future<String?> pickSftpUploadFolder() async {
+  if (isMobilePlatform) return null;
+  final dir = await getDirectoryPath();
+  if (dir == null || dir.isEmpty) return null;
+  return dir;
+}
+
+/// Resolves a writable local directory for SFTP downloads.
+Future<String?> resolveSftpDownloadDirectory() async {
+  if (!isMobilePlatform) {
+    final dir = await getDirectoryPath(confirmButtonText: '保存到此目录');
+    if (dir == null || dir.isEmpty) return null;
+    return dir;
+  }
+
+  Directory? baseDir;
+  if (Platform.isAndroid) {
+    try {
+      final dirs = await getExternalStorageDirectories(
+        type: StorageDirectory.downloads,
+      );
+      if (dirs != null && dirs.isNotEmpty) {
+        baseDir = dirs.first;
+      }
+    } catch (_) {
+      // Fallback to application documents directory below.
+    }
+  }
+  baseDir ??= await getApplicationDocumentsDirectory();
+
+  final targetDir = Directory(p.join(baseDir.path, 'GraphiteOrbit'));
+  if (!targetDir.existsSync()) {
+    targetDir.createSync(recursive: true);
+  }
+  return targetDir.path;
+}
+
+// GetLogicalDrives returns assigned letters without opening the volumes.
+List<String> windowsDriveRoots() {
+  if (!Platform.isWindows) return const [];
+  final mask = _getLogicalDrives();
+  return [
+    for (var i = 0; i < 26; i++)
+      if ((mask & (1 << i)) != 0) '${String.fromCharCode(65 + i)}:\\',
+  ];
+}
+
+final _getLogicalDrives = DynamicLibrary.open('kernel32.dll')
+    .lookupFunction<Uint32 Function(), int Function()>('GetLogicalDrives');
+
+/// Returns default initial local directory for Dual-Pane Local Explorer.
+Future<String> resolveDefaultLocalExplorerPath() async {
+  try {
+    if (isDesktopPlatform) {
+      final home = Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty && await Directory(home).exists()) {
+        return home;
+      }
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    if (await docs.exists()) return docs.path;
+  } catch (_) {}
+  return Directory.current.path;
+}
+
+String _sanitizeFileName(String raw, {required String fallback}) {
+  final base = p.basename(raw.trim());
+  final cleaned = base.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]'), '_');
+  if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+    return fallback;
+  }
+  return cleaned;
+}

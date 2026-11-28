@@ -1,0 +1,24 @@
+# Rust
+rust/target/
+rust/Cargo.lock
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/build/
+app/.pub-cache/
+app/windows/flutter/ephemeral/
+app/linux/flutter/ephemeral/
+app/macos/Flutter/ephemeral/
+
+# Android build outputs
+app/android/.kotlin/
+app/android/app/src/main/jniLibs/
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+*.log
+*.sqlite-shm
+*.sqlite-wal

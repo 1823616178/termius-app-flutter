@@ -1,0 +1,136 @@
+pub mod db;
+pub mod diagnostics;
+pub mod known_hosts;
+pub mod models;
+pub mod validation;
+pub mod vault;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use crate::db::OrbitDb;
+    use crate::known_hosts::{
+        append_openssh_known_host, fingerprint_from_key_bytes, list_openssh_known_hosts,
+        lookup_openssh_known_host, match_openssh_host_pattern, remove_openssh_known_host,
+    };
+    use crate::models::{AuthKind, HostGroupInput, HostInput, SftpEntryKind};
+    use crate::validation::{
+        format_unix_permissions, join_remote_posix_path, normalize_remote_posix_path,
+        parent_remote_posix_path, sanitize_download_filename, validate_host_input,
+    };
+    use crate::vault::{SecretVault, SystemVault, TestVault};
+
+    fn sample_host() -> HostInput {
+        HostInput {
+            id: None,
+            name: "prod-db".into(),
+            address: "10.0.1.12".into(),
+            port: 22,
+            username: "root".into(),
+            auth: AuthKind::Password,
+            keepalive: 30,
+            group: "Production".into(),
+            notes: "primary".into(),
+            favorite: true,
+            password: Some("SuperSecret!42".into()),
+            save_password: true,
+            clear_password: false,
+        }
+    }
+
+    #[test]
+    fn validates_host_input_and_rejects_bad_addresses() {
+        assert!(validate_host_input(&sample_host()).is_ok());
+        let mut bad = sample_host();
+        bad.address = "root@10.0.1.12".into();
+        assert!(validate_host_input(&bad).is_err());
+
+        let mut conflict = sample_host();
+        conflict.clear_password = true;
+        assert!(validate_host_input(&conflict).is_err());
+    }
+
+    #[test]
+    fn crud_hosts_groups_known_hosts_and_secret_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = OrbitDb::open(&dir.path().join("orbit.sqlite"), Arc::new(TestVault)).unwrap();
+
+        let saved = db.save_host(&sample_host()).unwrap();
+        assert!(saved.has_password);
+        assert_eq!(db.get_host_password(&saved.id).unwrap().as_deref(), Some("SuperSecret!42"));
+
+        // Clearing password removes stored secret.
+        let mut clear = sample_host();
+        clear.id = Some(saved.id.clone());
+        clear.password = None;
+        clear.save_password = false;
+        clear.clear_password = true;
+        let cleared = db.save_host(&clear).unwrap();
+        assert!(!cleared.has_password);
+        assert_eq!(db.get_host_password(&saved.id).unwrap(), None);
+
+        let group = db
+            .save_group(&HostGroupInput {
+                id: None,
+                name: "Production".into(),
+                color: "#5ec4a6".into(),
+            })
+            .unwrap();
+        assert_eq!(db.list_groups().unwrap().len(), 1);
+        assert!(db.delete_group(&group.id).unwrap());
+
+        db.upsert_db_known_host("10.0.1.12", "ssh-ed25519", "SHA256:abc123")
+            .unwrap();
+        assert_eq!(db.list_db_known_hosts().unwrap().len(), 1);
+        assert!(db.remove_db_known_host("10.0.1.12").unwrap());
+        assert!(db.delete_host(&saved.id).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_vault_roundtrips_secrets() {
+        let vault = SystemVault::new();
+        assert!(vault.status().available);
+        let cipher = vault.encrypt("OrbitDPAPI!2026").unwrap();
+        assert_ne!(cipher, b"OrbitDPAPI!2026");
+        assert_eq!(vault.decrypt(&cipher).unwrap(), "OrbitDPAPI!2026");
+    }
+
+    #[test]
+    fn openssh_known_hosts_read_write_match_and_remove() {
+        let dir = tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let fake_key = b"ssh-ed25519-fake-public-key-bytes-0123456789";
+        let expected_fp = fingerprint_from_key_bytes(fake_key).unwrap();
+        append_openssh_known_host(&kh, "192.168.1.9", 2222, "ssh-ed25519", fake_key).unwrap();
+
+        let matched = lookup_openssh_known_host(
+            "192.168.1.9",
+            2222,
+            Some(&expected_fp),
+            Some("ssh-ed25519"),
+            &[kh.clone()],
+        )
+        .unwrap();
+        assert_eq!(matched.fingerprint, expected_fp);
+        assert_eq!(list_openssh_known_hosts(&kh).len(), 1);
+        assert!(match_openssh_host_pattern("*.example.com,!bad.example.com", "ok.example.com", 22));
+        assert!(!match_openssh_host_pattern("*.example.com,!bad.example.com", "bad.example.com", 22));
+
+        assert!(remove_openssh_known_host(&kh, "[192.168.1.9]:2222").unwrap());
+        assert!(list_openssh_known_hosts(&kh).is_empty());
+    }
+
+    #[test]
+    fn sftp_path_and_filename_helpers_match_spec() {
+        assert_eq!(normalize_remote_posix_path("/var/www/../log/./nginx").unwrap(), "/var/log/nginx");
+        assert_eq!(join_remote_posix_path("~/deploy", "../app/dist").unwrap(), "~/app/dist");
+        assert_eq!(parent_remote_posix_path("/var/log").unwrap(), "/var");
+        assert_eq!(sanitize_download_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_filename("a/b/hello:world?.bin"), "hello_world_.bin");
+        assert_eq!(format_unix_permissions(0o755, SftpEntryKind::Directory), "drwxr-xr-x");
+    }
+}

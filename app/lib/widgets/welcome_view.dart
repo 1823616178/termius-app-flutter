@@ -1,0 +1,488 @@
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+
+import '../theme/flutter_material.dart';
+import '../models/orbit_models.dart';
+import '../state/workbench_controller.dart';
+import '../theme/orbit_theme.dart';
+import '../utils/platform_file_io.dart';
+import 'orbit_ui.dart';
+
+/// Lightweight 2D quick-connect workspace welcome view (zero 3D/WebGL overhead).
+class WorkspaceWelcomeView extends StatefulWidget {
+  const WorkspaceWelcomeView({
+    super.key,
+    required this.controller,
+    required this.onNewHost,
+  });
+
+  final WorkbenchController controller;
+  final VoidCallback onNewHost;
+
+  @override
+  State<WorkspaceWelcomeView> createState() => _WorkspaceWelcomeViewState();
+}
+
+class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
+  final _quickCtrl = TextEditingController();
+  String? _quickError;
+
+  @override
+  void dispose() {
+    _quickCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submitQuickConnect() {
+    final raw = _quickCtrl.text.trim();
+    if (raw.isEmpty) return;
+    final atIdx = raw.lastIndexOf('@');
+    if (atIdx <= 0 || atIdx == raw.length - 1) {
+      setState(() => _quickError = '请按 user@host 或 user@host:port 格式输入');
+      return;
+    }
+    final user = raw.substring(0, atIdx).trim();
+    final hostPort = raw.substring(atIdx + 1).trim();
+    String address = hostPort;
+    int port = 22;
+    if (hostPort.startsWith('[')) {
+      final close = hostPort.indexOf(']');
+      if (close > 1) {
+        address = hostPort.substring(1, close);
+        if (close + 1 < hostPort.length && hostPort[close + 1] == ':') {
+          port = int.tryParse(hostPort.substring(close + 2)) ?? 22;
+        }
+      }
+    } else if (hostPort.contains(':')) {
+      final idx = hostPort.lastIndexOf(':');
+      final parsedPort = int.tryParse(hostPort.substring(idx + 1));
+      if (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535) {
+        address = hostPort.substring(0, idx);
+        port = parsedPort;
+      }
+    }
+    setState(() => _quickError = null);
+    widget.controller.openQuickConnect(username: user, address: address, port: port);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final s = widget.controller.strings;
+    final recents = widget.controller.hosts.where((h) => h.lastUsedAt != null).take(6).toList();
+    final favorites = widget.controller.hosts.where((h) => h.favorite).take(6).toList();
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 640;
+        return Container(
+          color: c.appBg,
+          alignment: compact ? Alignment.topCenter : Alignment.center,
+          child: SingleChildScrollView(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 14 : 40,
+              vertical: compact ? 16 : 32,
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 820),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(8),
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [c.surface2, c.surface1],
+                          ),
+                          border: Border.all(color: c.accentPrimaryRing),
+                          boxShadow: [
+                            BoxShadow(
+                              color: c.accentPrimary.withValues(alpha: 0.14),
+                              blurRadius: 12,
+                            ),
+                          ],
+                        ),
+                        child: Icon(LucideIcons.terminal, color: c.accentPrimary, size: 22),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Graphite Orbit',
+                              style: Theme.of(context).textTheme.titleLarge?.copyWith(fontSize: 22),
+                            ),
+                            Text(
+                              s.t('welcome.subtitle'),
+                              style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  // Quick Connect Bar
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: c.surface1,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: c.border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OrbitFocusRing(
+                                child: TextField(
+                                  controller: _quickCtrl,
+                                  onChanged: (_) {
+                                    if (_quickError != null) {
+                                      setState(() => _quickError = null);
+                                    } else {
+                                      setState(() {});
+                                    }
+                                  },
+                                  onSubmitted: (_) => _submitQuickConnect(),
+                                  style: TextStyle(
+                                    color: c.textPrimary,
+                                    fontFamily: 'JetBrains Mono',
+                                    fontFamilyFallback: const [
+                                      'Cascadia Mono',
+                                      'Consolas',
+                                      'monospace',
+                                    ],
+                                    fontSize: 13,
+                                  ),
+                                  decoration: InputDecoration(
+                                    hintText: compact
+                                        ? 'user@host[:port]'
+                                        : s.t('welcome.quickConnectHint'),
+                                    prefixIcon: Icon(
+                                      LucideIcons.zap,
+                                      size: 15,
+                                      color: c.accentPrimary,
+                                    ),
+                                    suffixIcon: _quickCtrl.text.isEmpty
+                                        ? null
+                                        : GestureDetector(
+                                            onTap: () {
+                                              _quickCtrl.clear();
+                                              setState(() => _quickError = null);
+                                            },
+                                            child: MouseRegion(
+                                              cursor: SystemMouseCursors.click,
+                                              child: Icon(
+                                                LucideIcons.x,
+                                                size: 13,
+                                                color: c.textMuted,
+                                              ),
+                                            ),
+                                          ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            ElevatedButton.icon(
+                              onPressed: _submitQuickConnect,
+                              icon: const Icon(LucideIcons.arrowRight, size: 15),
+                              label: Text(s.t('welcome.connect')),
+                              style: ElevatedButton.styleFrom(
+                                minimumSize: const Size(0, 36),
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: compact ? 12 : 16,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        AnimatedSize(
+                          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                          curve: OrbitMotion.out,
+                          alignment: Alignment.topLeft,
+                          child: _quickError == null
+                              ? const SizedBox.shrink()
+                              : Padding(
+                                  padding: const EdgeInsets.only(top: 8),
+                                  child: Row(
+                                    children: [
+                                      Icon(LucideIcons.alertCircle, size: 13, color: c.error),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          _quickError!,
+                                          style: TextStyle(color: c.error, fontSize: 12),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  if (compact) ...[
+                    _HostCardSection(
+                      title: s.t('welcome.recents'),
+                      icon: LucideIcons.clock,
+                      hosts: recents,
+                      emptyText: s.t('welcome.noRecents'),
+                      controller: widget.controller,
+                    ),
+                    const SizedBox(height: 14),
+                    _HostCardSection(
+                      title: s.t('welcome.favorites'),
+                      icon: LucideIcons.star,
+                      hosts: favorites,
+                      emptyText: '标记主机为收藏后会固定显示在此处',
+                      controller: widget.controller,
+                      trailing: OrbitToolbarButton(
+                        icon: LucideIcons.plus,
+                        label: s.t('hosts.new'),
+                        active: true,
+                        height: 27,
+                        onTap: widget.onNewHost,
+                      ),
+                    ),
+                  ] else
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: _HostCardSection(
+                            title: s.t('welcome.recents'),
+                            icon: LucideIcons.clock,
+                            hosts: recents,
+                            emptyText: s.t('welcome.noRecents'),
+                            controller: widget.controller,
+                          ),
+                        ),
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: _HostCardSection(
+                            title: s.t('welcome.favorites'),
+                            icon: LucideIcons.star,
+                            hosts: favorites,
+                            emptyText: '标记主机为收藏后会固定显示在此处',
+                            controller: widget.controller,
+                            trailing: OrbitToolbarButton(
+                              icon: LucideIcons.plus,
+                              label: s.t('hosts.new'),
+                              active: true,
+                              height: 27,
+                              onTap: widget.onNewHost,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  const SizedBox(height: 20),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: c.surface1,
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: c.borderSubtle),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          isMobilePlatform ? LucideIcons.smartphone : LucideIcons.keyboard,
+                          size: 14,
+                          color: c.accentPrimary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            isMobilePlatform
+                                ? '触控提示：终端内上下滑动浏览历史 · 长按终端复制/粘贴 · 底部快捷条支持 ESC / TAB / CTRL / 方向键'
+                                : s.t('welcome.shortcuts'),
+                            style: TextStyle(color: c.textMuted, fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _HostCardSection extends StatelessWidget {
+  const _HostCardSection({
+    required this.title,
+    required this.icon,
+    required this.hosts,
+    required this.emptyText,
+    required this.controller,
+    this.trailing,
+  });
+
+  final String title;
+  final IconData icon;
+  final List<HostModel> hosts;
+  final String emptyText;
+  final WorkbenchController controller;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.surface1,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  color: c.accentPrimarySoft,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: c.accentPrimaryRing),
+                ),
+                child: Icon(icon, size: 13, color: c.accentPrimary),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                title,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              ?trailing,
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (hosts.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Text(emptyText, style: TextStyle(color: c.textMuted, fontSize: 12)),
+            )
+          else
+            for (var i = 0; i < hosts.length; i++)
+              OrbitStaggeredItem(
+                key: ValueKey('welcome-host-${hosts[i].id}'),
+                index: i,
+                maxIndex: 6,
+                offset: const Offset(0, 6),
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: _WelcomeHostRow(
+                    host: hosts[i],
+                    onConnect: () => controller.openHostTab(hosts[i]),
+                    onOpenSftp: () => controller.openSftpHostTab(hosts[i]),
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WelcomeHostRow extends StatelessWidget {
+  const _WelcomeHostRow({
+    required this.host,
+    required this.onConnect,
+    required this.onOpenSftp,
+  });
+
+  final HostModel host;
+  final VoidCallback onConnect;
+  final VoidCallback onOpenSftp;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitPressable(
+      pressScale: 0.98,
+      haptic: OrbitHaptic.light,
+      onTap: onConnect,
+      builder: (context, hovered, press) {
+        final lit = hovered || press > 0.12;
+        return AnimatedContainer(
+          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+          curve: OrbitMotion.out,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: lit
+                ? Color.lerp(c.accentPrimarySoft, c.accentPrimary.withValues(alpha: 0.26), press)!
+                : c.surface2,
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: lit ? c.accentPrimaryRing : c.borderSubtle,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                LucideIcons.terminal,
+                size: 14,
+                color: lit ? c.accentPrimary : c.textMuted,
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      host.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    Text(
+                      '${host.username}@${host.address}:${host.port}',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.textMuted,
+                        fontSize: 11,
+                        fontFamily: 'JetBrains Mono',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              OrbitIconAction(
+                icon: LucideIcons.folderOpen,
+                tooltip: '打开 SFTP',
+                onTap: onOpenSftp,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

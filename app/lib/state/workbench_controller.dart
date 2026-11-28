@@ -1,0 +1,2939 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../bridge/orbit_bridge.dart';
+import '../l10n/strings.dart';
+import '../models/orbit_models.dart';
+import '../utils/platform_file_io.dart';
+
+enum OrbitPage { workspace, hosts, sftp, identities, sync, settings }
+
+enum WorkspaceSplitSide {
+  left,
+  right,
+  top,
+  bottom;
+
+  Axis get axis => this == left || this == right ? Axis.horizontal : Axis.vertical;
+  bool get before => this == left || this == top;
+}
+
+typedef TerminalDragData = ({String tabId, String? paneId});
+
+class SftpTabState {
+  SftpTabState({
+    required this.tabId,
+    required this.title,
+    required this.subtitle,
+    required this.sourceKind,
+    required this.sshSessionId,
+    this.host,
+    required this.address,
+    required this.port,
+    required this.username,
+    this.initialPath = '~',
+  }) : currentPath = initialPath.trim().isEmpty ? '~' : initialPath.trim();
+
+  final String tabId;
+  String title;
+  String subtitle;
+  final String sourceKind; // 'host' | 'quick' | 'terminal'
+  String sshSessionId;
+  final HostModel? host;
+  final String address;
+  final int port;
+  final String username;
+  final String initialPath;
+
+  String? sftpSessionId;
+  String state = 'connecting'; // 'connecting' | 'running' | 'error' | 'exited'
+  String currentPath;
+  String parentPath = '/';
+  List<SftpEntryModel> entries = [];
+  SftpFsInfoModel? fsInfo;
+  bool loading = true;
+  String? error;
+
+  final List<String> backStack = [];
+  final List<String> forwardStack = [];
+
+  bool get canGoBack => backStack.isNotEmpty;
+  bool get canGoForward => forwardStack.isNotEmpty;
+
+  String get bookmarkGroupKey => host?.id ?? '$username@$address:$port';
+
+  List<SftpEntryModel>? _cachedVisible;
+  List<SftpEntryModel>? _cachedEntriesRef;
+  String _cachedFilter = '';
+  String _cachedSortBy = '';
+  bool _cachedSortAsc = true;
+  bool _cachedShowHidden = false;
+
+  int connectSeq = 0;
+  int listSeq = 0;
+
+  bool get ownsSshSession => sourceKind != 'terminal';
+}
+
+class _ExternalEditWatch {
+  _ExternalEditWatch({
+    required this.sftpSessionId,
+    required this.remotePath,
+    required this.localFile,
+    required this.lastUploadedMtimeMs,
+    required this.lastUploadedSize,
+  });
+
+  final String sftpSessionId;
+  final String remotePath;
+  final File localFile;
+  int lastUploadedMtimeMs;
+  int lastUploadedSize;
+  StreamSubscription<FileSystemEvent>? sub;
+  Timer? debounce;
+  bool uploading = false;
+
+  Future<void> dispose() async {
+    debounce?.cancel();
+    await sub?.cancel();
+  }
+}
+
+class TerminalPaneState {
+  TerminalPaneState({
+    required this.paneId,
+    required this.sessionId,
+    this.hostId,
+    required this.title,
+    required this.address,
+    required this.port,
+    required this.username,
+  });
+
+  final String paneId;
+  String sessionId;
+  final String? hostId;
+  String title;
+  final String address;
+  final int port;
+  final String username;
+
+  String state = 'connecting';
+  String statusMessage = '';
+  String? _registeredSessionId;
+  bool? _appliedVisibility;
+  (int, int)? _appliedSize;
+  String? _resizingSessionId;
+  Future<void> _inputTail = Future.value();
+  int _pendingInputBytes = 0;
+  int cols = 120;
+  int rows = 36;
+  bool searchOpen = false;
+  int _searchSequence = 0;
+  String searchPattern = '';
+  bool searchCaseSensitive = false;
+  bool searchRegex = false;
+  bool searchWholeWord = false;
+  int searchStep = 0;
+  int searchTotal = 0;
+  int searchActiveIndex = -1;
+
+  /// Per-pane repaint ticker updated directly on Rust `FrameDirty` without
+  /// rebuilding the rest of the Flutter widget tree.
+  final ValueNotifier<int> frameTick = ValueNotifier<int>(0);
+}
+
+class WorkspaceTabState {
+  WorkspaceTabState({
+    required this.tabId,
+    required this.panes,
+    required this.focusedPaneId,
+    this.splitAxis = Axis.horizontal,
+    this.splitRatio = 0.5,
+  });
+
+  final String tabId;
+  final List<TerminalPaneState> panes;
+  String focusedPaneId;
+  Axis splitAxis;
+  double splitRatio;
+
+  bool get canAddPane => panes.length < 2;
+  String get title => panes.isEmpty ? 'SSH' : panes.first.title;
+  TerminalPaneState get focusedPane =>
+      panes.firstWhere((p) => p.paneId == focusedPaneId, orElse: () => panes.first);
+}
+
+typedef _SplitMove = ({
+  WorkspaceTabState source,
+  WorkspaceTabState target,
+  TerminalPaneState pane,
+});
+
+class PasswordPromptRequest {
+  const PasswordPromptRequest({
+    required this.title,
+    required this.subtitle,
+    this.hostId,
+    this.address,
+    this.port = 22,
+    this.username,
+    this.retryPaneId,
+    this.standaloneSftp = false,
+    this.sftpPageTab = false,
+    this.retrySftpTabId,
+    this.initialPath,
+  });
+
+  final String title;
+  final String subtitle;
+  final String? hostId;
+  final String? address;
+  final int port;
+  final String? username;
+  final String? retryPaneId;
+  final bool standaloneSftp;
+  final bool sftpPageTab;
+  final String? retrySftpTabId;
+  final String? initialPath;
+}
+
+class WorkbenchController extends ChangeNotifier {
+  WorkbenchController(this.bridge);
+
+  final OrbitBridge bridge;
+  StreamSubscription<Map<String, dynamic>>? _eventSub;
+  bool _disposed = false;
+
+  bool initialized = false;
+  String? initError;
+  bool windowVisible = true;
+  bool _appliedWindowVisible = true;
+  bool _updatingCloudVisibility = false;
+  bool _visibilityUpdateRequested = false;
+  bool _updatingVisibilities = false;
+  bool sidebarOpen = true;
+  OrbitPage page = OrbitPage.workspace;
+
+  List<HostModel> hosts = [];
+  List<HostGroupModel> groups = [];
+  List<KnownHostModel> knownHosts = [];
+  AppPreferencesModel preferences = const AppPreferencesModel();
+  Future<void> _preferenceWrites = Future.value();
+  bool encryptionAvailable = false;
+  String encryptionBackend = 'unknown';
+  bool agentAvailable = false;
+  bool legacyDbDetected = false;
+
+  String hostSearch = '';
+  String selectedGroup = '';
+
+  final List<WorkspaceTabState> tabs = [];
+  String? activeTabId;
+
+  // SFTP drawer state
+  bool sftpDrawerOpen = false;
+  double sftpDrawerWidth = 420;
+  String? activeSftpSshSessionId;
+  String? activeSftpSessionId;
+  String sftpTargetTitle = '';
+  String sftpPath = '~';
+  String sftpParentPath = '/';
+  List<SftpEntryModel> sftpEntries = [];
+  SftpFsInfoModel? sftpFsInfo;
+  final List<String> sftpBackStack = [];
+  final List<String> sftpForwardStack = [];
+  bool get canSftpGoBack => sftpBackStack.isNotEmpty;
+  bool get canSftpGoForward => sftpForwardStack.isNotEmpty;
+
+  List<SftpEntryModel>? _drawerCachedVisible;
+  List<SftpEntryModel>? _drawerCachedEntriesRef;
+  String _drawerCachedFilter = '';
+  String _drawerCachedSortBy = '';
+  bool _drawerCachedSortAsc = true;
+  bool _drawerCachedShowHidden = false;
+
+  bool sftpLoading = false;
+  String? sftpError;
+  String sftpFilter = '';
+  String sftpSortBy = 'name'; // 'name' | 'size' | 'mtime'
+  bool sftpSortAsc = true;
+  bool transferQueueOpen = false;
+  final Map<String, SftpTransferModel> _transfers = {};
+  late final Map<String, SftpTransferModel> transfers = UnmodifiableMapView(_transfers);
+  final _transferUpdates = ValueNotifier<int>(0);
+  final _activeTransferCount = ValueNotifier<int>(0);
+  Listenable get transferUpdates => _transferUpdates;
+  ValueListenable<int> get activeTransferCountListenable => _activeTransferCount;
+  final Map<String, String> _standaloneSftpSessions = {}; // sshSessionId -> title
+  final Map<String, Timer> _uploadRefreshTimers = {}; // sftpSessionId -> debounce timer
+  final Map<String, Completer<SftpTransferModel>> _downloadWaiters = {};
+  final List<_ExternalEditWatch> _externalEditWatches = [];
+  int _sftpSwitchSeq = 0;
+  int _sftpRefreshSeq = 0;
+
+  // Standalone SFTP workbench page multi-tab state
+  final List<SftpTabState> sftpTabs = [];
+  String? activeSftpTabId;
+  String sftpPageFilter = '';
+  String sftpPageSortBy = 'name'; // 'name' | 'size' | 'mtime'
+  bool sftpPageSortAsc = true;
+
+  // Cloud sync state
+  SyncStatusModel syncStatus = SyncStatusModel.initial;
+  SyncFormDefaultsModel syncDefaults = const SyncFormDefaultsModel();
+  List<SyncDeviceModel> syncDevices = [];
+  List<SyncRevisionModel> syncRevisions = [];
+  String? pendingRecoveryKey;
+  bool syncBusy = false;
+  bool syncManageLoading = false;
+  String? syncActionError;
+
+  // Prompts & notices
+  final _trustQueue = <HostTrustChallengeModel>[];
+  HostTrustChallengeModel? get pendingTrust => _trustQueue.firstOrNull;
+
+  void _removeTrust(String? sessionId) {
+    _trustQueue.removeWhere((item) => item.sessionId == sessionId);
+  }
+  final _conflictQueue = <SftpConflictPromptModel>[];
+  SftpConflictPromptModel? get pendingConflict => _conflictQueue.firstOrNull;
+  int get pendingConflictCount => _conflictQueue.length;
+  PasswordPromptRequest? pendingPassword;
+  String? noticeMessage;
+  Timer? _noticeTimer;
+  int _idSeq = 1;
+
+  OrbitStrings get strings => OrbitStrings(preferences.locale);
+
+  WorkspaceTabState? get activeTab {
+    final id = activeTabId;
+    return id == null ? null : _tabById(id) ?? tabs.firstOrNull;
+  }
+
+  WorkspaceTabState? _tabById(String id) =>
+      tabs.where((tab) => tab.tabId == id).firstOrNull;
+
+  TerminalPaneState? get focusedPane => activeTab?.focusedPane;
+
+  SftpTabState? get activeSftpTab {
+    if (activeSftpTabId == null) return sftpTabs.isNotEmpty ? sftpTabs.first : null;
+    for (final tab in sftpTabs) {
+      if (tab.tabId == activeSftpTabId) return tab;
+    }
+    return sftpTabs.isNotEmpty ? sftpTabs.first : null;
+  }
+
+  List<SftpEntryModel> visibleEntriesForSftpTab(SftpTabState tab) {
+    final q = sftpPageFilter.trim().toLowerCase();
+    final showHidden = preferences.sftpShowHidden;
+    if (tab._cachedVisible != null &&
+        identical(tab._cachedEntriesRef, tab.entries) &&
+        tab._cachedFilter == q &&
+        tab._cachedSortBy == sftpPageSortBy &&
+        tab._cachedSortAsc == sftpPageSortAsc &&
+        tab._cachedShowHidden == showHidden) {
+      return tab._cachedVisible!;
+    }
+    final filtered = tab.entries.where((e) {
+      if (!showHidden && e.name.startsWith('.')) return false;
+      if (q.isNotEmpty && !e.name.toLowerCase().contains(q)) return false;
+      return true;
+    }).toList();
+
+    final factor = sftpPageSortAsc ? 1 : -1;
+    filtered.sort((a, b) {
+      if (a.isDirLike != b.isDirLike) return a.isDirLike ? -1 : 1;
+      if (sftpPageSortBy == 'size' && a.size != b.size) return (a.size - b.size) * factor;
+      if (sftpPageSortBy == 'mtime' && a.mtime != b.mtime) return (a.mtime - b.mtime) * factor;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase()) * factor;
+    });
+    tab._cachedEntriesRef = tab.entries;
+    tab._cachedFilter = q;
+    tab._cachedSortBy = sftpPageSortBy;
+    tab._cachedSortAsc = sftpPageSortAsc;
+    tab._cachedShowHidden = showHidden;
+    tab._cachedVisible = filtered;
+    return filtered;
+  }
+
+  int get activeSessionCount {
+    var count = _standaloneSftpSessions.length;
+    for (final tab in tabs) {
+      for (final p in tab.panes) {
+        if (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating') {
+          count++;
+        }
+      }
+    }
+    for (final ft in sftpTabs) {
+      if (ft.ownsSshSession &&
+          (ft.state == 'running' || ft.state == 'connecting' || ft.state == 'authenticating')) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  int get activeTransferCount => _activeTransferCount.value;
+
+  int get aggregateTransferSpeedBps => transfers.values
+      .where((t) => t.status == 'running')
+      .fold<int>(0, (sum, t) => sum + t.speedBps);
+
+  List<TerminalPaneState> get allSshPanes => [
+        for (final tab in tabs) ...tab.panes,
+      ];
+
+  List<HostModel> get filteredHosts {
+    final q = hostSearch.trim().toLowerCase();
+    return hosts.where((h) {
+      if (selectedGroup.isNotEmpty && h.group != selectedGroup) return false;
+      if (q.isEmpty) return true;
+      return h.name.toLowerCase().contains(q) ||
+          h.address.toLowerCase().contains(q) ||
+          h.username.toLowerCase().contains(q) ||
+          h.group.toLowerCase().contains(q);
+    }).toList();
+  }
+
+  List<SftpEntryModel> get visibleSftpEntries {
+    final q = sftpFilter.trim().toLowerCase();
+    final showHidden = preferences.sftpShowHidden;
+    if (_drawerCachedVisible != null &&
+        identical(_drawerCachedEntriesRef, sftpEntries) &&
+        _drawerCachedFilter == q &&
+        _drawerCachedSortBy == sftpSortBy &&
+        _drawerCachedSortAsc == sftpSortAsc &&
+        _drawerCachedShowHidden == showHidden) {
+      return _drawerCachedVisible!;
+    }
+    final filtered = sftpEntries.where((e) {
+      if (!showHidden && e.name.startsWith('.')) return false;
+      if (q.isNotEmpty && !e.name.toLowerCase().contains(q)) return false;
+      return true;
+    }).toList();
+
+    final factor = sftpSortAsc ? 1 : -1;
+    filtered.sort((a, b) {
+      if (a.isDirLike != b.isDirLike) return a.isDirLike ? -1 : 1;
+      if (sftpSortBy == 'size' && a.size != b.size) return (a.size - b.size) * factor;
+      if (sftpSortBy == 'mtime' && a.mtime != b.mtime) return (a.mtime - b.mtime) * factor;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase()) * factor;
+    });
+    _drawerCachedEntriesRef = sftpEntries;
+    _drawerCachedFilter = q;
+    _drawerCachedSortBy = sftpSortBy;
+    _drawerCachedSortAsc = sftpSortAsc;
+    _drawerCachedShowHidden = showHidden;
+    _drawerCachedVisible = filtered;
+    return filtered;
+  }
+
+  String _nextId(String prefix) => '$prefix-${DateTime.now().microsecondsSinceEpoch}-${_idSeq++}';
+
+  Future<void> initialize() async {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final dataDir = Directory('${supportDir.path}${Platform.pathSeparator}orbit-flutter');
+      if (!dataDir.existsSync()) dataDir.createSync(recursive: true);
+
+      bridge.onFrameDirty = _handleFrameDirty;
+      _eventSub = bridge.events.listen(_handleCoreEvent);
+      final boot = await bridge.initialize(dataDir.path);
+      hosts = boot.hosts;
+      groups = boot.groups;
+      knownHosts = boot.knownHosts;
+      preferences = boot.preferences;
+      encryptionAvailable = boot.encryptionAvailable;
+      encryptionBackend = boot.encryptionBackend;
+      agentAvailable = boot.agentAvailable;
+      legacyDbDetected = boot.legacyDbDetected;
+      await refreshSyncBootstrap();
+      unawaited(cleanupStaleSftpTempDirs());
+      initialized = true;
+      _syncVisibilities();
+      initError = null;
+    } catch (e) {
+      initError = e.toString();
+    }
+    notifyListeners();
+  }
+
+  void showNotice(String text) {
+    noticeMessage = text;
+    _noticeTimer?.cancel();
+    _noticeTimer = Timer(const Duration(milliseconds: 3200), () {
+      noticeMessage = null;
+      notifyListeners();
+    });
+    notifyListeners();
+  }
+
+  void setPage(OrbitPage next) {
+    if (page == next) return;
+    page = next;
+    _syncVisibilities();
+    notifyListeners();
+  }
+
+  void toggleSidebar() {
+    sidebarOpen = !sidebarOpen;
+    notifyListeners();
+  }
+
+  void setHostSearch(String value) {
+    hostSearch = value;
+    notifyListeners();
+  }
+
+  void setSelectedGroup(String group) {
+    selectedGroup = group;
+    notifyListeners();
+  }
+
+  void setWindowVisible(bool visible) {
+    if (windowVisible == visible) return;
+    windowVisible = visible;
+    _syncVisibilities();
+  }
+
+  void _syncVisibilities() {
+    if (_disposed) return;
+    if (!_updatingCloudVisibility && windowVisible != _appliedWindowVisible) {
+      unawaited(_applyCloudVisibility());
+    }
+    _visibilityUpdateRequested = true;
+    if (!_updatingVisibilities) unawaited(_applyVisibilities());
+  }
+
+  // Cloud sync and terminal rendering have independent native state. A stalled
+  // sync response must not delay a terminal redraw when the window restores.
+  Future<void> _applyCloudVisibility() async {
+    _updatingCloudVisibility = true;
+    try {
+      while (!_disposed && windowVisible != _appliedWindowVisible) {
+        final visible = windowVisible;
+        try {
+          await bridge.invoke('syncSetBackgrounded', {'backgrounded': !visible});
+          _appliedWindowVisible = visible;
+        } catch (_) {
+          if (visible == windowVisible) return;
+        }
+      }
+    } finally {
+      _updatingCloudVisibility = false;
+    }
+  }
+
+  // Rust dispatches FFI requests independently. Wait for each batch before
+  // sending newer values so an older update cannot win after a rapid switch.
+  Future<void> _applyVisibilities() async {
+    _updatingVisibilities = true;
+    try {
+      while (_visibilityUpdateRequested && !_disposed) {
+        _visibilityUpdateRequested = false;
+        final visible = windowVisible;
+        final updates = <Future<void>>[];
+        for (final tab in tabs) {
+          final tabVisible =
+              visible && page == OrbitPage.workspace && activeTabId == tab.tabId;
+          for (final pane in tab.panes) {
+            final sessionId = pane.sessionId;
+            if (pane._registeredSessionId != sessionId || pane._appliedVisibility == tabVisible) {
+              continue;
+            }
+            updates.add(bridge.invoke('setTerminalVisibility', {
+              'sessionId': sessionId,
+              'visible': tabVisible,
+            }).then<void>((_) {
+              if (pane.sessionId == sessionId) pane._appliedVisibility = tabVisible;
+            }).catchError((_) {}));
+          }
+        }
+        if (updates.isNotEmpty) await Future.wait(updates);
+      }
+    } finally {
+      _updatingVisibilities = false;
+    }
+  }
+
+  void _handleFrameDirty(String sid, int gen) {
+    final pane = _findPaneBySessionId(sid);
+    if (pane != null) {
+      pane.frameTick.value = gen;
+    }
+  }
+
+  void _handleCoreEvent(Map<String, dynamic> event) {
+    final type = event['type'] as String?;
+    switch (type) {
+      case 'frameDirty':
+        final sid = event['sessionId'] as String?;
+        final gen = (event['generation'] as num?)?.toInt() ?? 0;
+        if (sid != null) {
+          _handleFrameDirty(sid, gen);
+        }
+        break;
+      case 'sessionState':
+        final sid = event['sessionId'] as String?;
+        final state = event['state'] as String? ?? 'error';
+        final msg = event['message'] as String? ?? '';
+        final reason = event['reason'] as String?;
+        if (sid != null) {
+          if (state == 'error' || state == 'exited') {
+            final visibleChallenge = pendingTrust?.sessionId == sid;
+            _removeTrust(sid);
+            if (visibleChallenge) notifyListeners();
+          }
+          final pane = _findPaneBySessionId(sid);
+          if (pane != null) {
+            if (state == 'running' && pane._registeredSessionId != sid) break;
+            pane.state = state;
+            pane.statusMessage = msg;
+            if (reason == 'auth-failed') {
+              pendingPassword = PasswordPromptRequest(
+                title: pane.title,
+                subtitle: msg.isNotEmpty ? msg : '${pane.username}@${pane.address}:${pane.port}',
+                hostId: pane.hostId,
+                address: pane.address,
+                port: pane.port,
+                username: pane.username,
+                retryPaneId: pane.paneId,
+              );
+            }
+            notifyListeners();
+          }
+          final sftpTab = _findSftpTabBySshSessionId(sid);
+          if (sftpTab != null) {
+            if (reason == 'auth-failed') {
+              sftpTab.state = 'error';
+              sftpTab.loading = false;
+              sftpTab.error = msg.isNotEmpty ? msg : 'SSH 认证失败，请重新输入密码';
+              pendingPassword = PasswordPromptRequest(
+                title: 'SFTP · ${sftpTab.title}',
+                subtitle: msg.isNotEmpty ? msg : sftpTab.subtitle,
+                hostId: sftpTab.host?.id,
+                address: sftpTab.address,
+                port: sftpTab.port,
+                username: sftpTab.username,
+                sftpPageTab: true,
+                retrySftpTabId: sftpTab.tabId,
+                initialPath: sftpTab.initialPath,
+              );
+              notifyListeners();
+            } else if (state == 'error' || state == 'exited') {
+              sftpTab.state = state;
+              sftpTab.loading = false;
+              if (msg.isNotEmpty) {
+                sftpTab.error = msg;
+              }
+              notifyListeners();
+            }
+          }
+        }
+        break;
+      case 'hostTrust':
+        final challenge = HostTrustChallengeModel.fromJson(event);
+        _removeTrust(challenge.sessionId);
+        _trustQueue.add(challenge);
+        notifyListeners();
+        break;
+      case 'sftpProgress':
+        final item = SftpTransferModel.fromJson(event);
+        final previous = _transfers[item.transferId];
+        _transfers[item.transferId] = item;
+        if (item.status == 'running' && previous?.status != 'running') {
+          transferQueueOpen = true;
+        }
+        if (item.isActive != (previous?.isActive ?? false)) {
+          _activeTransferCount.value += item.isActive ? 1 : -1;
+        }
+        _transferUpdates.value++;
+
+        if (!item.isActive) {
+          final waiter = _downloadWaiters.remove(item.transferId);
+          if (waiter != null && !waiter.isCompleted) {
+            waiter.complete(item);
+          }
+          final hadConflict = _conflictQueue.any((c) => c.transferId == item.transferId);
+          if (hadConflict) {
+            _conflictQueue.removeWhere((c) => c.transferId == item.transferId);
+            notifyListeners();
+          }
+          if (item.direction == 'upload' &&
+              (item.status == 'completed' || item.status == 'cancelled')) {
+            unawaited(cleanupStagedUploadFile(item.localPath));
+          }
+        }
+
+        if (item.status == 'completed' && item.direction == 'upload') {
+          _scheduleUploadDirRefresh(item.sessionId, item.remotePath);
+        }
+        break;
+      case 'sftpConflict':
+        final prompt = SftpConflictPromptModel.fromJson(event);
+        _conflictQueue.removeWhere((c) => c.promptId == prompt.promptId);
+        _conflictQueue.add(prompt);
+        notifyListeners();
+        break;
+      case 'syncStatus':
+        final rawStatus = event['status'] as Map<String, dynamic>?;
+        if (rawStatus != null) {
+          syncStatus = SyncStatusModel.fromJson(rawStatus);
+          notifyListeners();
+        }
+        break;
+      case 'syncDataChanged':
+        unawaited(refreshInventory());
+        unawaited(refreshKnownHosts());
+        break;
+    }
+  }
+
+  TerminalPaneState? _findPaneBySessionId(String sessionId) {
+    for (final tab in tabs) {
+      for (final p in tab.panes) {
+        if (p.sessionId == sessionId) return p;
+      }
+    }
+    return null;
+  }
+
+  TerminalPaneState? _findPaneById(String paneId) {
+    for (final tab in tabs) {
+      for (final p in tab.panes) {
+        if (p.paneId == paneId) return p;
+      }
+    }
+    return null;
+  }
+
+  SftpTabState? _findSftpTabById(String tabId) {
+    for (final tab in sftpTabs) {
+      if (tab.tabId == tabId) return tab;
+    }
+    return null;
+  }
+
+  SftpTabState? _findSftpTabBySshSessionId(String sshSessionId) {
+    for (final tab in sftpTabs) {
+      if (tab.sshSessionId == sshSessionId) return tab;
+    }
+    return null;
+  }
+
+  // ---- Host / Group / KnownHosts / Preferences CRUD ----
+
+  Future<void> saveHost(Map<String, dynamic> input) async {
+    await bridge.invoke('saveHost', input);
+    await refreshInventory();
+    showNotice('主机配置已保存');
+  }
+
+  Future<void> deleteHost(String id) async {
+    await bridge.invoke('deleteHost', {'id': id});
+    await refreshInventory();
+    showNotice('主机已删除');
+  }
+
+  Future<void> saveGroup({String? id, required String name, required String color}) async {
+    await bridge.invoke('saveGroup', {
+      'id': ?id,
+      'name': name,
+      'color': color,
+    });
+    await refreshInventory();
+  }
+
+  Future<void> deleteGroup(String id) async {
+    await bridge.invoke('deleteGroup', {'id': id});
+    await refreshInventory();
+  }
+
+  Future<void> removeKnownHost(String hostKey) async {
+    await bridge.invoke('removeKnownHost', {'hostKey': hostKey});
+    await refreshKnownHosts();
+    showNotice('已移除信任指纹：$hostKey');
+  }
+
+  Future<void> refreshInventory() async {
+    final rawHosts = await bridge.invoke('listHosts', const {}) as List<dynamic>;
+    final rawGroups = await bridge.invoke('listGroups', const {}) as List<dynamic>;
+    hosts = rawHosts.map((e) => HostModel.fromJson(e as Map<String, dynamic>)).toList();
+    groups = rawGroups.map((e) => HostGroupModel.fromJson(e as Map<String, dynamic>)).toList();
+    notifyListeners();
+  }
+
+  Future<void> refreshKnownHosts() async {
+    final raw = await bridge.invoke('listKnownHosts', const {}) as List<dynamic>;
+    knownHosts = raw.map((e) => KnownHostModel.fromJson(e as Map<String, dynamic>)).toList();
+    notifyListeners();
+  }
+
+  Future<void> updatePreferences(AppPreferencesModel next) {
+    preferences = next;
+    _preferenceWrites = _preferenceWrites.then((_) async {
+      try {
+        await bridge.invoke('savePreferences', next.toJson());
+      } catch (_) {
+        if (!_disposed && identical(preferences, next)) {
+          showNotice(strings.t('typography.saveFailed'));
+        }
+      }
+    });
+    notifyListeners();
+    return _preferenceWrites;
+  }
+
+  Future<void> flushPreferences() => _preferenceWrites;
+
+  Future<void> importLegacyDb() async {
+    final res = await bridge.invoke('importLegacyDb', const {}) as Map<String, dynamic>;
+    await refreshInventory();
+    showNotice(
+      '已导入 ${res['importedHosts']} 台主机、${res['importedGroups']} 个分组（跳过 ${res['skippedHosts']} 台已存在）',
+    );
+  }
+
+  Future<void> resolveHostTrust(HostTrustChallengeModel challenge, bool accept) async {
+    if (!identical(challenge, pendingTrust)) return;
+    _removeTrust(challenge.sessionId);
+    notifyListeners();
+    await bridge.invoke('resolveHostTrust', {
+      'sessionId': challenge.sessionId,
+      'accept': accept,
+    });
+    if (accept) {
+      await refreshKnownHosts();
+    }
+  }
+
+  Future<void> resolveSftpConflict(String decision, bool applyAll) async {
+    final prompt = pendingConflict;
+    if (prompt == null) return;
+    _conflictQueue.removeWhere((c) => c.promptId == prompt.promptId);
+
+    final cascaded = <SftpConflictPromptModel>[];
+    if (applyAll && prompt.batchId != null && prompt.batchId!.isNotEmpty) {
+      _conflictQueue.removeWhere((other) {
+        if (other.batchId == prompt.batchId) {
+          cascaded.add(other);
+          return true;
+        }
+        return false;
+      });
+    }
+    notifyListeners();
+
+    await bridge.invoke('sftpResolveConflict', {
+      'promptId': prompt.promptId,
+      'decision': decision,
+      'applyAll': applyAll,
+    });
+    for (final other in cascaded) {
+      final mappedDecision = (decision == 'resume' && !other.canResume) ? 'overwrite' : decision;
+      unawaited(
+        bridge.invoke('sftpResolveConflict', {
+          'promptId': other.promptId,
+          'decision': mappedDecision,
+          'applyAll': true,
+        }).catchError((_) {}),
+      );
+    }
+  }
+
+  void dismissPasswordPrompt() {
+    pendingPassword = null;
+    notifyListeners();
+  }
+
+  Future<void> submitPasswordPrompt(String password) async {
+    final req = pendingPassword;
+    if (req == null) return;
+    pendingPassword = null;
+    notifyListeners();
+
+    if (req.retrySftpTabId != null) {
+      await reconnectSftpTab(req.retrySftpTabId!, passwordOverride: password);
+      return;
+    }
+    if (req.sftpPageTab) {
+      if (req.hostId != null) {
+        final host = hosts.where((h) => h.id == req.hostId).firstOrNull;
+        if (host != null) {
+          await openSftpHostTab(host, passwordOverride: password);
+        }
+      } else if (req.address != null && req.username != null) {
+        await openQuickSftpTab(
+          username: req.username!,
+          address: req.address!,
+          port: req.port,
+          password: password,
+          initialPath: req.initialPath ?? '~',
+        );
+      }
+      return;
+    }
+    if (req.standaloneSftp && req.hostId != null) {
+      final host = hosts.firstWhere((h) => h.id == req.hostId);
+      await openStandaloneSftp(host, passwordOverride: password);
+      return;
+    }
+    if (req.retryPaneId != null) {
+      final pane = _findPaneById(req.retryPaneId!);
+      if (pane != null) {
+        await reconnectPane(pane, passwordOverride: password);
+      }
+      return;
+    }
+    if (req.hostId != null) {
+      final host = hosts.firstWhere((h) => h.id == req.hostId);
+      await openHostTab(host, passwordOverride: password);
+    } else if (req.address != null && req.username != null) {
+      await openQuickConnect(
+        username: req.username!,
+        address: req.address!,
+        port: req.port,
+        password: password,
+      );
+    }
+  }
+
+  // ---- SSH Tabs & Split Panes ----
+
+  Future<void> openHostTab(
+    HostModel host, {
+    String? passwordOverride,
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+  }) async {
+    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+      pendingPassword = PasswordPromptRequest(
+        title: host.name,
+        subtitle: '${host.username}@${host.address}:${host.port}',
+        hostId: host.id,
+        address: host.address,
+        port: host.port,
+        username: host.username,
+      );
+      notifyListeners();
+      return;
+    }
+
+    final paneId = _nextId('pane');
+    final sessionId = _nextId('ssh');
+    final pane = TerminalPaneState(
+      paneId: paneId,
+      sessionId: sessionId,
+      hostId: host.id,
+      title: host.name,
+      address: host.address,
+      port: host.port,
+      username: host.username,
+    );
+
+    final cur = activeTab;
+    if (splitInActiveTab && cur != null && cur.canAddPane) {
+      cur.splitAxis = splitAxis;
+      cur.panes.add(pane);
+      cur.focusedPaneId = pane.paneId;
+    } else {
+      final tab = WorkspaceTabState(
+        tabId: _nextId('tab'),
+        panes: [pane],
+        focusedPaneId: pane.paneId,
+      );
+      tabs.add(tab);
+      activeTabId = tab.tabId;
+    }
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+
+    await _connectPane(pane, passwordOverride: passwordOverride);
+  }
+
+  Future<void> openQuickConnect({
+    required String username,
+    required String address,
+    int port = 22,
+    String? password,
+  }) async {
+    final pane = TerminalPaneState(
+      paneId: _nextId('pane'),
+      sessionId: _nextId('ssh'),
+      title: '$username@$address',
+      address: address,
+      port: port,
+      username: username,
+    );
+    final tab = WorkspaceTabState(
+      tabId: _nextId('tab'),
+      panes: [pane],
+      focusedPaneId: pane.paneId,
+    );
+    tabs.add(tab);
+    activeTabId = tab.tabId;
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+
+    await _connectPane(pane, passwordOverride: password);
+  }
+
+  Future<void> _connectPane(TerminalPaneState pane, {String? passwordOverride}) async {
+    final attemptSid = pane.sessionId;
+    final initialSize = (pane.cols, pane.rows);
+    pane._inputTail = Future.value();
+    pane._pendingInputBytes = 0;
+    pane.state = 'connecting';
+    pane.statusMessage = '正在连接 ${pane.address}:${pane.port}...';
+    notifyListeners();
+    try {
+      await bridge.invoke('openSshSession', {
+        'sessionId': attemptSid,
+        'hostId': ?pane.hostId,
+        if (pane.hostId == null) 'address': pane.address,
+        if (pane.hostId == null) 'port': pane.port,
+        if (pane.hostId == null) 'username': pane.username,
+        'password': ?passwordOverride,
+        'mode': 'shell',
+        'cols': initialSize.$1,
+        'rows': initialSize.$2,
+      });
+      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      pane._registeredSessionId = attemptSid;
+      pane._appliedSize = initialSize;
+      if (pane.state != 'exited' && pane.state != 'error') {
+        pane.state = 'running';
+        pane.statusMessage = '';
+      }
+      unawaited(_syncPaneSize(pane));
+      notifyListeners();
+      pane._appliedVisibility = null;
+      _syncVisibilities();
+      await refreshInventory();
+    } catch (e) {
+      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      pane.state = 'error';
+      pane.statusMessage = e.toString().replaceFirst('Exception: ', '');
+      notifyListeners();
+    }
+  }
+
+  Future<void> reconnectPane(TerminalPaneState pane, {String? passwordOverride}) async {
+    final oldSid = pane.sessionId;
+    final reattachSftp = sftpDrawerOpen && activeSftpSshSessionId == oldSid;
+    _removeTrust(oldSid);
+    if (activeSftpSshSessionId == oldSid) {
+      _clearActiveSftpTarget();
+    }
+    unawaited(bridge.invoke('closeSession', {'sessionId': oldSid}).catchError((_) {}));
+    pane.searchOpen = false;
+    pane.searchPattern = '';
+    pane.searchStep = 0;
+    pane.searchTotal = 0;
+    pane.searchActiveIndex = -1;
+    pane.sessionId = _nextId('ssh');
+    pane.frameTick.value = 0;
+    await _connectPane(pane, passwordOverride: passwordOverride);
+    if (reattachSftp &&
+        _findPaneById(pane.paneId) != null &&
+        pane.state != 'error' &&
+        activeSftpSessionId == null &&
+        !sftpLoading) {
+      await attachSftpToSshSession(pane.sessionId, pane.title);
+    }
+  }
+
+  void activateTab(String tabId, {String? paneId}) {
+    if (paneId != null) {
+      final tab = _tabById(tabId);
+      if (tab != null &&
+          tab.focusedPaneId != paneId &&
+          tab.panes.any((pane) => pane.paneId == paneId)) {
+        if (tabId == activeTabId && page == OrbitPage.workspace) {
+          focusPane(tab, paneId);
+          return;
+        }
+        tab.focusedPaneId = paneId;
+      }
+    }
+    restoreTabSelection(tabId, OrbitPage.workspace);
+  }
+
+  void restoreTabSelection(String? tabId, OrbitPage nextPage) {
+    final nextTabId = tabId == null || _tabById(tabId) != null ? tabId : activeTabId;
+    if (activeTabId == nextTabId && page == nextPage) return;
+    activeTabId = nextTabId;
+    page = nextPage;
+    _syncVisibilities();
+    notifyListeners();
+  }
+
+  void reorderTab(String tabId, {String? targetTabId, bool after = false}) {
+    if (tabId == targetTabId) return;
+    final from = tabs.indexWhere((tab) => tab.tabId == tabId);
+    final target = targetTabId == null
+        ? tabs.length
+        : tabs.indexWhere((tab) => tab.tabId == targetTabId);
+    if (from < 0 || target < 0) return;
+    var to = target + (targetTabId != null && after ? 1 : 0);
+    if (from < to) to--;
+    if (from == to) return;
+    final moved = tabs.removeAt(from);
+    tabs.insert(to, moved);
+    notifyListeners();
+  }
+
+  bool canMoveTerminalToSplit(
+    TerminalDragData data,
+    String targetTabId,
+    WorkspaceSplitSide side, {
+    String? targetPaneId,
+  }) => _splitMove(data, targetTabId, side, targetPaneId) != null;
+
+  _SplitMove? _splitMove(
+    TerminalDragData data,
+    String targetTabId,
+    WorkspaceSplitSide side,
+    String? targetPaneId,
+  ) {
+    final source = _tabById(data.tabId);
+    final target = _tabById(targetTabId);
+    if (source == null || target == null || target.panes.isEmpty) return null;
+    if (targetPaneId != null && !target.panes.any((p) => p.paneId == targetPaneId)) {
+      return null;
+    }
+    final pane = data.paneId == null
+        ? (source.panes.length == 1 ? source.panes.single : null)
+        : source.panes.where((p) => p.paneId == data.paneId).firstOrNull;
+    if (pane == null) return null;
+
+    if (source != target) {
+      if (!target.canAddPane) return null;
+    } else {
+      if (source.canAddPane) return null;
+      if (source.splitAxis == side.axis) {
+        final wouldSwap = (source.panes.first == pane) != side.before;
+        if (!wouldSwap || targetPaneId == null || targetPaneId == pane.paneId) return null;
+      }
+    }
+    return (source: source, target: target, pane: pane);
+  }
+
+  bool moveTerminalToSplit(
+    TerminalDragData data,
+    String targetTabId,
+    WorkspaceSplitSide side, {
+    String? targetPaneId,
+  }) {
+    final move = _splitMove(data, targetTabId, side, targetPaneId);
+    if (move == null) return false;
+    final (:source, :target, :pane) = move;
+    final ratio = source == target && target.splitAxis == side.axis
+        ? 1 - target.splitRatio
+        : 0.5;
+    if (source == target) {
+      source.panes.remove(pane);
+    } else {
+      _takePane(source, pane);
+    }
+    target.panes.insert(side.before ? 0 : target.panes.length, pane);
+    target.splitAxis = side.axis;
+    target.splitRatio = ratio;
+    _showMovedPane(target, pane);
+    return true;
+  }
+
+  bool canDetachPane(TerminalDragData data) => _detachablePane(data) != null;
+
+  (WorkspaceTabState, TerminalPaneState)? _detachablePane(TerminalDragData data) {
+    final tab = _tabById(data.tabId);
+    if (tab == null || tab.canAddPane || data.paneId == null) return null;
+    final pane = tab.panes.where((p) => p.paneId == data.paneId).firstOrNull;
+    return pane == null ? null : (tab, pane);
+  }
+
+  bool detachPaneToTab(TerminalDragData data) {
+    final detached = _detachablePane(data);
+    if (detached == null) return false;
+    final (source, pane) = detached;
+    final tab = WorkspaceTabState(
+      tabId: _nextId('tab'),
+      panes: [pane],
+      focusedPaneId: pane.paneId,
+    );
+    _takePane(source, pane);
+    tabs.insert(tabs.indexOf(source) + 1, tab);
+    _showMovedPane(tab, pane);
+    return true;
+  }
+
+  void _takePane(WorkspaceTabState tab, TerminalPaneState pane) {
+    tab.panes.remove(pane);
+    if (tab.panes.isEmpty) {
+      tabs.remove(tab);
+      return;
+    }
+    tab.splitRatio = 0.5;
+    if (tab.focusedPaneId == pane.paneId) tab.focusedPaneId = tab.panes.first.paneId;
+  }
+
+  void _showMovedPane(WorkspaceTabState tab, TerminalPaneState pane) {
+    tab.focusedPaneId = pane.paneId;
+    activeTabId = tab.tabId;
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+  }
+
+  void cycleTab() {
+    if (tabs.length < 2) return;
+    final idx = tabs.indexWhere((t) => t.tabId == activeTabId);
+    final next = tabs[(idx + 1) % tabs.length];
+    activateTab(next.tabId);
+  }
+
+  void focusPane(WorkspaceTabState tab, String paneId) {
+    tab.focusedPaneId = paneId;
+    notifyListeners();
+  }
+
+  void updateSplitRatio(WorkspaceTabState tab, double ratio) {
+    tab.splitRatio = ratio.clamp(0.22, 0.78);
+    notifyListeners();
+  }
+
+  Future<void> splitCurrentPane(Axis axis) async {
+    final cur = activeTab;
+    if (cur == null || !cur.canAddPane) return;
+    final src = cur.focusedPane;
+    if (src.hostId != null) {
+      final host = hosts.where((h) => h.id == src.hostId).firstOrNull;
+      if (host != null) {
+        await openHostTab(host, splitInActiveTab: true, splitAxis: axis);
+        return;
+      }
+    }
+    showNotice('请从左侧主机栏选择已保存主机进行分屏');
+  }
+
+  Future<void> closePane(WorkspaceTabState tab, TerminalPaneState pane) async {
+    final sid = pane.sessionId;
+    tab.panes.removeWhere((p) => p.paneId == pane.paneId);
+    pane.frameTick.dispose();
+    _removeTrust(sid);
+    if (activeSftpSshSessionId == sid) {
+      _clearActiveSftpTarget();
+    }
+    for (final ft in sftpTabs) {
+      if (!ft.ownsSshSession && ft.sshSessionId == sid) {
+        ft.state = 'exited';
+        ft.sftpSessionId = null;
+        ft.loading = false;
+        ft.error = '关联的终端会话已关闭';
+      }
+    }
+    if (tab.panes.isEmpty) {
+      tabs.removeWhere((t) => t.tabId == tab.tabId);
+      if (activeTabId == tab.tabId) {
+        activeTabId = tabs.isNotEmpty ? tabs.last.tabId : null;
+      }
+    } else {
+      tab.focusedPaneId = tab.panes.first.paneId;
+    }
+    _syncVisibilities();
+    notifyListeners();
+    await bridge.invoke('closeSession', {'sessionId': sid}).catchError((_) {});
+  }
+
+  Future<void> closeTab(String tabId) async {
+    final idx = tabs.indexWhere((t) => t.tabId == tabId);
+    if (idx < 0) return;
+    final tab = tabs.removeAt(idx);
+    if (activeTabId == tabId) {
+      activeTabId = tabs.isNotEmpty ? tabs[(idx - 1).clamp(0, tabs.length - 1)].tabId : null;
+    }
+    final sessionIds = tab.panes.map((p) => p.sessionId).toList();
+    for (final p in tab.panes) {
+      p.frameTick.dispose();
+      _removeTrust(p.sessionId);
+      if (activeSftpSshSessionId == p.sessionId) {
+        _clearActiveSftpTarget();
+      }
+      for (final ft in sftpTabs) {
+        if (!ft.ownsSshSession && ft.sshSessionId == p.sessionId) {
+          ft.state = 'exited';
+          ft.sftpSessionId = null;
+          ft.loading = false;
+          ft.error = '关联的终端会话已关闭';
+        }
+      }
+    }
+    _syncVisibilities();
+    notifyListeners();
+    for (final sid in sessionIds) {
+      await bridge.invoke('closeSession', {'sessionId': sid}).catchError((_) {});
+    }
+  }
+
+  Future<void> sendInput(String sessionId, String data, {bool clearSelection = false}) {
+    final pane = _findPaneBySessionId(sessionId);
+    if (data.isEmpty || pane == null || pane.state != 'running' ||
+        pane._registeredSessionId != sessionId) {
+      return Future.value();
+    }
+    final bytes = utf8.encode(data).length;
+    if (pane._pendingInputBytes + bytes > 2 * 1024 * 1024) {
+      showNotice('输入队列已满，本次输入未发送');
+      return Future.value();
+    }
+    pane._pendingInputBytes += bytes;
+    return pane._inputTail = pane._inputTail.then((_) async {
+      try {
+        if (_disposed || _findPaneBySessionId(sessionId) != pane || pane.state != 'running') return;
+        await bridge.invoke('sendTerminalInput', {
+          'sessionId': sessionId,
+          'data': data,
+          if (clearSelection) 'clearSelection': true,
+        });
+      } catch (error) {
+        if (!_disposed && _findPaneBySessionId(sessionId) == pane && pane.state == 'running') {
+          pane.state = 'error';
+          pane.statusMessage = '终端输入未完整写入：$error';
+          notifyListeners();
+        }
+      } finally {
+        if (pane.sessionId == sessionId) pane._pendingInputBytes -= bytes;
+      }
+    });
+  }
+
+  Future<void> resizePane(TerminalPaneState pane, int cols, int rows) async {
+    if (cols < 2 || rows < 1) return;
+    if (pane.cols == cols && pane.rows == rows) return;
+    pane.cols = cols;
+    pane.rows = rows;
+    await _syncPaneSize(pane);
+  }
+
+  Future<void> _syncPaneSize(TerminalPaneState pane) async {
+    final sid = pane.sessionId;
+    if (pane._registeredSessionId != sid || pane._resizingSessionId == sid) return;
+    pane._resizingSessionId = sid;
+    try {
+      while (!_disposed && _findPaneBySessionId(sid) == pane) {
+        final size = (pane.cols, pane.rows);
+        if (size == pane._appliedSize) break;
+        await bridge.invoke('resizeTerminal', {'sessionId': sid, 'cols': size.$1, 'rows': size.$2});
+        if (pane.sessionId != sid) break;
+        pane._appliedSize = size;
+      }
+    } catch (_) {
+      // A closing shell can release its channel before the last layout update.
+    } finally {
+      if (pane._resizingSessionId == sid) pane._resizingSessionId = null;
+    }
+  }
+
+  Future<void> scrollTerminal(String sessionId, int deltaLines) async {
+    await bridge.invoke('scrollTerminal', {
+      'sessionId': sessionId,
+      'deltaLines': deltaLines,
+    }).catchError((_) {});
+  }
+
+  Future<void> clearTerminal(String sessionId) async {
+    await bridge.invoke('clearTerminal', {'sessionId': sessionId}).catchError((_) {});
+  }
+
+  Future<void> selectAllTerminal(String sessionId) async {
+    await bridge.invoke('selectAllTerminal', {'sessionId': sessionId}).catchError((_) {});
+  }
+
+  Future<void> setSelection(
+    String sessionId,
+    int startRow,
+    int startCol,
+    int endRow,
+    int endCol,
+  ) async {
+    await bridge.invoke('setTerminalSelection', {
+      'sessionId': sessionId,
+      'startRow': startRow,
+      'startCol': startCol,
+      'endRow': endRow,
+      'endCol': endCol,
+    }).catchError((_) {});
+  }
+
+  Future<void> clearSelection(String sessionId) async {
+    await bridge.invoke('clearTerminalSelection', {'sessionId': sessionId}).catchError((_) {});
+  }
+
+  Future<String> extractSelection(String sessionId) async {
+    final pane = _findPaneBySessionId(sessionId);
+    if (pane != null && pane.state != 'running' && pane.state != 'exited') return '';
+    try {
+      final raw =
+          await bridge.invoke('extractSelection', {'sessionId': sessionId}) as Map<String, dynamic>;
+      return raw['text'] as String? ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  void setPaneSearchOpen(TerminalPaneState pane, bool open) {
+    if (pane.searchOpen == open) return;
+    pane.searchOpen = open;
+    if (!open) {
+      pane.searchStep = 0;
+      pane.searchTotal = 0;
+      pane.searchActiveIndex = -1;
+      unawaited(searchPane(pane, pattern: ''));
+    }
+    notifyListeners();
+  }
+
+  Future<void> searchPane(
+    TerminalPaneState pane, {
+    required String pattern,
+    bool caseSensitive = false,
+    bool regex = false,
+    bool wholeWord = false,
+    int step = 0,
+    bool debounce = false,
+  }) async {
+    final sid = pane.sessionId;
+    final sequence = ++pane._searchSequence;
+    pane.searchPattern = pattern;
+    bool current() => !_disposed && sequence == pane._searchSequence &&
+        pane.sessionId == sid && _findPaneBySessionId(sid) == pane;
+    if (debounce && pattern.isNotEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+    }
+    if (!current()) return;
+    if (pane.state != 'running' && pane.state != 'exited') {
+      pane.searchTotal = 0;
+      pane.searchActiveIndex = -1;
+      notifyListeners();
+      return;
+    }
+    try {
+      final raw = await bridge.invoke('searchTerminal', {
+        'sessionId': sid,
+        'sequence': sequence,
+        'pattern': pattern,
+        'caseSensitive': caseSensitive,
+        'regex': regex,
+        'wholeWord': wholeWord,
+        'step': step,
+      });
+      if (!current() || raw is! Map<String, dynamic>) return;
+      pane.searchTotal = (raw['total'] as num?)?.toInt() ?? 0;
+      pane.searchActiveIndex = (raw['activeIndex'] as num?)?.toInt() ?? -1;
+    } catch (_) {
+      if (!current()) return;
+      pane.searchTotal = 0;
+      pane.searchActiveIndex = -1;
+    }
+    notifyListeners();
+  }
+
+  // ---- SFTP Operations ----
+
+  Future<void> toggleSftpDrawer({TerminalPaneState? pane}) async {
+    if (pane != null) {
+      sftpDrawerOpen = true;
+      page = OrbitPage.workspace;
+      notifyListeners();
+      await attachSftpToSshSession(pane.sessionId, pane.title);
+      return;
+    }
+    sftpDrawerOpen = !sftpDrawerOpen;
+    notifyListeners();
+    if (sftpDrawerOpen && activeSftpSessionId == null) {
+      final fp = focusedPane;
+      if (fp != null && fp.state == 'running') {
+        await attachSftpToSshSession(fp.sessionId, fp.title);
+      }
+    }
+  }
+
+  void setSftpDrawerWidth(double width) {
+    sftpDrawerWidth = width.clamp(320.0, 680.0);
+    notifyListeners();
+  }
+
+  void _releaseDrawerPreviousTarget({String? keepSshSessionId}) {
+    final prevSftpId = activeSftpSessionId;
+    final prevSshId = activeSftpSshSessionId;
+    if (prevSshId != null &&
+        prevSshId != keepSshSessionId &&
+        _standaloneSftpSessions.remove(prevSshId) != null) {
+      unawaited(bridge.invoke('closeSession', {'sessionId': prevSshId}).catchError((_) {}));
+      return;
+    }
+    if (prevSftpId != null) {
+      unawaited(bridge.invoke('closeSftp', {'sftpSessionId': prevSftpId}).catchError((_) {}));
+    }
+  }
+
+  int _beginSftpSessionSwitch({required String title, String? sshSessionId}) {
+    final seq = ++_sftpSwitchSeq;
+    ++_sftpRefreshSeq;
+    _releaseDrawerPreviousTarget(keepSshSessionId: sshSessionId);
+    activeSftpSessionId = null;
+    activeSftpSshSessionId = sshSessionId;
+    sftpTargetTitle = title;
+    sftpPath = '~';
+    sftpParentPath = '/';
+    sftpEntries = [];
+    sftpFsInfo = null;
+    sftpBackStack.clear();
+    sftpForwardStack.clear();
+    sftpError = null;
+    sftpLoading = true;
+    return seq;
+  }
+
+  void _clearActiveSftpTarget() {
+    ++_sftpSwitchSeq;
+    ++_sftpRefreshSeq;
+    _releaseDrawerPreviousTarget();
+    activeSftpSshSessionId = null;
+    activeSftpSessionId = null;
+    sftpTargetTitle = '';
+    sftpPath = '~';
+    sftpParentPath = '/';
+    sftpEntries = [];
+    sftpFsInfo = null;
+    sftpBackStack.clear();
+    sftpForwardStack.clear();
+    sftpError = null;
+    sftpLoading = false;
+  }
+
+  void _scheduleUploadDirRefresh(String sftpSessionId, String remoteFilePath) {
+    if (_disposed) return;
+    _uploadRefreshTimers[sftpSessionId]?.cancel();
+    _uploadRefreshTimers[sftpSessionId] = Timer(const Duration(milliseconds: 280), () {
+      _uploadRefreshTimers.remove(sftpSessionId);
+      if (_disposed) return;
+      final idx = remoteFilePath.lastIndexOf('/');
+      final parentDir = idx <= 0 ? '/' : remoteFilePath.substring(0, idx);
+      if (sftpSessionId == activeSftpSessionId &&
+          (sftpPath == parentDir || remoteFilePath.startsWith('$sftpPath/'))) {
+        unawaited(refreshSftp(silent: true));
+      }
+      for (final ft in sftpTabs) {
+        if (ft.sftpSessionId == sftpSessionId &&
+            (ft.currentPath == parentDir || remoteFilePath.startsWith('${ft.currentPath}/'))) {
+          unawaited(refreshSftpTab(tabId: ft.tabId, silent: true));
+        }
+      }
+    });
+  }
+
+  Future<void> attachSftpToSshSession(
+    String sshSessionId,
+    String title, {
+    int? inheritedSwitchSeq,
+  }) async {
+    final switchSeq = inheritedSwitchSeq ??
+        _beginSftpSessionSwitch(title: title, sshSessionId: sshSessionId);
+    if (switchSeq != _sftpSwitchSeq) return;
+    if (inheritedSwitchSeq != null) {
+      activeSftpSshSessionId = sshSessionId;
+      sftpTargetTitle = title;
+    }
+    notifyListeners();
+    try {
+      final res =
+          await bridge.invoke('openSftp', {'sshSessionId': sshSessionId}) as Map<String, dynamic>;
+      if (switchSeq != _sftpSwitchSeq) return;
+      activeSftpSessionId = res['sftpSessionId'] as String;
+      sftpPath = res['home'] as String? ?? '/';
+      sftpParentPath = '/';
+      await refreshSftp(path: sftpPath);
+    } catch (e) {
+      if (switchSeq != _sftpSwitchSeq) return;
+      activeSftpSessionId = null;
+      sftpError = e.toString().replaceFirst('Exception: ', '');
+      sftpEntries = [];
+      sftpLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> openStandaloneSftp(HostModel host, {String? passwordOverride}) async {
+    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+      pendingPassword = PasswordPromptRequest(
+        title: 'SFTP · ${host.name}',
+        subtitle: '${host.username}@${host.address}:${host.port}',
+        hostId: host.id,
+        address: host.address,
+        port: host.port,
+        username: host.username,
+        standaloneSftp: true,
+      );
+      notifyListeners();
+      return;
+    }
+    page = OrbitPage.workspace;
+    sftpDrawerOpen = true;
+    final targetTitle = '${host.name} (SFTP)';
+    final sshId = _nextId('sftp-ssh');
+    final switchSeq = _beginSftpSessionSwitch(title: targetTitle, sshSessionId: sshId);
+    notifyListeners();
+
+    try {
+      await bridge.invoke('openSshSession', {
+        'sessionId': sshId,
+        'hostId': host.id,
+        'password': ?passwordOverride,
+        'mode': 'sftp',
+      });
+      if (switchSeq != _sftpSwitchSeq) {
+        unawaited(bridge.invoke('closeSession', {'sessionId': sshId}).catchError((_) {}));
+        return;
+      }
+      _standaloneSftpSessions[sshId] = targetTitle;
+      await attachSftpToSshSession(sshId, targetTitle, inheritedSwitchSeq: switchSeq);
+    } catch (e) {
+      if (switchSeq != _sftpSwitchSeq) return;
+      activeSftpSshSessionId = null;
+      activeSftpSessionId = null;
+      sftpEntries = [];
+      sftpError = e.toString().replaceFirst('Exception: ', '');
+      sftpLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshSftp({
+    String? path,
+    bool recordHistory = true,
+    bool silent = false,
+  }) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null) return;
+    final switchSeq = _sftpSwitchSeq;
+    final reqSeq = ++_sftpRefreshSeq;
+    final previousPath = sftpPath;
+    final targetPath = path ?? sftpPath;
+    if (!silent) {
+      sftpLoading = true;
+      sftpError = null;
+      notifyListeners();
+    }
+    try {
+      final raw = await bridge.invoke('sftpList', {
+        'sftpSessionId': sftpId,
+        'path': targetPath,
+      }) as Map<String, dynamic>;
+      if (switchSeq != _sftpSwitchSeq ||
+          reqSeq != _sftpRefreshSeq ||
+          activeSftpSessionId != sftpId) {
+        return;
+      }
+      final res = SftpListResultModel.fromJson(raw);
+      if (recordHistory &&
+          previousPath.isNotEmpty &&
+          previousPath != '~' &&
+          res.path != previousPath) {
+        if (sftpBackStack.lastOrNull != previousPath) {
+          sftpBackStack.add(previousPath);
+          if (sftpBackStack.length > 50) sftpBackStack.removeAt(0);
+        }
+        sftpForwardStack.clear();
+      }
+      sftpPath = res.path;
+      sftpParentPath = res.parentPath;
+      sftpEntries = res.entries;
+      sftpFsInfo = res.fsInfo ?? sftpFsInfo;
+      sftpError = null;
+      if (silent) notifyListeners();
+    } catch (e) {
+      if (switchSeq != _sftpSwitchSeq ||
+          reqSeq != _sftpRefreshSeq ||
+          activeSftpSessionId != sftpId) {
+        return;
+      }
+      if (!silent) {
+        sftpError = e.toString().replaceFirst('Exception: ', '');
+      }
+    } finally {
+      if (switchSeq == _sftpSwitchSeq && reqSeq == _sftpRefreshSeq) {
+        sftpLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> sftpGoBack() async {
+    if (sftpBackStack.isEmpty || activeSftpSessionId == null) return;
+    final prev = sftpBackStack.removeLast();
+    if (sftpPath.isNotEmpty && sftpPath != '~') {
+      sftpForwardStack.add(sftpPath);
+    }
+    await refreshSftp(path: prev, recordHistory: false);
+  }
+
+  Future<void> sftpGoForward() async {
+    if (sftpForwardStack.isEmpty || activeSftpSessionId == null) return;
+    final next = sftpForwardStack.removeLast();
+    if (sftpPath.isNotEmpty && sftpPath != '~') {
+      sftpBackStack.add(sftpPath);
+    }
+    await refreshSftp(path: next, recordHistory: false);
+  }
+
+  void setSftpFilter(String v) {
+    sftpFilter = v;
+    notifyListeners();
+  }
+
+  void setSftpSort(String field) {
+    if (sftpSortBy == field) {
+      sftpSortAsc = !sftpSortAsc;
+    } else {
+      sftpSortBy = field;
+      sftpSortAsc = true;
+    }
+    notifyListeners();
+  }
+
+  Future<void> sftpMkdir(String name) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null || name.trim().isEmpty) return;
+    final target = sftpPath == '/' ? '/${name.trim()}' : '$sftpPath/${name.trim()}';
+    await bridge.invoke('sftpMkdir', {'sftpSessionId': sftpId, 'path': target});
+    await refreshSftp();
+  }
+
+  Future<SftpEntryModel?> sftpCreateFile(String name) async {
+    final sftpId = activeSftpSessionId;
+    final clean = name.trim();
+    if (sftpId == null || clean.isEmpty) return null;
+    if (clean.contains('/') || clean.contains('\\')) {
+      throw Exception('文件名称不能包含路径分隔符');
+    }
+    final target = sftpPath == '/' ? '/$clean' : '$sftpPath/$clean';
+    final raw = await bridge.invoke('sftpCreateFile', {
+      'sftpSessionId': sftpId,
+      'path': target,
+    }) as Map<String, dynamic>;
+    await refreshSftp();
+    return SftpEntryModel.fromJson(raw);
+  }
+
+  Future<void> sftpCreateSymlink(String linkName, String targetPath) async {
+    final sftpId = activeSftpSessionId;
+    final clean = linkName.trim();
+    if (sftpId == null || clean.isEmpty || targetPath.trim().isEmpty) return;
+    final linkFull = sftpPath == '/' ? '/$clean' : '$sftpPath/$clean';
+    await bridge.invoke('sftpCreateSymlink', {
+      'sftpSessionId': sftpId,
+      'linkPath': linkFull,
+      'targetPath': targetPath.trim(),
+    });
+    await refreshSftp();
+  }
+
+  Future<void> sftpRename(String oldPath, String newName) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null || newName.trim().isEmpty) return;
+    final idx = oldPath.lastIndexOf('/');
+    final parent = idx <= 0 ? '/' : oldPath.substring(0, idx);
+    final nextPath = parent == '/' ? '/${newName.trim()}' : '$parent/${newName.trim()}';
+    await bridge.invoke('sftpRename', {
+      'sftpSessionId': sftpId,
+      'oldPath': oldPath,
+      'newPath': nextPath,
+    });
+    await refreshSftp();
+  }
+
+  Future<void> sftpChmod(String path, int mode) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null) return;
+    await bridge.invoke('sftpChmod', {
+      'sftpSessionId': sftpId,
+      'path': path,
+      'mode': mode,
+    });
+    await refreshSftp();
+  }
+
+  Future<void> sftpDelete(List<String> paths) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null || paths.isEmpty) return;
+    for (final path in paths) {
+      await bridge.invoke('sftpDelete', {
+        'sftpSessionId': sftpId,
+        'path': path,
+        'recursive': true,
+      });
+    }
+    await refreshSftp();
+  }
+
+  Future<void> sftpUploadLocalPaths(List<String> localPaths, {String? targetRemoteDir}) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null || localPaths.isEmpty) return;
+    transferQueueOpen = true;
+    _transferUpdates.value++;
+    final res = await bridge.invoke('sftpUpload', {
+      'sftpSessionId': sftpId,
+      'remoteDir': targetRemoteDir ?? sftpPath,
+      'localPaths': localPaths,
+      'speedLimitBps': preferences.sftpSpeedLimitBps,
+      'concurrency': preferences.sftpConcurrency,
+      'preserveMtime': preferences.sftpPreserveMtime,
+    });
+    if (res is Map<String, dynamic>) {
+      final skipped = (res['skippedSymlinks'] as num?)?.toInt() ?? 0;
+      if (skipped > 0) {
+        showNotice('已安全跳过 $skipped 个本地符号链接');
+      }
+    }
+  }
+
+  Future<void> sftpDownloadRemotePaths(List<String> remotePaths, String localDir) async {
+    final sftpId = activeSftpSessionId;
+    if (sftpId == null || remotePaths.isEmpty) return;
+    transferQueueOpen = true;
+    _transferUpdates.value++;
+    final res = await bridge.invoke('sftpDownload', {
+      'sftpSessionId': sftpId,
+      'remotePaths': remotePaths,
+      'localDir': localDir,
+      'speedLimitBps': preferences.sftpSpeedLimitBps,
+      'concurrency': preferences.sftpConcurrency,
+      'preserveMtime': preferences.sftpPreserveMtime,
+    });
+    if (res is Map<String, dynamic>) {
+      final skipped = (res['skippedSymlinks'] as num?)?.toInt() ?? 0;
+      if (skipped > 0) {
+        showNotice('已安全跳过 $skipped 个远端目录符号链接');
+      }
+    }
+  }
+
+  Future<void> cancelTransfer(String transferId) async {
+    await bridge.invoke('sftpCancelTransfer', {'transferId': transferId});
+  }
+
+  Future<void> retryTransfer(String transferId, {bool resume = false}) async {
+    final res = await bridge.invoke('sftpRetryTransfer', {
+      'transferId': transferId,
+      'resume': resume,
+    });
+    if (res is Map<String, dynamic> && res['retried'] == false) {
+      showNotice('所属 SFTP 会话已关闭，请重新发起传输');
+    }
+  }
+
+  Future<void> retryAllFailedTransfers() async {
+    final failedIds = _transfers.values
+        .where((t) => t.status == 'failed')
+        .map((t) => (id: t.transferId, resume: t.resumable))
+        .toList();
+    for (final item in failedIds) {
+      await retryTransfer(item.id, resume: item.resume);
+    }
+  }
+
+  Future<void> setSftpSpeedLimitLive(int bps) async {
+    unawaited(bridge.invoke('sftpSetSpeedLimit', {'speedLimitBps': bps}).catchError((_) {}));
+    await updatePreferences(preferences.copyWith(sftpSpeedLimitBps: bps));
+  }
+
+  void clearFinishedTransfers() {
+    _transfers.removeWhere((_, t) => !t.isActive);
+    _transferUpdates.value++;
+  }
+
+  void toggleTransferQueue() {
+    transferQueueOpen = !transferQueueOpen;
+    _transferUpdates.value++;
+  }
+
+  Map<String, String> get standaloneSftpSessions => Map.unmodifiable(_standaloneSftpSessions);
+
+  // ---- Independent SFTP Workbench Page (Multi-Tab) ----
+
+  void activateSftpTab(String tabId) {
+    if (activeSftpTabId == tabId && page == OrbitPage.sftp) return;
+    activeSftpTabId = tabId;
+    sftpPageFilter = '';
+    page = OrbitPage.sftp;
+    _syncVisibilities();
+    notifyListeners();
+  }
+
+  void setSftpPageFilter(String value) {
+    sftpPageFilter = value;
+    notifyListeners();
+  }
+
+  void setSftpPageSort(String field) {
+    if (sftpPageSortBy == field) {
+      sftpPageSortAsc = !sftpPageSortAsc;
+    } else {
+      sftpPageSortBy = field;
+      sftpPageSortAsc = field == 'name';
+    }
+    notifyListeners();
+  }
+
+  Future<void> openSftpHostTab(
+    HostModel host, {
+    String? passwordOverride,
+    String initialPath = '~',
+  }) async {
+    page = OrbitPage.sftp;
+    _syncVisibilities();
+    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+      pendingPassword = PasswordPromptRequest(
+        title: 'SFTP · ${host.name}',
+        subtitle: '${host.username}@${host.address}:${host.port}',
+        hostId: host.id,
+        address: host.address,
+        port: host.port,
+        username: host.username,
+        sftpPageTab: true,
+        initialPath: initialPath,
+      );
+      notifyListeners();
+      return;
+    }
+
+    final tab = SftpTabState(
+      tabId: _nextId('ftab'),
+      title: host.name,
+      subtitle: '${host.username}@${host.address}:${host.port}',
+      sourceKind: 'host',
+      sshSessionId: _nextId('sftp-page-ssh'),
+      host: host,
+      address: host.address,
+      port: host.port,
+      username: host.username,
+      initialPath: initialPath,
+    );
+    sftpTabs.add(tab);
+    activeSftpTabId = tab.tabId;
+    sftpPageFilter = '';
+    notifyListeners();
+
+    await _connectSftpTab(tab, passwordOverride: passwordOverride);
+  }
+
+  Future<void> openQuickSftpTab({
+    String? name,
+    required String username,
+    required String address,
+    int port = 22,
+    String? password,
+    String initialPath = '~',
+  }) async {
+    page = OrbitPage.sftp;
+    _syncVisibilities();
+
+    final cleanTitle = (name != null && name.trim().isNotEmpty)
+        ? name.trim()
+        : '$username@$address';
+    final tab = SftpTabState(
+      tabId: _nextId('ftab'),
+      title: cleanTitle,
+      subtitle: '$username@$address:$port',
+      sourceKind: 'quick',
+      sshSessionId: _nextId('sftp-page-ssh'),
+      address: address,
+      port: port,
+      username: username,
+      initialPath: initialPath,
+    );
+    sftpTabs.add(tab);
+    activeSftpTabId = tab.tabId;
+    sftpPageFilter = '';
+    notifyListeners();
+
+    await _connectSftpTab(tab, passwordOverride: password);
+  }
+
+  Future<void> openSftpTabFromTerminal(TerminalPaneState pane) async {
+    page = OrbitPage.sftp;
+    _syncVisibilities();
+
+    final existing = sftpTabs
+        .where((t) => !t.ownsSshSession && t.sshSessionId == pane.sessionId && t.state == 'running')
+        .firstOrNull;
+    if (existing != null) {
+      activeSftpTabId = existing.tabId;
+      sftpPageFilter = '';
+      notifyListeners();
+      return;
+    }
+
+    final host = pane.hostId == null
+        ? null
+        : hosts.where((h) => h.id == pane.hostId).firstOrNull;
+    final tab = SftpTabState(
+      tabId: _nextId('ftab'),
+      title: pane.title,
+      subtitle: '${pane.username}@${pane.address}:${pane.port}',
+      sourceKind: 'terminal',
+      sshSessionId: pane.sessionId,
+      host: host,
+      address: pane.address,
+      port: pane.port,
+      username: pane.username,
+    );
+    sftpTabs.add(tab);
+    activeSftpTabId = tab.tabId;
+    sftpPageFilter = '';
+    final seq = ++tab.connectSeq;
+    notifyListeners();
+
+    await _attachSftpChannelToTab(tab, seq);
+  }
+
+  Future<void> _connectSftpTab(SftpTabState tab, {String? passwordOverride}) async {
+    final seq = ++tab.connectSeq;
+    ++tab.listSeq;
+    final attemptSshId = tab.sshSessionId;
+    tab.state = 'connecting';
+    tab.loading = true;
+    tab.error = null;
+    tab.sftpSessionId = null;
+    notifyListeners();
+
+    try {
+      await bridge.invoke('openSshSession', {
+        'sessionId': attemptSshId,
+        'hostId': ?tab.host?.id,
+        if (tab.host == null) 'address': tab.address,
+        if (tab.host == null) 'port': tab.port,
+        if (tab.host == null) 'username': tab.username,
+        'password': ?passwordOverride,
+        'mode': 'sftp',
+      });
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != seq ||
+          tab.sshSessionId != attemptSshId) {
+        unawaited(bridge.invoke('closeSession', {'sessionId': attemptSshId}).catchError((_) {}));
+        return;
+      }
+      if (tab.host != null) {
+        unawaited(refreshInventory().catchError((_) {}));
+      }
+      await _attachSftpChannelToTab(tab, seq);
+    } catch (e) {
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != seq ||
+          tab.sshSessionId != attemptSshId) {
+        return;
+      }
+      tab.state = 'error';
+      tab.loading = false;
+      tab.error = e.toString().replaceFirst('Exception: ', '');
+      notifyListeners();
+    }
+  }
+
+  Future<void> _attachSftpChannelToTab(SftpTabState tab, int connectSeq) async {
+    try {
+      final res = await bridge.invoke('openSftp', {'sshSessionId': tab.sshSessionId})
+          as Map<String, dynamic>;
+      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
+      tab.sftpSessionId = res['sftpSessionId'] as String;
+      tab.state = 'running';
+      final resolvedHome = res['home'] as String? ?? '/';
+      final desired = (tab.initialPath.trim().isNotEmpty && tab.initialPath.trim() != '~')
+          ? tab.initialPath.trim()
+          : resolvedHome;
+      tab.currentPath = desired;
+      await refreshSftpTab(tabId: tab.tabId, path: desired);
+    } catch (e) {
+      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
+      tab.state = 'error';
+      tab.loading = false;
+      tab.error = e.toString().replaceFirst('Exception: ', '');
+      notifyListeners();
+    }
+  }
+
+  Future<void> reconnectSftpTab(String tabId, {String? passwordOverride}) async {
+    final tab = _findSftpTabById(tabId);
+    if (tab == null) return;
+    if (tab.ownsSshSession) {
+      final oldSshId = tab.sshSessionId;
+      _removeTrust(oldSshId);
+      ++tab.connectSeq;
+      ++tab.listSeq;
+      unawaited(bridge.invoke('closeSession', {'sessionId': oldSshId}).catchError((_) {}));
+      tab.sshSessionId = _nextId('sftp-page-ssh');
+      await _connectSftpTab(tab, passwordOverride: passwordOverride);
+    } else {
+      final pane = _findPaneBySessionId(tab.sshSessionId);
+      if (pane != null && pane.state == 'running') {
+        final seq = ++tab.connectSeq;
+        tab.state = 'connecting';
+        tab.loading = true;
+        tab.error = null;
+        notifyListeners();
+        await _attachSftpChannelToTab(tab, seq);
+      } else if (tab.host != null) {
+        final latest = hosts.where((h) => h.id == tab.host!.id).firstOrNull ?? tab.host!;
+        await closeSftpTab(tabId);
+        await openSftpHostTab(latest, passwordOverride: passwordOverride);
+      }
+    }
+  }
+
+  Future<void> closeSftpTab(String tabId) async {
+    final idx = sftpTabs.indexWhere((t) => t.tabId == tabId);
+    if (idx < 0) return;
+    final tab = sftpTabs.removeAt(idx);
+    ++tab.connectSeq;
+    ++tab.listSeq;
+    _removeTrust(tab.sshSessionId);
+    if (activeSftpTabId == tabId) {
+      activeSftpTabId = sftpTabs.isNotEmpty
+          ? sftpTabs[(idx - 1).clamp(0, sftpTabs.length - 1)].tabId
+          : null;
+    }
+
+    final sftpId = tab.sftpSessionId;
+    if (sftpId != null) {
+      for (final item in transfers.values) {
+        if (item.sessionId == sftpId && item.isActive) {
+          unawaited(bridge.invoke('sftpCancelTransfer', {'transferId': item.transferId}).catchError((_) {}));
+        }
+      }
+    }
+    notifyListeners();
+
+    if (tab.ownsSshSession) {
+      await bridge.invoke('closeSession', {'sessionId': tab.sshSessionId}).catchError((_) {});
+    } else if (sftpId != null) {
+      await bridge.invoke('closeSftp', {'sftpSessionId': sftpId}).catchError((_) {});
+    }
+  }
+
+  Future<void> refreshSftpTab({
+    String? tabId,
+    String? path,
+    bool recordHistory = true,
+    bool silent = false,
+  }) async {
+    final tab = tabId != null ? _findSftpTabById(tabId) : activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    if (tab == null || sftpId == null || tab.state != 'running') return;
+
+    final connSeq = tab.connectSeq;
+    final reqSeq = ++tab.listSeq;
+    final previousPath = tab.currentPath;
+    final targetPath = path ?? tab.currentPath;
+    if (!silent) {
+      tab.loading = true;
+      tab.error = null;
+      notifyListeners();
+    }
+
+    try {
+      final raw = await bridge.invoke('sftpList', {
+        'sftpSessionId': sftpId,
+        'path': targetPath,
+      }) as Map<String, dynamic>;
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != connSeq ||
+          tab.listSeq != reqSeq ||
+          tab.sftpSessionId != sftpId) {
+        return;
+      }
+      final res = SftpListResultModel.fromJson(raw);
+      if (recordHistory &&
+          previousPath.isNotEmpty &&
+          previousPath != '~' &&
+          res.path != previousPath) {
+        if (tab.backStack.lastOrNull != previousPath) {
+          tab.backStack.add(previousPath);
+          if (tab.backStack.length > 50) tab.backStack.removeAt(0);
+        }
+        tab.forwardStack.clear();
+      }
+      if (tab.tabId == activeSftpTabId && res.path != previousPath) {
+        sftpPageFilter = '';
+      }
+      tab.currentPath = res.path;
+      tab.parentPath = res.parentPath;
+      tab.entries = res.entries;
+      tab.fsInfo = res.fsInfo ?? tab.fsInfo;
+      tab.error = null;
+      if (silent) notifyListeners();
+    } catch (e) {
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != connSeq ||
+          tab.listSeq != reqSeq ||
+          tab.sftpSessionId != sftpId) {
+        return;
+      }
+      if (!silent) {
+        tab.error = e.toString().replaceFirst('Exception: ', '');
+      }
+    } finally {
+      if (_findSftpTabById(tab.tabId) != null &&
+          tab.connectSeq == connSeq &&
+          tab.listSeq == reqSeq) {
+        tab.loading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> sftpTabGoBack(String tabId) async {
+    final tab = _findSftpTabById(tabId);
+    if (tab == null || tab.backStack.isEmpty) return;
+    final prev = tab.backStack.removeLast();
+    if (tab.currentPath.isNotEmpty && tab.currentPath != '~') {
+      tab.forwardStack.add(tab.currentPath);
+    }
+    await refreshSftpTab(tabId: tabId, path: prev, recordHistory: false);
+  }
+
+  Future<void> sftpTabGoForward(String tabId) async {
+    final tab = _findSftpTabById(tabId);
+    if (tab == null || tab.forwardStack.isEmpty) return;
+    final next = tab.forwardStack.removeLast();
+    if (tab.currentPath.isNotEmpty && tab.currentPath != '~') {
+      tab.backStack.add(tab.currentPath);
+    }
+    await refreshSftpTab(tabId: tabId, path: next, recordHistory: false);
+  }
+
+  Future<void> sftpTabMkdir(String name) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    final clean = name.trim();
+    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return;
+    if (clean.contains('/') || clean.contains('\\')) {
+      throw Exception('目录名称不能包含路径分隔符');
+    }
+    final target = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
+    await bridge.invoke('sftpMkdir', {'sftpSessionId': sftpId, 'path': target});
+    await refreshSftpTab(tabId: tab.tabId);
+  }
+
+  Future<SftpEntryModel?> sftpTabCreateFile(String name) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    final clean = name.trim();
+    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return null;
+    if (clean.contains('/') || clean.contains('\\')) {
+      throw Exception('文件名称不能包含路径分隔符');
+    }
+    final target = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
+    final raw = await bridge.invoke('sftpCreateFile', {
+      'sftpSessionId': sftpId,
+      'path': target,
+    }) as Map<String, dynamic>;
+    await refreshSftpTab(tabId: tab.tabId);
+    return SftpEntryModel.fromJson(raw);
+  }
+
+  Future<void> sftpTabCreateSymlink(String linkName, String targetPath) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    final clean = linkName.trim();
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        clean.isEmpty ||
+        targetPath.trim().isEmpty) {
+      return;
+    }
+    if (clean.contains('/') || clean.contains('\\')) {
+      throw Exception('链接名称不能包含路径分隔符');
+    }
+    final linkFull = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
+    await bridge.invoke('sftpCreateSymlink', {
+      'sftpSessionId': sftpId,
+      'linkPath': linkFull,
+      'targetPath': targetPath.trim(),
+    });
+    await refreshSftpTab(tabId: tab.tabId);
+  }
+
+  Future<void> sftpTabRename(SftpEntryModel entry, String newName) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    final clean = newName.trim();
+    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return;
+    if (clean == entry.name) return;
+    if (clean.contains('/') || clean.contains('\\')) {
+      throw Exception('名称不能包含路径分隔符');
+    }
+    final idx = entry.path.lastIndexOf('/');
+    final parent = idx <= 0 ? '/' : entry.path.substring(0, idx);
+    final nextPath = parent == '/' ? '/$clean' : '$parent/$clean';
+    await bridge.invoke('sftpRename', {
+      'sftpSessionId': sftpId,
+      'oldPath': entry.path,
+      'newPath': nextPath,
+    });
+    await refreshSftpTab(tabId: tab.tabId);
+  }
+
+  Future<void> sftpTabChmod(SftpEntryModel entry, int mode) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    if (tab == null || sftpId == null || tab.state != 'running') return;
+    await bridge.invoke('sftpChmod', {
+      'sftpSessionId': sftpId,
+      'path': entry.path,
+      'mode': mode,
+    });
+    await refreshSftpTab(tabId: tab.tabId);
+  }
+
+  Future<void> sftpTabDelete(List<SftpEntryModel> entries) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    if (tab == null || sftpId == null || tab.state != 'running' || entries.isEmpty) return;
+    for (final entry in entries) {
+      await bridge.invoke('sftpDelete', {
+        'sftpSessionId': sftpId,
+        'path': entry.path,
+        'recursive': entry.isDirLike,
+      });
+    }
+    await refreshSftpTab(tabId: tab.tabId);
+  }
+
+  Future<void> sftpTabUploadLocalPaths(
+    List<String> localPaths, {
+    String? targetRemoteDir,
+  }) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    if (tab == null || sftpId == null || tab.state != 'running' || localPaths.isEmpty) return;
+    transferQueueOpen = true;
+    _transferUpdates.value++;
+    final res = await bridge.invoke('sftpUpload', {
+      'sftpSessionId': sftpId,
+      'remoteDir': targetRemoteDir ?? tab.currentPath,
+      'localPaths': localPaths,
+      'speedLimitBps': preferences.sftpSpeedLimitBps,
+      'concurrency': preferences.sftpConcurrency,
+      'preserveMtime': preferences.sftpPreserveMtime,
+    });
+    if (res is Map<String, dynamic>) {
+      final skipped = (res['skippedSymlinks'] as num?)?.toInt() ?? 0;
+      if (skipped > 0) {
+        showNotice('已安全跳过 $skipped 个本地符号链接');
+      }
+    }
+  }
+
+  Future<void> sftpTabDownloadEntries(List<SftpEntryModel> entries, String localDir) async {
+    final tab = activeSftpTab;
+    final sftpId = tab?.sftpSessionId;
+    if (tab == null || sftpId == null || tab.state != 'running' || entries.isEmpty) return;
+    transferQueueOpen = true;
+    _transferUpdates.value++;
+    final res = await bridge.invoke('sftpDownload', {
+      'sftpSessionId': sftpId,
+      'remotePaths': entries.map((e) => e.path).toList(),
+      'localDir': localDir,
+      'speedLimitBps': preferences.sftpSpeedLimitBps,
+      'concurrency': preferences.sftpConcurrency,
+      'preserveMtime': preferences.sftpPreserveMtime,
+    });
+    if (res is Map<String, dynamic>) {
+      final skipped = (res['skippedSymlinks'] as num?)?.toInt() ?? 0;
+      if (skipped > 0) {
+        showNotice('已安全跳过 $skipped 个远端目录符号链接');
+      }
+    }
+  }
+
+  // ---- SFTP Bookmarks, Preview/Edit, External Watch & Terminal CWD Sync ----
+
+  String get drawerBookmarkGroupKey {
+    final sid = activeSftpSshSessionId;
+    if (sid != null) {
+      final pane = _findPaneBySessionId(sid);
+      if (pane != null) {
+        return pane.hostId ?? '${pane.username}@${pane.address}:${pane.port}';
+      }
+    }
+    return sftpTargetTitle.isNotEmpty ? sftpTargetTitle : 'global';
+  }
+
+  List<String> bookmarksForKey(String key) =>
+      List.unmodifiable(preferences.sftpBookmarks[key] ?? const <String>[]);
+
+  bool isPathBookmarked(String key, String remotePath) =>
+      (preferences.sftpBookmarks[key] ?? const <String>[]).contains(remotePath);
+
+  Future<void> toggleSftpBookmark(String key, String remotePath) async {
+    final clean = remotePath.trim();
+    if (clean.isEmpty) return;
+    final nextMap = <String, List<String>>{
+      for (final entry in preferences.sftpBookmarks.entries)
+        entry.key: List<String>.from(entry.value),
+    };
+    final list = nextMap.putIfAbsent(key, () => <String>[]);
+    final removed = list.remove(clean);
+    if (!removed) {
+      list.add(clean);
+    }
+    if (list.isEmpty) nextMap.remove(key);
+    await updatePreferences(preferences.copyWith(sftpBookmarks: nextMap));
+    showNotice(removed ? '已取消收藏：$clean' : '已收藏路径：$clean');
+  }
+
+  Future<SftpFilePreviewModel> readSftpFilePreview({
+    required String sftpSessionId,
+    required String path,
+    int? maxBytes,
+    bool tailMode = false,
+  }) async {
+    final raw = await bridge.invoke('sftpReadPreview', {
+      'sftpSessionId': sftpSessionId,
+      'path': path,
+      'maxBytes': ?maxBytes,
+      'tailMode': tailMode,
+    }) as Map<String, dynamic>;
+    return SftpFilePreviewModel.fromJson(raw);
+  }
+
+  Future<SftpEntryModel> writeSftpFileAtomic({
+    required String sftpSessionId,
+    required String path,
+    required String content,
+    int? expectedMtime,
+    bool force = false,
+  }) async {
+    final raw = await bridge.invoke('sftpWriteFile', {
+      'sftpSessionId': sftpSessionId,
+      'path': path,
+      'content': content,
+      'expectedMtime': ?expectedMtime,
+      'force': force,
+    }) as Map<String, dynamic>;
+    final entry = SftpEntryModel.fromJson(raw);
+    _scheduleUploadDirRefresh(sftpSessionId, path);
+    return entry;
+  }
+
+  Future<void> openSftpEntryInExternalEditor({
+    required String sftpSessionId,
+    required String sessionTitle,
+    required SftpEntryModel entry,
+  }) async {
+    if (!isDesktopPlatform) return;
+    final localFile = await allocateExternalEditTempFile(sessionTitle, entry.name);
+    final localDir = localFile.parent.path;
+    final res = await bridge.invoke('sftpDownload', {
+      'sftpSessionId': sftpSessionId,
+      'remotePaths': [entry.path],
+      'localDir': localDir,
+      'conflictDecision': 'overwrite',
+    }) as Map<String, dynamic>;
+    final ids = (res['transferIds'] as List<dynamic>? ?? const []).map((e) => '$e').toList();
+    if (ids.isNotEmpty) {
+      final tid = ids.first;
+      final existing = _transfers[tid];
+      if (existing == null || existing.isActive) {
+        final waiter = Completer<SftpTransferModel>();
+        _downloadWaiters[tid] = waiter;
+        final done = await waiter.future.timeout(
+          const Duration(minutes: 5),
+          onTimeout: () => throw Exception('下载文件超时'),
+        );
+        if (done.status != 'completed') {
+          throw Exception(done.error ?? '下载远端文件失败');
+        }
+      } else if (existing.status != 'completed') {
+        throw Exception(existing.error ?? '下载远端文件失败');
+      }
+    }
+
+    final downloadedFile = File(localFile.path);
+    if (!await downloadedFile.exists()) {
+      // Fallback if filename was sanitized differently by Rust
+      final files = await localFile.parent
+          .list()
+          .where((f) => f is File && !f.path.endsWith('.orbit-part'))
+          .cast<File>()
+          .toList();
+      if (files.isEmpty) throw Exception('未找到下载的本地暂存文件');
+      await _startExternalEditWatch(sftpSessionId, entry.path, files.first);
+      return;
+    }
+    await _startExternalEditWatch(sftpSessionId, entry.path, downloadedFile);
+  }
+
+  Future<void> _startExternalEditWatch(
+    String sftpSessionId,
+    String remotePath,
+    File targetFile,
+  ) async {
+    final stat = await targetFile.stat();
+    final opened = await openWithSystemDefaultApp(targetFile.path);
+    if (!opened) {
+      throw Exception('无法调用系统默认编辑器打开文件');
+    }
+    showNotice('已在外部编辑器打开，保存后将自动原子回传远端');
+
+    final idx = remotePath.lastIndexOf('/');
+    final remoteParent = idx <= 0 ? '/' : remotePath.substring(0, idx);
+
+    final watch = _ExternalEditWatch(
+      sftpSessionId: sftpSessionId,
+      remotePath: remotePath,
+      localFile: targetFile,
+      lastUploadedMtimeMs: stat.modified.millisecondsSinceEpoch,
+      lastUploadedSize: stat.size,
+    );
+
+    watch.sub = targetFile.parent.watch().listen((_) {
+      watch.debounce?.cancel();
+      watch.debounce = Timer(const Duration(milliseconds: 520), () async {
+        if (_disposed || watch.uploading) return;
+        if (!await targetFile.exists()) return;
+        final nextStat = await targetFile.stat();
+        final nextMs = nextStat.modified.millisecondsSinceEpoch;
+        if (nextMs <= watch.lastUploadedMtimeMs && nextStat.size == watch.lastUploadedSize) {
+          return;
+        }
+        watch.uploading = true;
+        watch.lastUploadedMtimeMs = nextMs;
+        watch.lastUploadedSize = nextStat.size;
+        try {
+          await bridge.invoke('sftpUpload', {
+            'sftpSessionId': sftpSessionId,
+            'remoteDir': remoteParent,
+            'localPaths': [targetFile.path],
+            'conflictDecision': 'overwrite',
+          });
+          final baseName = remotePath.substring(idx + 1);
+          showNotice('检测到外部保存，已自动回传：$baseName');
+        } catch (e) {
+          showNotice('外部编辑自动回传失败：${e.toString().replaceFirst("Exception: ", "")}');
+        } finally {
+          watch.uploading = false;
+        }
+      });
+    });
+    _externalEditWatches.add(watch);
+  }
+
+  Future<void> cdFocusedTerminalTo(String remotePath) async {
+    final fp = focusedPane;
+    if (fp == null || fp.state != 'running') {
+      showNotice('当前没有正在运行的 SSH 终端');
+      return;
+    }
+    final cmd = 'cd -- ${quotePosixShellArg(remotePath)}\r';
+    await sendInput(fp.sessionId, cmd);
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+  }
+
+  Future<void> openTerminalAtRemotePath({
+    HostModel? host,
+    String? sshSessionId,
+    required String remotePath,
+  }) async {
+    HostModel? resolvedHost = host;
+    if (resolvedHost == null && sshSessionId != null) {
+      final pane = _findPaneBySessionId(sshSessionId);
+      if (pane?.hostId != null) {
+        resolvedHost = hosts.where((h) => h.id == pane!.hostId).firstOrNull;
+      }
+      if (resolvedHost == null && pane != null) {
+        await openQuickConnect(
+          username: pane.username,
+          address: pane.address,
+          port: pane.port,
+        );
+        final created = focusedPane;
+        if (created != null && created.state == 'running' && remotePath != '~') {
+          await sendInput(created.sessionId, 'cd -- ${quotePosixShellArg(remotePath)}\r');
+        }
+        return;
+      }
+    }
+    if (resolvedHost == null) {
+      showNotice('请先保存该主机配置以新建终端会话');
+      return;
+    }
+    await openHostTab(resolvedHost);
+    final created = focusedPane;
+    if (created != null && created.state == 'running' && remotePath != '~') {
+      await sendInput(created.sessionId, 'cd -- ${quotePosixShellArg(remotePath)}\r');
+    }
+  }
+
+  Future<void> syncSftpDrawerWithTerminalCwd() async {
+    final sshId = activeSftpSshSessionId ?? focusedPane?.sessionId;
+    if (sshId == null) return;
+    try {
+      final raw = await bridge.invoke('getTerminalWorkingDir', {'sessionId': sshId})
+          as Map<String, dynamic>;
+      final cwd = raw['cwd'] as String?;
+      if (cwd != null && cwd.trim().isNotEmpty) {
+        await refreshSftp(path: cwd.trim());
+      } else {
+        showNotice('暂未捕获到终端当前目录（可在 Shell 执行一次命令或配置 OSC 7）');
+      }
+    } catch (_) {
+      showNotice('无法读取关联终端的当前工作目录');
+    }
+  }
+
+  Future<void> syncSftpTabWithTerminalCwd(String tabId) async {
+    final tab = _findSftpTabById(tabId);
+    if (tab == null) return;
+    final targetSshId = !tab.ownsSshSession ? tab.sshSessionId : focusedPane?.sessionId;
+    if (targetSshId == null) {
+      showNotice('当前标签未关联运行中的 SSH 终端');
+      return;
+    }
+    try {
+      final raw = await bridge.invoke('getTerminalWorkingDir', {'sessionId': targetSshId})
+          as Map<String, dynamic>;
+      final cwd = raw['cwd'] as String?;
+      if (cwd != null && cwd.trim().isNotEmpty) {
+        await refreshSftpTab(tabId: tabId, path: cwd.trim());
+      } else {
+        showNotice('暂未捕获到终端当前目录（可在 Shell 执行一次命令或配置 OSC 7）');
+      }
+    } catch (_) {
+      showNotice('无法读取终端当前工作目录');
+    }
+  }
+
+  // ---- E2EE Cloud Sync Operations ----
+
+  Future<void> refreshSyncBootstrap() async {
+    try {
+      final rawStatus = await bridge.invoke('syncGetStatus', const {}) as Map<String, dynamic>;
+      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(rawStatus);
+      syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
+    } catch (_) {
+      // Non-fatal during startup.
+    }
+  }
+
+  void dismissRecoveryKey() {
+    pendingRecoveryKey = null;
+    notifyListeners();
+  }
+
+  void clearSyncActionError() {
+    if (syncActionError == null) return;
+    syncActionError = null;
+    notifyListeners();
+  }
+
+  Future<T?> _runSyncAction<T>(Future<T> Function() action) async {
+    syncBusy = true;
+    syncActionError = null;
+    notifyListeners();
+    try {
+      return await action();
+    } catch (e) {
+      syncActionError = e.toString().replaceFirst('Exception: ', '');
+      return null;
+    } finally {
+      syncBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> syncLogin({
+    required String serverUrl,
+    required bool allowInsecureHttp,
+    required String email,
+    required String password,
+    required bool rememberEmail,
+    required bool keepSignedIn,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncLogin', {
+        'serverUrl': serverUrl.trim(),
+        'allowInsecureHttp': allowInsecureHttp,
+        'email': email.trim(),
+        'password': password,
+        'rememberEmail': rememberEmail,
+        'keepSignedIn': keepSignedIn,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      return true;
+    });
+    if (res == true) {
+      showNotice('已连接并登录云同步账号');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncRegister({
+    required String serverUrl,
+    required bool allowInsecureHttp,
+    required String email,
+    required String password,
+    String? inviteCode,
+    required bool rememberEmail,
+    required bool keepSignedIn,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRegister', {
+        'serverUrl': serverUrl.trim(),
+        'allowInsecureHttp': allowInsecureHttp,
+        'email': email.trim(),
+        'password': password,
+        if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
+        'rememberEmail': rememberEmail,
+        'keepSignedIn': keepSignedIn,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      return true;
+    });
+    if (res == true) {
+      showNotice('账号注册成功并已登录');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> syncLogout() async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncLogout', const {}) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      syncDevices = [];
+      syncRevisions = [];
+      pendingRecoveryKey = null;
+      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
+      showNotice('已退出同步账号并清除本地令牌');
+    });
+  }
+
+  Future<bool> syncCreateVault(String masterPassword) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncCreateVault', {
+        'masterPassword': masterPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      pendingRecoveryKey = raw['recoveryKey'] as String?;
+      return true;
+    });
+    if (res == true) {
+      showNotice('加密保管库已创建，请立即备份恢复密钥');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncUnlockVault(String masterPassword) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncUnlockVault', {
+        'masterPassword': masterPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      return true;
+    });
+    if (res == true) {
+      await refreshInventory();
+      await refreshKnownHosts();
+      showNotice('保管库已解锁并完成同步');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncRecoverVault({
+    required String recoveryKey,
+    String? newMasterPassword,
+    String? currentAccountPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRecoverVault', {
+        'recoveryKey': recoveryKey.trim(),
+        if (newMasterPassword != null && newMasterPassword.isNotEmpty)
+          'newMasterPassword': newMasterPassword,
+        if (currentAccountPassword != null && currentAccountPassword.isNotEmpty)
+          'currentAccountPassword': currentAccountPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      return true;
+    });
+    if (res == true) {
+      await refreshInventory();
+      await refreshKnownHosts();
+      showNotice('已通过恢复密钥解锁保管库');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> syncLockVault() async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncLockVault', const {}) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      showNotice('已立即锁定保管库并清除内存密钥');
+    });
+  }
+
+  Future<void> syncNow() async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncNow', const {}) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      await refreshInventory();
+      await refreshKnownHosts();
+      showNotice(syncStatus.conflicts.isEmpty ? '云端同步完成' : '检测到同步冲突，请手动选择保留版本');
+      unawaited(loadSyncManageData());
+    });
+  }
+
+  Future<void> syncResolveConflicts(List<Map<String, String>> resolutions) async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncResolveConflicts', {
+        'resolutions': resolutions,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      await refreshInventory();
+      await refreshKnownHosts();
+      showNotice('冲突已解决并完成同步');
+      unawaited(loadSyncManageData());
+    });
+  }
+
+  Future<bool> syncUpdatePreferences({
+    bool? autoSync,
+    bool? keepSignedIn,
+    String? writeMode,
+    bool? syncPasswords,
+    String? masterPassword,
+    String? currentAccountPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncUpdatePreferences', {
+        'autoSync': ?autoSync,
+        'keepSignedIn': ?keepSignedIn,
+        'writeMode': ?writeMode,
+        'syncPasswords': ?syncPasswords,
+        'masterPassword': ?masterPassword,
+        'currentAccountPassword': ?currentAccountPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      final rotated = raw['rotatedRecoveryKey'] as String?;
+      if (rotated != null && rotated.isNotEmpty) {
+        pendingRecoveryKey = rotated;
+      }
+      return rotated != null && rotated.isNotEmpty;
+    });
+    if (res != null) {
+      if (res) {
+        showNotice('已关闭密码同步、轮换保管库密钥并上传剥离密码后的文档，请备份新恢复密钥');
+        unawaited(loadSyncManageData());
+      } else if (syncPasswords == true) {
+        showNotice('已开启 SSH 密码端到端加密同步并推送当前主机密码');
+        unawaited(loadSyncManageData());
+      }
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> loadSyncManageData() async {
+    if (!syncStatus.signedIn || _disposed) return;
+    syncManageLoading = true;
+    notifyListeners();
+    try {
+      final results = await Future.wait([
+        bridge.invoke('syncListDevices', const {}).catchError((_) => const <dynamic>[]),
+        bridge.invoke('syncListRevisions', const {}).catchError((_) => const <dynamic>[]),
+      ]);
+      if (_disposed) return;
+      syncDevices = (results[0] as List<dynamic>)
+          .map((e) => SyncDeviceModel.fromJson(e as Map<String, dynamic>))
+          .toList();
+      syncRevisions = (results[1] as List<dynamic>)
+          .map((e) => SyncRevisionModel.fromJson(e as Map<String, dynamic>))
+          .toList();
+    } finally {
+      syncManageLoading = false;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> syncRevokeDevice(String deviceId) async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRevokeDevice', {'deviceId': deviceId}) as List<dynamic>;
+      syncDevices = raw.map((e) => SyncDeviceModel.fromJson(e as Map<String, dynamic>)).toList();
+      showNotice('已吊销目标设备会话');
+    });
+  }
+
+  Future<void> syncRestoreRevision(String revision) async {
+    await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRestoreRevision', {'revision': revision})
+          as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      await refreshInventory();
+      await refreshKnownHosts();
+      showNotice('已恢复至历史版本 rev-$revision');
+      unawaited(loadSyncManageData());
+    });
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _noticeTimer?.cancel();
+    _eventSub?.cancel();
+    for (final timer in _uploadRefreshTimers.values) {
+      timer.cancel();
+    }
+    _uploadRefreshTimers.clear();
+    for (final w in _externalEditWatches) {
+      unawaited(w.dispose());
+    }
+    _externalEditWatches.clear();
+    _transferUpdates.dispose();
+    _activeTransferCount.dispose();
+    for (final tab in tabs) {
+      for (final p in tab.panes) {
+        p.frameTick.dispose();
+      }
+    }
+    bridge.dispose();
+    super.dispose();
+  }
+}

@@ -1,0 +1,965 @@
+import 'dart:typed_data';
+
+import 'typography_preferences.dart';
+
+class HostModel {
+  const HostModel({
+    required this.id,
+    required this.name,
+    required this.address,
+    required this.port,
+    required this.username,
+    required this.auth,
+    required this.keepalive,
+    required this.group,
+    required this.notes,
+    required this.favorite,
+    required this.hasPassword,
+    this.lastUsedAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String name;
+  final String address;
+  final int port;
+  final String username;
+  final String auth; // 'password' | 'agent'
+  final int keepalive;
+  final String group;
+  final String notes;
+  final bool favorite;
+  final bool hasPassword;
+  final String? lastUsedAt;
+  final String updatedAt;
+
+  factory HostModel.fromJson(Map<String, dynamic> j) => HostModel(
+        id: j['id'] as String,
+        name: j['name'] as String,
+        address: j['address'] as String,
+        port: (j['port'] as num).toInt(),
+        username: j['username'] as String,
+        auth: j['auth'] as String? ?? 'password',
+        keepalive: (j['keepalive'] as num?)?.toInt() ?? 30,
+        group: j['group'] as String? ?? '',
+        notes: j['notes'] as String? ?? '',
+        favorite: j['favorite'] as bool? ?? false,
+        hasPassword: j['hasPassword'] as bool? ?? false,
+        lastUsedAt: j['lastUsedAt'] as String?,
+        updatedAt: j['updatedAt'] as String? ?? '',
+      );
+}
+
+class HostGroupModel {
+  const HostGroupModel({
+    required this.id,
+    required this.name,
+    required this.color,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String name;
+  final String color;
+  final String updatedAt;
+
+  factory HostGroupModel.fromJson(Map<String, dynamic> j) => HostGroupModel(
+        id: j['id'] as String,
+        name: j['name'] as String,
+        color: j['color'] as String? ?? '#d4af63',
+        updatedAt: j['updatedAt'] as String? ?? '',
+      );
+}
+
+class KnownHostModel {
+  const KnownHostModel({
+    required this.hostKey,
+    required this.algorithm,
+    required this.fingerprint,
+    required this.source,
+    this.updatedAt,
+  });
+
+  final String hostKey;
+  final String algorithm;
+  final String fingerprint;
+  final String source;
+  final String? updatedAt;
+
+  factory KnownHostModel.fromJson(Map<String, dynamic> j) => KnownHostModel(
+        hostKey: j['hostKey'] as String,
+        algorithm: j['algorithm'] as String,
+        fingerprint: j['fingerprint'] as String,
+        source: j['source'] as String? ?? 'orbit',
+        updatedAt: j['updatedAt'] as String?,
+      );
+}
+
+class TrayPreferencesModel {
+  const TrayPreferencesModel({
+    this.minimizeToTray = true,
+    this.closeAction = 'quit',
+    this.trayVisibility = 'when-minimized',
+  });
+
+  final bool minimizeToTray;
+  final String closeAction; // 'quit' | 'tray' | 'minimize'
+  final String trayVisibility; // 'when-minimized' | 'always'
+
+  factory TrayPreferencesModel.fromJson(Map<String, dynamic>? j) => TrayPreferencesModel(
+        minimizeToTray: j?['minimizeToTray'] as bool? ?? true,
+        closeAction: j?['closeAction'] as String? ?? 'quit',
+        trayVisibility: j?['trayVisibility'] as String? ?? 'when-minimized',
+      );
+
+  Map<String, dynamic> toJson() => {
+        'minimizeToTray': minimizeToTray,
+        'closeAction': closeAction,
+        'trayVisibility': trayVisibility,
+      };
+
+  TrayPreferencesModel copyWith({
+    bool? minimizeToTray,
+    String? closeAction,
+    String? trayVisibility,
+  }) =>
+      TrayPreferencesModel(
+        minimizeToTray: minimizeToTray ?? this.minimizeToTray,
+        closeAction: closeAction ?? this.closeAction,
+        trayVisibility: trayVisibility ?? this.trayVisibility,
+      );
+}
+
+class AppPreferencesModel {
+  const AppPreferencesModel({
+    this.locale = 'zh-CN',
+    this.highContrast = false,
+    this.terminalTheme = 'orbit-vivid',
+    this.terminalFontSize = 14.0,
+    this.terminalLineHeight = 1.28,
+    this.terminalFrameRate = 120,
+    this.terminalLigatures = true,
+    this.terminalGpuRendering = true,
+    this.terminalTypography = const TerminalTypography(),
+    this.panelTypography = const PanelTypography(),
+    this.copyOnSelect = false,
+    this.sftpShowHidden = false,
+    this.sftpSpeedLimitBps = 0,
+    this.sftpConcurrency = 4,
+    this.sftpPreserveMtime = true,
+    this.sftpDualPane = false,
+    this.sftpBookmarks = const {},
+    this.tray = const TrayPreferencesModel(),
+  });
+
+  final String locale;
+  final bool highContrast;
+  final String terminalTheme;
+  final double terminalFontSize;
+  final double terminalLineHeight;
+  final int terminalFrameRate;
+  final bool terminalLigatures;
+  final bool terminalGpuRendering;
+  final TerminalTypography terminalTypography;
+  final PanelTypography panelTypography;
+  final bool copyOnSelect;
+  final bool sftpShowHidden;
+  final int sftpSpeedLimitBps;
+  final int sftpConcurrency;
+  final bool sftpPreserveMtime;
+  final bool sftpDualPane;
+  final Map<String, List<String>> sftpBookmarks;
+  final TrayPreferencesModel tray;
+
+  factory AppPreferencesModel.fromJson(Map<String, dynamic>? j) {
+    final rawBookmarks = j?['sftpBookmarks'];
+    final parsedBookmarks = <String, List<String>>{};
+    if (rawBookmarks is Map) {
+      for (final entry in rawBookmarks.entries) {
+        final key = '${entry.key}';
+        final val = entry.value;
+        if (val is List) {
+          parsedBookmarks[key] = val.map((e) => '$e').where((s) => s.isNotEmpty).toList();
+        }
+      }
+    }
+    return AppPreferencesModel(
+      locale: j?['locale'] as String? ?? 'zh-CN',
+      highContrast: j?['highContrast'] as bool? ?? false,
+      terminalTheme: j?['terminalTheme'] as String? ?? 'orbit-vivid',
+      terminalFontSize: ((j?['terminalFontSize'] as num?)?.toDouble() ?? 14.0).clamp(10, 28),
+      terminalLineHeight: ((j?['terminalLineHeight'] as num?)?.toDouble() ?? 1.28).clamp(1.0, 1.8),
+      terminalFrameRate: (j?['terminalFrameRate'] as num?)?.toInt() ?? 120,
+      terminalLigatures: j?['terminalLigatures'] as bool? ?? true,
+      terminalGpuRendering: j?['terminalGpuRendering'] as bool? ?? true,
+      terminalTypography: TerminalTypography.fromJson(j?['terminalTypography'] as Map<String, dynamic>?),
+      panelTypography: PanelTypography.fromJson(j?['panelTypography'] as Map<String, dynamic>?),
+      copyOnSelect: j?['copyOnSelect'] as bool? ?? false,
+      sftpShowHidden: j?['sftpShowHidden'] as bool? ?? false,
+      sftpSpeedLimitBps: (j?['sftpSpeedLimitBps'] as num?)?.toInt() ?? 0,
+      sftpConcurrency: ((j?['sftpConcurrency'] as num?)?.toInt() ?? 4).clamp(1, 16),
+      sftpPreserveMtime: j?['sftpPreserveMtime'] as bool? ?? true,
+      sftpDualPane: j?['sftpDualPane'] as bool? ?? false,
+      sftpBookmarks: parsedBookmarks,
+      tray: TrayPreferencesModel.fromJson(j?['tray'] as Map<String, dynamic>?),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'locale': locale,
+        'highContrast': highContrast,
+        'terminalTheme': terminalTheme,
+        'terminalFontSize': terminalFontSize,
+        'terminalLineHeight': terminalLineHeight,
+        'terminalFrameRate': terminalFrameRate,
+        'terminalLigatures': terminalLigatures,
+        'terminalGpuRendering': terminalGpuRendering,
+        'terminalTypography': terminalTypography.toJson(),
+        'panelTypography': panelTypography.toJson(),
+        'copyOnSelect': copyOnSelect,
+        'sftpShowHidden': sftpShowHidden,
+        'sftpSpeedLimitBps': sftpSpeedLimitBps,
+        'sftpConcurrency': sftpConcurrency,
+        'sftpPreserveMtime': sftpPreserveMtime,
+        'sftpDualPane': sftpDualPane,
+        'sftpBookmarks': sftpBookmarks,
+        'tray': tray.toJson(),
+      };
+
+  AppPreferencesModel copyWith({
+    String? locale,
+    bool? highContrast,
+    String? terminalTheme,
+    double? terminalFontSize,
+    double? terminalLineHeight,
+    int? terminalFrameRate,
+    bool? terminalLigatures,
+    bool? terminalGpuRendering,
+    TerminalTypography? terminalTypography,
+    PanelTypography? panelTypography,
+    bool? copyOnSelect,
+    bool? sftpShowHidden,
+    int? sftpSpeedLimitBps,
+    int? sftpConcurrency,
+    bool? sftpPreserveMtime,
+    bool? sftpDualPane,
+    Map<String, List<String>>? sftpBookmarks,
+    TrayPreferencesModel? tray,
+  }) =>
+      AppPreferencesModel(
+        locale: locale ?? this.locale,
+        highContrast: highContrast ?? this.highContrast,
+        terminalTheme: terminalTheme ?? this.terminalTheme,
+        terminalFontSize: terminalFontSize ?? this.terminalFontSize,
+        terminalLineHeight: terminalLineHeight ?? this.terminalLineHeight,
+        terminalFrameRate: terminalFrameRate ?? this.terminalFrameRate,
+        terminalLigatures: terminalLigatures ?? this.terminalLigatures,
+        terminalGpuRendering: terminalGpuRendering ?? this.terminalGpuRendering,
+        terminalTypography: terminalTypography ?? this.terminalTypography,
+        panelTypography: panelTypography ?? this.panelTypography,
+        copyOnSelect: copyOnSelect ?? this.copyOnSelect,
+        sftpShowHidden: sftpShowHidden ?? this.sftpShowHidden,
+        sftpSpeedLimitBps: sftpSpeedLimitBps ?? this.sftpSpeedLimitBps,
+        sftpConcurrency: sftpConcurrency ?? this.sftpConcurrency,
+        sftpPreserveMtime: sftpPreserveMtime ?? this.sftpPreserveMtime,
+        sftpDualPane: sftpDualPane ?? this.sftpDualPane,
+        sftpBookmarks: sftpBookmarks ?? this.sftpBookmarks,
+        tray: tray ?? this.tray,
+      );
+}
+
+class BootstrapModel {
+  const BootstrapModel({
+    required this.platform,
+    required this.hosts,
+    required this.groups,
+    required this.knownHosts,
+    required this.preferences,
+    required this.encryptionAvailable,
+    required this.encryptionBackend,
+    required this.agentAvailable,
+    required this.legacyDbDetected,
+  });
+
+  final String platform;
+  final List<HostModel> hosts;
+  final List<HostGroupModel> groups;
+  final List<KnownHostModel> knownHosts;
+  final AppPreferencesModel preferences;
+  final bool encryptionAvailable;
+  final String encryptionBackend;
+  final bool agentAvailable;
+  final bool legacyDbDetected;
+
+  factory BootstrapModel.fromJson(Map<String, dynamic> j) {
+    final enc = j['encryption'] as Map<String, dynamic>? ?? const {};
+    return BootstrapModel(
+      platform: j['platform'] as String? ?? 'windows',
+      hosts: (j['hosts'] as List<dynamic>? ?? const [])
+          .map((e) => HostModel.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      groups: (j['groups'] as List<dynamic>? ?? const [])
+          .map((e) => HostGroupModel.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      knownHosts: (j['knownHosts'] as List<dynamic>? ?? const [])
+          .map((e) => KnownHostModel.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      preferences: AppPreferencesModel.fromJson(j['preferences'] as Map<String, dynamic>?),
+      encryptionAvailable: enc['available'] as bool? ?? false,
+      encryptionBackend: enc['backend'] as String? ?? 'unknown',
+      agentAvailable: j['agentAvailable'] as bool? ?? false,
+      legacyDbDetected: j['legacyDbDetected'] as bool? ?? false,
+    );
+  }
+}
+
+class HostTrustChallengeModel {
+  const HostTrustChallengeModel({
+    required this.sessionId,
+    required this.address,
+    required this.port,
+    required this.algorithm,
+    required this.fingerprint,
+    this.previousFingerprint,
+  });
+
+  final String sessionId;
+  final String address;
+  final int port;
+  final String algorithm;
+  final String fingerprint;
+  final String? previousFingerprint;
+
+  factory HostTrustChallengeModel.fromJson(Map<String, dynamic> j) => HostTrustChallengeModel(
+        sessionId: j['sessionId'] as String,
+        address: j['address'] as String,
+        port: (j['port'] as num).toInt(),
+        algorithm: j['algorithm'] as String,
+        fingerprint: j['fingerprint'] as String,
+        previousFingerprint: j['previousFingerprint'] as String?,
+      );
+}
+
+class SftpEntryModel {
+  const SftpEntryModel({
+    required this.name,
+    required this.path,
+    required this.kind,
+    this.targetKind,
+    this.linkTarget,
+    required this.size,
+    required this.mode,
+    required this.permissions,
+    required this.mtime,
+    required this.uid,
+    required this.gid,
+  });
+
+  final String name;
+  final String path;
+  final String kind; // 'file' | 'directory' | 'symlink' | 'other'
+  final String? targetKind;
+  final String? linkTarget;
+  final int size;
+  final int mode;
+  final String permissions;
+  final int mtime;
+  final int uid;
+  final int gid;
+
+  bool get isDirLike => kind == 'directory' || targetKind == 'directory';
+
+  factory SftpEntryModel.fromJson(Map<String, dynamic> j) => SftpEntryModel(
+        name: j['name'] as String,
+        path: j['path'] as String,
+        kind: j['kind'] as String? ?? 'file',
+        targetKind: j['targetKind'] as String?,
+        linkTarget: j['linkTarget'] as String?,
+        size: (j['size'] as num?)?.toInt() ?? 0,
+        mode: (j['mode'] as num?)?.toInt() ?? 0,
+        permissions: j['permissions'] as String? ?? '----------',
+        mtime: (j['mtime'] as num?)?.toInt() ?? 0,
+        uid: (j['uid'] as num?)?.toInt() ?? 0,
+        gid: (j['gid'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class SftpFsInfoModel {
+  const SftpFsInfoModel({
+    required this.totalBytes,
+    required this.freeBytes,
+    required this.availBytes,
+    required this.usedBytes,
+    required this.readonly,
+  });
+
+  final int totalBytes;
+  final int freeBytes;
+  final int availBytes;
+  final int usedBytes;
+  final bool readonly;
+
+  double get usedRatio => totalBytes > 0 ? (usedBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+
+  factory SftpFsInfoModel.fromJson(Map<String, dynamic> j) => SftpFsInfoModel(
+        totalBytes: (j['totalBytes'] as num?)?.toInt() ?? 0,
+        freeBytes: (j['freeBytes'] as num?)?.toInt() ?? 0,
+        availBytes: (j['availBytes'] as num?)?.toInt() ?? 0,
+        usedBytes: (j['usedBytes'] as num?)?.toInt() ?? 0,
+        readonly: j['readonly'] as bool? ?? false,
+      );
+}
+
+class SftpListResultModel {
+  const SftpListResultModel({
+    required this.path,
+    required this.parentPath,
+    required this.entries,
+    this.fsInfo,
+  });
+
+  final String path;
+  final String parentPath;
+  final List<SftpEntryModel> entries;
+  final SftpFsInfoModel? fsInfo;
+
+  factory SftpListResultModel.fromJson(Map<String, dynamic> j) => SftpListResultModel(
+        path: j['path'] as String,
+        parentPath: j['parentPath'] as String,
+        entries: (j['entries'] as List<dynamic>? ?? const [])
+            .map((e) => SftpEntryModel.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        fsInfo: j['fsInfo'] is Map<String, dynamic>
+            ? SftpFsInfoModel.fromJson(j['fsInfo'] as Map<String, dynamic>)
+            : null,
+      );
+}
+
+class SftpFilePreviewModel {
+  const SftpFilePreviewModel({
+    required this.path,
+    required this.name,
+    required this.size,
+    required this.mtime,
+    required this.mode,
+    required this.permissions,
+    required this.kind,
+    required this.truncated,
+    required this.tailMode,
+    required this.editable,
+    this.content,
+    this.base64Bytes,
+    this.mime,
+  });
+
+  final String path;
+  final String name;
+  final int size;
+  final int mtime;
+  final int mode;
+  final String permissions;
+  final String kind; // 'text' | 'image' | 'binary'
+  final bool truncated;
+  final bool tailMode;
+  final bool editable;
+  final String? content;
+  final String? base64Bytes;
+  final String? mime;
+
+  factory SftpFilePreviewModel.fromJson(Map<String, dynamic> j) => SftpFilePreviewModel(
+        path: j['path'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        size: (j['size'] as num?)?.toInt() ?? 0,
+        mtime: (j['mtime'] as num?)?.toInt() ?? 0,
+        mode: (j['mode'] as num?)?.toInt() ?? 0,
+        permissions: j['permissions'] as String? ?? '----------',
+        kind: j['kind'] as String? ?? 'text',
+        truncated: j['truncated'] as bool? ?? false,
+        tailMode: j['tailMode'] as bool? ?? false,
+        editable: j['editable'] as bool? ?? false,
+        content: j['content'] as String?,
+        base64Bytes: j['base64Bytes'] as String?,
+        mime: j['mime'] as String?,
+      );
+}
+
+class SftpTransferModel {
+  const SftpTransferModel({
+    required this.transferId,
+    required this.sessionId,
+    required this.direction,
+    required this.name,
+    required this.localPath,
+    required this.remotePath,
+    required this.totalBytes,
+    required this.transferredBytes,
+    required this.speedBps,
+    required this.status,
+    this.error,
+    this.etaSecs,
+    this.batchId,
+    this.resumable = false,
+  });
+
+  final String transferId;
+  final String sessionId;
+  final String direction; // 'upload' | 'download'
+  final String name;
+  final String localPath;
+  final String remotePath;
+  final int totalBytes;
+  final int transferredBytes;
+  final int speedBps;
+  final String status; // 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  final String? error;
+  final int? etaSecs;
+  final String? batchId;
+  final bool resumable;
+
+  double get progress =>
+      totalBytes > 0 ? (transferredBytes / totalBytes).clamp(0.0, 1.0) : (status == 'completed' ? 1.0 : 0.0);
+
+  bool get isActive => status == 'queued' || status == 'running';
+
+  factory SftpTransferModel.fromJson(Map<String, dynamic> j) => SftpTransferModel(
+        transferId: j['transferId'] as String,
+        sessionId: j['sessionId'] as String,
+        direction: j['direction'] as String? ?? 'upload',
+        name: j['name'] as String? ?? '',
+        localPath: j['localPath'] as String? ?? '',
+        remotePath: j['remotePath'] as String? ?? '',
+        totalBytes: (j['totalBytes'] as num?)?.toInt() ?? 0,
+        transferredBytes: (j['transferredBytes'] as num?)?.toInt() ?? 0,
+        speedBps: (j['speedBps'] as num?)?.toInt() ?? 0,
+        status: j['status'] as String? ?? 'queued',
+        error: j['error'] as String?,
+        etaSecs: (j['etaSecs'] as num?)?.toInt(),
+        batchId: j['batchId'] as String?,
+        resumable: j['resumable'] as bool? ?? false,
+      );
+}
+
+class SftpConflictPromptModel {
+  const SftpConflictPromptModel({
+    required this.promptId,
+    required this.transferId,
+    required this.direction,
+    required this.name,
+    required this.targetPath,
+    this.batchId,
+    this.sourceSize,
+    this.sourceMtime,
+    this.targetSize,
+    this.targetMtime,
+    this.canResume = false,
+  });
+
+  final String promptId;
+  final String transferId;
+  final String direction;
+  final String name;
+  final String targetPath;
+  final String? batchId;
+  final int? sourceSize;
+  final int? sourceMtime;
+  final int? targetSize;
+  final int? targetMtime;
+  final bool canResume;
+
+  factory SftpConflictPromptModel.fromJson(Map<String, dynamic> j) => SftpConflictPromptModel(
+        promptId: j['promptId'] as String,
+        transferId: j['transferId'] as String,
+        direction: j['direction'] as String? ?? 'upload',
+        name: j['name'] as String? ?? '',
+        targetPath: j['targetPath'] as String? ?? '',
+        batchId: j['batchId'] as String?,
+        sourceSize: (j['sourceSize'] as num?)?.toInt(),
+        sourceMtime: (j['sourceMtime'] as num?)?.toInt(),
+        targetSize: (j['targetSize'] as num?)?.toInt(),
+        targetMtime: (j['targetMtime'] as num?)?.toInt(),
+        canResume: j['canResume'] as bool? ?? false,
+      );
+}
+
+/// Zero-copy binary viewport snapshot view decoded from Rust `orbit-vt`.
+class ViewportSnapshot {
+  ViewportSnapshot(this.bytes)
+      : _data = ByteData.sublistView(bytes),
+        _u32 = _tryAlignedUint32(bytes) {
+    rebind(bytes.length);
+  }
+
+  static Uint32List? _tryAlignedUint32(Uint8List buf) {
+    if (Endian.host == Endian.little &&
+        (buf.offsetInBytes & 3) == 0 &&
+        (buf.lengthInBytes & 3) == 0) {
+      return buf.buffer.asUint32List(buf.offsetInBytes, buf.lengthInBytes >> 2);
+    }
+    return null;
+  }
+
+  static const int headerBytes = 32;
+  static const int cellBytes = 16;
+  static const int damageTrailerBytes = 12;
+
+  static const int modeAltScreen = 1 << 0;
+  static const int modeBracketedPaste = 1 << 1;
+  static const int modeAppCursor = 1 << 2;
+  static const int modeMouseReport = 1 << 3;
+
+  static const int flagBold = 1 << 0;
+  static const int flagItalic = 1 << 1;
+  static const int flagUnderline = 1 << 2;
+  static const int flagStrikeout = 1 << 3;
+  static const int flagWide = 1 << 4;
+  static const int flagWideSpacer = 1 << 5;
+  static const int flagInverse = 1 << 6;
+  static const int flagDim = 1 << 7;
+  static const int flagSelected = 1 << 8;
+  static const int flagSearchMatch = 1 << 9;
+  static const int flagSearchActive = 1 << 10;
+
+  final Uint8List bytes;
+  final ByteData _data;
+  final Uint32List? _u32;
+
+  int byteLength = 0;
+  int damageBase = 0;
+  int firstChangedRow = 0;
+  int endChangedRow = 0;
+  int generation = 0;
+  int cols = 0;
+  int rows = 0;
+  int displayOffset = 0;
+  int totalLines = 0;
+  int cursorRow = 0;
+  int cursorCol = 0;
+  int cursorShape = 0;
+  bool cursorVisible = false;
+  int modeFlags = 0;
+  int cellCount = 0;
+
+  /// Refreshes header metadata in-place after updating [bytes] without allocating.
+  void rebind(int validBytes) {
+    byteLength = validBytes;
+    generation = _data.getUint64(0, Endian.little);
+    cols = _data.getUint16(8, Endian.little);
+    rows = _data.getUint16(10, Endian.little);
+    displayOffset = _data.getUint32(12, Endian.little);
+    totalLines = _data.getUint32(16, Endian.little);
+    cursorRow = _data.getInt16(20, Endian.little);
+    cursorCol = _data.getInt16(22, Endian.little);
+    cursorShape = _data.getUint8(24);
+    cursorVisible = _data.getUint8(25) != 0;
+    modeFlags = _data.getUint16(26, Endian.little);
+    cellCount = _data.getUint32(28, Endian.little);
+    damageBase = 0;
+    firstChangedRow = 0;
+    endChangedRow = rows;
+  }
+
+  void bindNativeUpdate(int length) {
+    final trailer = length - damageTrailerBytes;
+    rebind(trailer);
+    damageBase = _data.getUint64(trailer, Endian.little);
+    firstChangedRow = _data.getUint16(trailer + 8, Endian.little);
+    endChangedRow = _data.getUint16(trailer + 10, Endian.little);
+  }
+
+  bool get bracketedPaste => (modeFlags & modeBracketedPaste) != 0;
+  bool get appCursor => (modeFlags & modeAppCursor) != 0;
+  bool get altScreen => (modeFlags & modeAltScreen) != 0;
+
+  @pragma('vm:prefer-inline')
+  int codepointAt(int index) {
+    final u32 = _u32;
+    return u32 != null
+        ? u32[8 + (index << 2)]
+        : _data.getUint32(headerBytes + (index << 4), Endian.little);
+  }
+
+  @pragma('vm:prefer-inline')
+  int fgArgbAt(int index) {
+    final u32 = _u32;
+    return u32 != null
+        ? u32[9 + (index << 2)]
+        : _data.getUint32(headerBytes + (index << 4) + 4, Endian.little);
+  }
+
+  @pragma('vm:prefer-inline')
+  int bgArgbAt(int index) {
+    final u32 = _u32;
+    return u32 != null
+        ? u32[10 + (index << 2)]
+        : _data.getUint32(headerBytes + (index << 4) + 8, Endian.little);
+  }
+
+  @pragma('vm:prefer-inline')
+  int flagsAt(int index) {
+    final u32 = _u32;
+    return u32 != null
+        ? (u32[11 + (index << 2)] & 0xFFFF)
+        : _data.getUint16(headerBytes + (index << 4) + 12, Endian.little);
+  }
+}
+
+String formatBytes(int bytes) {
+  if (bytes < 0) return '—';
+  if (bytes < 1024) return '$bytes B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  var value = bytes / 1024;
+  var idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  final text = value >= 100
+      ? value.toStringAsFixed(0)
+      : value >= 10
+          ? value.toStringAsFixed(1)
+          : value.toStringAsFixed(2);
+  return '$text ${units[idx]}';
+}
+
+String formatSpeed(int bps) => bps <= 0 ? '0 B/s' : '${formatBytes(bps)}/s';
+
+String formatEta(int? secs) {
+  if (secs == null || secs <= 0) return '';
+  if (secs < 60) return '${secs}s';
+  final mins = secs ~/ 60;
+  final remSecs = secs % 60;
+  if (mins < 60) return '${mins}m ${remSecs.toString().padLeft(2, '0')}s';
+  final hours = mins ~/ 60;
+  final remMins = mins % 60;
+  return '${hours}h ${remMins.toString().padLeft(2, '0')}m';
+}
+
+final _safePosixShellRegExp = RegExp(r'^[a-zA-Z0-9_./:@+-]+$');
+
+/// Safely quotes a remote POSIX path for insertion or command execution in shell.
+String quotePosixShellArg(String raw) {
+  if (raw.isNotEmpty && _safePosixShellRegExp.hasMatch(raw)) {
+    return raw;
+  }
+  return "'${raw.replaceAll("'", r"'\''")}'";
+}
+
+// ---- Cloud Sync Models ----
+
+class SyncConflictModel {
+  const SyncConflictModel({
+    required this.id,
+    required this.entityType,
+    required this.entityId,
+    required this.entityName,
+    required this.field,
+    required this.fieldLabel,
+    required this.isSecret,
+    required this.localDisplay,
+    required this.remoteDisplay,
+  });
+
+  final String id;
+  final String entityType; // 'server' | 'group' | 'tunnel' | 'preferences'
+  final String entityId;
+  final String entityName;
+  final String field;
+  final String fieldLabel;
+  final bool isSecret;
+  final String localDisplay;
+  final String remoteDisplay;
+
+  factory SyncConflictModel.fromJson(Map<String, dynamic> j) => SyncConflictModel(
+        id: j['id'] as String? ?? '',
+        entityType: j['entityType'] as String? ?? 'server',
+        entityId: j['entityId'] as String? ?? '',
+        entityName: j['entityName'] as String? ?? '',
+        field: j['field'] as String? ?? '',
+        fieldLabel: j['fieldLabel'] as String? ?? '',
+        isSecret: j['isSecret'] as bool? ?? false,
+        localDisplay: j['localDisplay'] as String? ?? '',
+        remoteDisplay: j['remoteDisplay'] as String? ?? '',
+      );
+}
+
+class SyncStatusModel {
+  const SyncStatusModel({
+    this.phase = 'unconfigured',
+    this.serverUrl = '',
+    this.allowInsecureHttp = false,
+    this.email = '',
+    this.rememberEmail = true,
+    this.keepSignedIn = false,
+    this.autoSync = true,
+    this.writeMode = 'realtime',
+    this.signedIn = false,
+    this.vaultConfigured = false,
+    this.vaultUnlocked = false,
+    this.vaultId,
+    this.keyVersion = 1,
+    this.deviceId = '',
+    this.deviceName = '',
+    this.syncPasswords = false,
+    this.syncPrivateKeys = false,
+    this.lastRevision,
+    this.lastSyncAt,
+    this.pendingChanges = false,
+    this.readOnlyRemoteSchema = false,
+    this.remoteSchemaVersion,
+    this.lastError,
+    this.conflicts = const [],
+    this.keySyncReason = '',
+  });
+
+  static const initial = SyncStatusModel();
+
+  final String phase;
+  final String serverUrl;
+  final bool allowInsecureHttp;
+  final String email;
+  final bool rememberEmail;
+  final bool keepSignedIn;
+  final bool autoSync;
+  final String writeMode;
+  final bool signedIn;
+  final bool vaultConfigured;
+  final bool vaultUnlocked;
+  final String? vaultId;
+  final int keyVersion;
+  final String deviceId;
+  final String deviceName;
+  final bool syncPasswords;
+  final bool syncPrivateKeys;
+  final String? lastRevision;
+  final String? lastSyncAt;
+  final bool pendingChanges;
+  final bool readOnlyRemoteSchema;
+  final int? remoteSchemaVersion;
+  final String? lastError;
+  final List<SyncConflictModel> conflicts;
+  final String keySyncReason;
+
+  factory SyncStatusModel.fromJson(Map<String, dynamic> j) {
+    final cap = j['capabilities'] as Map<String, dynamic>? ?? const {};
+    return SyncStatusModel(
+      phase: j['phase'] as String? ?? 'unconfigured',
+      serverUrl: j['serverUrl'] as String? ?? '',
+      allowInsecureHttp: j['allowInsecureHttp'] as bool? ?? false,
+      email: j['email'] as String? ?? '',
+      rememberEmail: j['rememberEmail'] as bool? ?? true,
+      keepSignedIn: j['keepSignedIn'] as bool? ?? false,
+      autoSync: j['autoSync'] as bool? ?? true,
+      writeMode: j['writeMode'] as String? ?? 'realtime',
+      signedIn: j['signedIn'] as bool? ?? false,
+      vaultConfigured: j['vaultConfigured'] as bool? ?? false,
+      vaultUnlocked: j['vaultUnlocked'] as bool? ?? false,
+      vaultId: j['vaultId'] as String?,
+      keyVersion: (j['keyVersion'] as num?)?.toInt() ?? 1,
+      deviceId: j['deviceId'] as String? ?? '',
+      deviceName: j['deviceName'] as String? ?? '',
+      syncPasswords: j['syncPasswords'] as bool? ?? false,
+      syncPrivateKeys: j['syncPrivateKeys'] as bool? ?? false,
+      lastRevision: j['lastRevision'] as String?,
+      lastSyncAt: j['lastSyncAt'] as String?,
+      pendingChanges: j['pendingChanges'] as bool? ?? false,
+      readOnlyRemoteSchema: j['readOnlyRemoteSchema'] as bool? ?? false,
+      remoteSchemaVersion: (j['remoteSchemaVersion'] as num?)?.toInt(),
+      lastError: j['lastError'] as String?,
+      conflicts: (j['conflicts'] as List<dynamic>? ?? const [])
+          .map((e) => SyncConflictModel.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      keySyncReason: cap['keySyncReason'] as String? ?? '',
+    );
+  }
+}
+
+class SyncFormDefaultsModel {
+  const SyncFormDefaultsModel({
+    this.serverUrl = '',
+    this.allowInsecureHttp = false,
+    this.email = '',
+    this.rememberEmail = true,
+    this.keepSignedIn = false,
+    this.encryptionAvailable = false,
+  });
+
+  final String serverUrl;
+  final bool allowInsecureHttp;
+  final String email;
+  final bool rememberEmail;
+  final bool keepSignedIn;
+  final bool encryptionAvailable;
+
+  factory SyncFormDefaultsModel.fromJson(Map<String, dynamic> j) => SyncFormDefaultsModel(
+        serverUrl: j['serverUrl'] as String? ?? '',
+        allowInsecureHttp: j['allowInsecureHttp'] as bool? ?? false,
+        email: j['email'] as String? ?? '',
+        rememberEmail: j['rememberEmail'] as bool? ?? true,
+        keepSignedIn: j['keepSignedIn'] as bool? ?? false,
+        encryptionAvailable: j['encryptionAvailable'] as bool? ?? false,
+      );
+}
+
+class SyncDeviceModel {
+  const SyncDeviceModel({
+    required this.id,
+    required this.name,
+    required this.platform,
+    required this.appVersion,
+    required this.lastSeenAt,
+    required this.createdAt,
+    required this.current,
+  });
+
+  final String id;
+  final String name;
+  final String platform;
+  final String appVersion;
+  final String lastSeenAt;
+  final String createdAt;
+  final bool current;
+
+  factory SyncDeviceModel.fromJson(Map<String, dynamic> j) => SyncDeviceModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        platform: j['platform'] as String? ?? '',
+        appVersion: j['appVersion'] as String? ?? '',
+        lastSeenAt: j['lastSeenAt'] as String? ?? '',
+        createdAt: j['createdAt'] as String? ?? '',
+        current: j['current'] as bool? ?? false,
+      );
+}
+
+class SyncRevisionModel {
+  const SyncRevisionModel({
+    required this.revision,
+    required this.schemaVersion,
+    required this.keyVersion,
+    required this.algorithm,
+    required this.ciphertextHash,
+    required this.createdAt,
+    this.createdByDeviceId,
+    this.createdByDeviceName,
+  });
+
+  final String revision;
+  final int schemaVersion;
+  final int keyVersion;
+  final String algorithm;
+  final String ciphertextHash;
+  final String createdAt;
+  final String? createdByDeviceId;
+  final String? createdByDeviceName;
+
+  factory SyncRevisionModel.fromJson(Map<String, dynamic> j) => SyncRevisionModel(
+        revision: j['revision'] as String? ?? '0',
+        schemaVersion: (j['schemaVersion'] as num?)?.toInt() ?? 1,
+        keyVersion: (j['keyVersion'] as num?)?.toInt() ?? 1,
+        algorithm: j['algorithm'] as String? ?? 'AES-256-GCM',
+        ciphertextHash: j['ciphertextHash'] as String? ?? '',
+        createdAt: j['createdAt'] as String? ?? '',
+        createdByDeviceId: j['createdByDeviceId'] as String?,
+        createdByDeviceName: j['createdByDeviceName'] as String?,
+      );
+}
+

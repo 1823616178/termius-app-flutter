@@ -1,0 +1,1425 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data' show Float32List, Int32List, Uint16List;
+import 'dart:ui' as ui;
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+
+import '../theme/flutter_material.dart';
+import '../models/orbit_models.dart';
+import '../models/typography_preferences.dart';
+import '../state/workbench_controller.dart';
+import '../theme/orbit_fonts.dart' show typographyColor;
+import '../theme/orbit_theme.dart';
+import '../utils/platform_file_io.dart';
+import 'dialogs.dart';
+import 'orbit_ui.dart';
+import 'terminal_glyph_atlas.dart';
+
+/// High-FPS custom-painted terminal viewport backed by Rust `orbit-vt` headless
+/// binary snapshots. Uses strict cell-grid positioning (1-cell ASCII, 2-cell CJK)
+/// and integrates Windows/macOS/Linux IME composition via [TextInputClient].
+class TerminalViewport extends StatefulWidget {
+  const TerminalViewport({
+    super.key,
+    required this.controller,
+    required this.pane,
+    required this.focused,
+    required this.onRequestFocus,
+    this.onSecondaryTapDown,
+    this.virtualCtrl = false,
+    this.virtualAlt = false,
+    this.onConsumeVirtualModifiers,
+  });
+
+  final WorkbenchController controller;
+  final TerminalPaneState pane;
+  final bool focused;
+  final VoidCallback onRequestFocus;
+  final GestureTapDownCallback? onSecondaryTapDown;
+  final bool virtualCtrl;
+  final bool virtualAlt;
+  final VoidCallback? onConsumeVirtualModifiers;
+
+  @override
+  State<TerminalViewport> createState() => TerminalViewportState();
+}
+
+class TerminalViewportState extends State<TerminalViewport> with TextInputClient {
+  static const String _imeSentinel = '\u200B';
+  static const TextEditingValue _mobileIdleImeValue = TextEditingValue(
+    text: _imeSentinel,
+    selection: TextSelection.collapsed(offset: 1),
+  );
+
+  final FocusNode _focusNode = FocusNode();
+  TextInputConnection? _imeConnection;
+  String _composingText = '';
+  bool _keyboardDismissed = false;
+
+  ViewportSnapshot? _snapshot;
+  int _lastGeneration = 0;
+  String? _snapshotSessionId;
+  int? _scheduledFrame;
+  (int, int)? _pendingResize;
+  final _overlayTick = ValueNotifier<int>(0);
+  final _rowPictures = _RowPictures();
+  final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
+
+  // Cached IME geometry to avoid redundant PlatformChannel round-trips on unchanged frames.
+  Size? _lastImeSize;
+  Matrix4? _lastImeTransform;
+  Rect? _lastImeCaretRect;
+  int _lastImeSyncMicros = 0;
+  int _lastUserInputMicros = 0;
+
+  double _cellWidth = 8.4;
+  double _cellHeight = 18.0;
+  Timer? _resizeDebounce;
+
+  // Drag selection coordinates in viewport space (desktop mouse).
+  int? _selStartRow;
+  int? _selStartCol;
+  bool _draggingSelection = false;
+
+  // Touch vertical scrollback accumulator (mobile touch).
+  bool _touchScrolling = false;
+  double _touchScrollAccum = 0.0;
+
+  TerminalGlyphLayout? _glyphLayout;
+  TerminalGlyphAtlas? _atlas;
+  _TerminalParagraphs? _paragraphs;
+  final _TerminalPaintBuffers _paintBuffers = _TerminalPaintBuffers();
+
+  double _resolveDevicePixelRatio([BuildContext? ctx]) {
+    if (ctx != null) {
+      final view = View.maybeOf(ctx);
+      if (view != null && view.devicePixelRatio > 0) {
+        return view.devicePixelRatio;
+      }
+    }
+    final implicit = WidgetsBinding.instance.platformDispatcher.implicitView;
+    final dpr = implicit?.devicePixelRatio ?? 1.0;
+    return dpr > 0 ? dpr : 1.0;
+  }
+
+  TerminalAtlasFontSpec _currentAtlasSpec(double dpr) {
+    final prefs = widget.controller.preferences;
+    final typography = prefs.terminalTypography;
+    return (
+      font: typography.font,
+      size: prefs.terminalFontSize,
+      height: prefs.terminalLineHeight,
+      spacing: typography.letterSpacing,
+      weight: typography.weight,
+      boldWeight: typography.boldWeight,
+      ligatures: prefs.terminalLigatures,
+      devicePixelRatio: dpr,
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _configureRendering(_resolveDevicePixelRatio());
+    widget.pane.frameTick.addListener(_onFrameTick);
+    _focusNode.addListener(_onFocusChanged);
+    _pullSnapshot();
+    if (widget.focused) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.focused && !_focusNode.hasFocus && !_keyboardDismissed) {
+          _focusNode.requestFocus();
+        }
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final paneChanged = oldWidget.pane != widget.pane;
+    if (paneChanged) {
+      oldWidget.pane.frameTick.removeListener(_onFrameTick);
+      widget.pane.frameTick.addListener(_onFrameTick);
+      _lastGeneration = 0;
+      _keyboardDismissed = false;
+      _pullSnapshot();
+    }
+    final focusBecameTrue = !oldWidget.focused && widget.focused;
+    if ((focusBecameTrue || (paneChanged && widget.focused)) &&
+        !_focusNode.hasFocus &&
+        !_keyboardDismissed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.focused && !_focusNode.hasFocus && !_keyboardDismissed) {
+          _focusNode.requestFocus();
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _resizeDebounce?.cancel();
+    if (_scheduledFrame case final id?) WidgetsBinding.instance.cancelFrameCallbackWithId(id);
+    widget.pane.frameTick.removeListener(_onFrameTick);
+    _focusNode.removeListener(_onFocusChanged);
+    _closeIme();
+    _focusNode.dispose();
+    _paintTick.dispose();
+    _overlayTick.dispose();
+    _rowPictures.clear();
+    _atlas?.dispose();
+    _paragraphs?.dispose();
+    super.dispose();
+  }
+
+  TerminalGlyphLayout _configureRendering(double dpr) {
+    final spec = _currentAtlasSpec(dpr);
+    final useAtlas = widget.controller.preferences.terminalGpuRendering;
+    final previousLayout = _glyphLayout;
+    final layout = previousLayout?.spec == spec ? previousLayout! : TerminalGlyphLayout(spec);
+    if (identical(layout, previousLayout) && useAtlas == (_atlas != null)) return layout;
+
+    _rowPictures.clear();
+    _atlas?.dispose();
+    _paragraphs?.dispose();
+    _atlas = useAtlas ? TerminalGlyphAtlas.withLayout(layout) : null;
+    _paragraphs = useAtlas ? null : _TerminalParagraphs(layout);
+    _glyphLayout = layout;
+    _cellWidth = layout.cellWidth;
+    _cellHeight = layout.cellHeight;
+    if (!identical(previousLayout, layout)) _lastImeCaretRect = null;
+    return layout;
+  }
+
+  void _onFrameTick() {
+    _scheduledFrame ??= WidgetsBinding.instance.scheduleFrameCallback((_) {
+      _scheduledFrame = null;
+      if (mounted && widget.controller.windowVisible) _pullSnapshot();
+    });
+  }
+
+  void _pullSnapshot() {
+    if (_snapshotSessionId != widget.pane.sessionId) {
+      _rowPictures.clear();
+      _snapshotSessionId = widget.pane.sessionId;
+      _paintTick.value++;
+      _overlayTick.value++;
+      _lastGeneration = 0;
+      _snapshot = null;
+    }
+    final previousGeneration = _lastGeneration;
+    final prevCursorRow = _snapshot?.cursorRow;
+    final prevCursorCol = _snapshot?.cursorCol;
+    final snap = widget.controller.bridge.getViewportSnapshot(
+      widget.pane.sessionId,
+      _lastGeneration,
+      onBusy: () {
+        if (widget.controller.windowVisible) _onFrameTick();
+      },
+    );
+    if (snap != null) {
+      _snapshot = snap;
+      _lastGeneration = snap.generation;
+      _syncImeCaretRect();
+      if (!mounted) return;
+      _overlayTick.value++;
+      if (snap.damageBase == 0 || snap.damageBase != previousGeneration || snap.firstChangedRow != snap.endChangedRow) {
+        _paintTick.value++;
+      } else {
+        _rowPictures.advanceCursor(previousGeneration, snap.generation);
+      }
+      if (_composingText.isNotEmpty &&
+          (prevCursorRow != snap.cursorRow || prevCursorCol != snap.cursorCol)) {
+        setState(() {});
+      }
+    }
+  }
+
+  void _onFocusChanged() {
+    if (_focusNode.hasFocus) {
+      _openIme();
+    } else {
+      _closeIme();
+    }
+    if (mounted) setState(() {});
+  }
+
+  bool get _useSentinelIme => isMobilePlatform;
+
+  TextEditingValue get _idleImeValue =>
+      _useSentinelIme ? _mobileIdleImeValue : const TextEditingValue();
+
+  bool get _isSoftKeyboardVisible {
+    if (!mounted) return false;
+    final view = View.maybeOf(context);
+    final viewBottom = view != null && view.devicePixelRatio > 0
+        ? view.viewInsets.bottom / view.devicePixelRatio
+        : 0.0;
+    final mediaBottom = MediaQuery.maybeViewInsetsOf(context)?.bottom ?? 0.0;
+    return (viewBottom > mediaBottom ? viewBottom : mediaBottom) > 100;
+  }
+
+  bool get isKeyboardVisible => _isSoftKeyboardVisible;
+
+  bool get isAppCursorMode => _snapshot?.appCursor ?? false;
+
+  void showKeyboard() {
+    _keyboardDismissed = false;
+    widget.onRequestFocus();
+    if (!_focusNode.hasFocus) {
+      _focusNode.requestFocus();
+    }
+    _openIme(forceShow: true);
+  }
+
+  void hideKeyboard() {
+    _keyboardDismissed = true;
+    _closeIme(hidePlatformKeyboard: true);
+    if (_focusNode.hasFocus) {
+      _focusNode.unfocus();
+    }
+  }
+
+  void toggleKeyboard() {
+    if (_isSoftKeyboardVisible) {
+      hideKeyboard();
+    } else {
+      showKeyboard();
+    }
+  }
+
+  void sendDirectInput(String raw) {
+    if (widget.pane.state != 'running' || raw.isEmpty) return;
+    _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
+    if (_composingText.isNotEmpty) {
+      setState(() => _composingText = '');
+      if (_imeConnection?.attached == true) {
+        _imeConnection!.setEditingState(_idleImeValue);
+      }
+    }
+    unawaited(widget.controller.sendInput(widget.pane.sessionId, raw, clearSelection: true));
+  }
+
+  void _openIme({bool forceShow = false}) {
+    if (!mounted) return;
+    if (_imeConnection != null && _imeConnection!.attached) {
+      if (forceShow) {
+        if (isMobilePlatform && !_isSoftKeyboardVisible) {
+          // On Android/HyperOS, the system may hide the soft keyboard without
+          // detaching Dart's TextInputConnection. Re-attaching ensures
+          // InputMethodManager restarts and shows the IME reliably.
+          _imeConnection!.close();
+          _imeConnection = null;
+        } else {
+          _imeConnection!.setEditingState(currentTextEditingValue ?? _idleImeValue);
+          _syncImeCaretRect();
+          _imeConnection!.show();
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+    final viewId = View.maybeOf(context)?.viewId;
+    if (viewId == null) return;
+    _imeConnection = TextInput.attach(
+      this,
+      TextInputConfiguration(
+        viewId: viewId,
+        inputType: isMobilePlatform ? TextInputType.visiblePassword : TextInputType.text,
+        inputAction: TextInputAction.newline,
+        autocorrect: false,
+        enableSuggestions: false,
+        enableIMEPersonalizedLearning: false,
+      ),
+    );
+    _lastImeSize = null;
+    _lastImeTransform = null;
+    _lastImeCaretRect = null;
+    _imeConnection!.setEditingState(_idleImeValue);
+    _syncImeCaretRect(forceTransform: true);
+    _imeConnection!.show();
+  }
+
+  void _closeIme({bool hidePlatformKeyboard = false}) {
+    final conn = _imeConnection;
+    _imeConnection = null;
+    _lastImeSize = null;
+    _lastImeTransform = null;
+    _lastImeCaretRect = null;
+    if (conn != null && conn.attached) {
+      conn.close();
+    }
+    if (hidePlatformKeyboard) {
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError((_) {}));
+    }
+    if (_composingText.isNotEmpty) {
+      _composingText = '';
+    }
+  }
+
+  void _syncImeCaretRect({bool forceTransform = false}) {
+    final conn = _imeConnection;
+    final snap = _snapshot;
+    if (conn == null || !conn.attached || snap == null || !mounted) return;
+    if (!forceTransform && !snap.cursorVisible && _composingText.isEmpty && _lastImeCaretRect != null) {
+      return;
+    }
+    final caretX = (snap.cursorCol.clamp(0, snap.cols) * _cellWidth) + 8.0;
+    final caretY = (snap.cursorRow.clamp(0, snap.rows) * _cellHeight) + 6.0;
+    final caretRect = Rect.fromLTWH(caretX, caretY, _cellWidth, _cellHeight);
+    if (!forceTransform && caretRect == _lastImeCaretRect) {
+      return;
+    }
+    // While remote output floods the screen and the user is neither composing nor typing,
+    // throttle Win32/Android IME caret IPC to ~15Hz instead of 120Hz.
+    final nowMicros = DateTime.now().microsecondsSinceEpoch;
+    final activelyTyping = _composingText.isNotEmpty || (nowMicros - _lastUserInputMicros) < 250000;
+    if (!forceTransform && !activelyTyping && _lastImeCaretRect != null && (nowMicros - _lastImeSyncMicros) < 66000) {
+      return;
+    }
+    final renderBox = context.findRenderObject() as RenderBox?;
+    if (renderBox == null || !renderBox.hasSize) return;
+    final size = renderBox.size;
+    if (forceTransform || size != _lastImeSize || _lastImeTransform == null) {
+      final transform = renderBox.getTransformTo(null);
+      if (forceTransform || size != _lastImeSize || transform != _lastImeTransform) {
+        conn.setEditableSizeAndTransform(size, transform);
+        _lastImeSize = size;
+        _lastImeTransform = transform;
+      }
+    }
+    if (caretRect != _lastImeCaretRect) {
+      conn.setCaretRect(caretRect);
+      _lastImeCaretRect = caretRect;
+      _lastImeSyncMicros = nowMicros;
+    }
+  }
+
+  String _applyVirtualModifiers(String input) {
+    final ctrl = widget.virtualCtrl;
+    final alt = widget.virtualAlt;
+    if (!ctrl && !alt) return input;
+
+    widget.onConsumeVirtualModifiers?.call();
+
+    if (ctrl && input.length == 1) {
+      final unit = input.toUpperCase().codeUnitAt(0);
+      if (unit >= 65 && unit <= 90) {
+        final ctrlByte = String.fromCharCode(unit - 64);
+        return alt ? '\x1b$ctrlByte' : ctrlByte;
+      }
+      if (input == '[') return '\x1b';
+      if (input == '\\') return '\x1c';
+      if (input == ']') return '\x1d';
+      if (input == '^' || input == '6') return '\x1e';
+      if (input == '_' || input == '-') return '\x1f';
+    }
+    return alt ? '\x1b$input' : input;
+  }
+
+  // ---- TextInputClient implementation (IME for Chinese / CJK / mobile keyboards) ----
+
+  @override
+  TextEditingValue? get currentTextEditingValue => _composingText.isEmpty
+      ? _idleImeValue
+      : TextEditingValue(
+          text: _useSentinelIme ? '$_imeSentinel$_composingText' : _composingText,
+        );
+
+  @override
+  AutofillScope? get currentAutofillScope => null;
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    final raw = value.text;
+    if (value.composing.isValid && !value.composing.isCollapsed) {
+      final preview = _useSentinelIme ? raw.replaceAll(_imeSentinel, '') : raw;
+      if (_composingText != preview) {
+        setState(() => _composingText = preview);
+      }
+      return;
+    }
+
+    final hadComposing = _composingText.isNotEmpty;
+    if (hadComposing) {
+      setState(() => _composingText = '');
+    }
+
+    if (_useSentinelIme) {
+      if (raw.isEmpty) {
+        // Mobile soft keyboard Backspace deleted the sentinel character.
+        if (!hadComposing) {
+          final seq = widget.virtualAlt ? '\x1b\x7f' : '\x7f';
+          if (widget.virtualCtrl || widget.virtualAlt) {
+            widget.onConsumeVirtualModifiers?.call();
+          }
+          sendDirectInput(seq);
+        }
+        if (_imeConnection?.attached == true) {
+          _imeConnection!.setEditingState(_mobileIdleImeValue);
+        }
+        return;
+      }
+      final committed = raw.replaceAll(_imeSentinel, '');
+      if (committed.isNotEmpty) {
+        final normalized = committed.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
+        sendDirectInput(_applyVirtualModifiers(normalized));
+      }
+      if (_imeConnection?.attached == true && value != _mobileIdleImeValue) {
+        _imeConnection!.setEditingState(_mobileIdleImeValue);
+      }
+      return;
+    }
+
+    // Desktop IME committed text.
+    final committed = raw;
+    if (committed.isNotEmpty) {
+      if (widget.pane.state == 'running') {
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, committed));
+      }
+      if (_imeConnection?.attached == true) {
+        _imeConnection!.setEditingState(const TextEditingValue());
+      }
+    }
+  }
+
+  @override
+  void performAction(TextInputAction action) {
+    if (action == TextInputAction.done ||
+        action == TextInputAction.newline ||
+        action == TextInputAction.send ||
+        action == TextInputAction.go ||
+        action == TextInputAction.next ||
+        action == TextInputAction.search ||
+        action == TextInputAction.unspecified) {
+      final pending = _composingText;
+      if (pending.isNotEmpty) {
+        setState(() => _composingText = '');
+      }
+      if (widget.pane.state == 'running') {
+        final payload = pending.isNotEmpty ? '${_applyVirtualModifiers(pending)}\r' : '\r';
+        unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, payload));
+      }
+      if (_imeConnection?.attached == true) {
+        _imeConnection!.setEditingState(_idleImeValue);
+      }
+    }
+  }
+
+  @override
+  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+
+  @override
+  void showAutocorrectionPromptRect(int start, int end) {}
+
+  @override
+  void connectionClosed() {
+    _imeConnection = null;
+    _lastImeSize = null;
+    _lastImeTransform = null;
+    _lastImeCaretRect = null;
+  }
+
+  @override
+  void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  @override
+  void insertContent(KeyboardInsertedContent content) {}
+
+  @override
+  void showToolbar() {}
+
+  // ---- Keyboard handling ----
+
+  Future<void> pasteFromClipboard() => _handlePaste();
+
+  Future<void> _handlePaste() async {
+    final sessionId = widget.pane.sessionId;
+    if (widget.pane.state != 'running') return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty || !mounted) return;
+    if (text.length > 1024 * 1024 || utf8.encode(text).length > 1024 * 1024) {
+      widget.controller.showNotice('剪贴板文本超过 1 MiB 上限，已拦截粘贴');
+      return;
+    }
+    var approved = true;
+    if (text.contains('\n') || text.contains('\r')) {
+      approved = await showDialog<bool>(
+            context: context,
+            animationStyle: OrbitMotion.animationStyleOf(context),
+            builder: (_) => MultilinePasteDialog(text: text),
+          ) ??
+          false;
+    }
+    if (!approved || !mounted || widget.pane.sessionId != sessionId) return;
+    final payload = (_snapshot?.bracketedPaste ?? false) ? '\x1b[200~$text\x1b[201~' : text;
+    await widget.controller.sendInput(sessionId, payload);
+  }
+
+  Future<void> _handleCopy() async {
+    final text = await widget.controller.extractSelection(widget.pane.sessionId);
+    if (text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    widget.controller.showNotice('已复制 ${text.length} 个字符');
+  }
+
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
+    // Let IME finish composing characters before intercepting raw keys.
+    if (_composingText.isNotEmpty) {
+      return KeyEventResult.ignored;
+    }
+
+    final ctrl = HardwareKeyboard.instance.isControlPressed || widget.virtualCtrl;
+    final shift = HardwareKeyboard.instance.isShiftPressed;
+    final alt = HardwareKeyboard.instance.isAltPressed || widget.virtualAlt;
+    final key = event.logicalKey;
+
+    // Terminal shortcuts
+    if (ctrl && shift && key == LogicalKeyboardKey.keyC) {
+      unawaited(_handleCopy());
+      return KeyEventResult.handled;
+    }
+    if (ctrl && shift && key == LogicalKeyboardKey.keyV) {
+      unawaited(_handlePaste());
+      return KeyEventResult.handled;
+    }
+    if (ctrl && shift && key == LogicalKeyboardKey.keyF) {
+      widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
+      return KeyEventResult.handled;
+    }
+
+    // Do not send keystrokes to a session that is still connecting or already closed.
+    if (widget.pane.state != 'running') {
+      return KeyEventResult.ignored;
+    }
+
+    final appCursor = _snapshot?.appCursor ?? false;
+    final seq = _encodeSpecialKey(key, ctrl: ctrl, alt: alt, shift: shift, appCursor: appCursor);
+    if (seq != null) {
+      if (widget.virtualCtrl || widget.virtualAlt) {
+        widget.onConsumeVirtualModifiers?.call();
+      }
+      unawaited(widget.controller.sendInput(widget.pane.sessionId, seq, clearSelection: true));
+      return KeyEventResult.handled;
+    }
+
+    // Ctrl + A..Z control bytes (0x01..0x1A)
+    if (ctrl && !alt) {
+      final char = key.keyLabel;
+      if (char.length == 1) {
+        final upper = char.toUpperCase().codeUnitAt(0);
+        if (upper >= 65 && upper <= 90) {
+          if (widget.virtualCtrl || widget.virtualAlt) {
+            widget.onConsumeVirtualModifiers?.call();
+          }
+          final byte = String.fromCharCode(upper - 64);
+          unawaited(widget.controller.sendInput(widget.pane.sessionId, byte));
+          return KeyEventResult.handled;
+        }
+      }
+      if (key == LogicalKeyboardKey.bracketLeft) {
+        if (widget.virtualCtrl || widget.virtualAlt) {
+          widget.onConsumeVirtualModifiers?.call();
+        }
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1b'));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.backslash) {
+        if (widget.virtualCtrl || widget.virtualAlt) {
+          widget.onConsumeVirtualModifiers?.call();
+        }
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1c'));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.bracketRight) {
+        if (widget.virtualCtrl || widget.virtualAlt) {
+          widget.onConsumeVirtualModifiers?.call();
+        }
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1d'));
+        return KeyEventResult.handled;
+      }
+    }
+
+    // Direct printable characters (when IME isn't active or English keyboard)
+    final ch = event.character;
+    if (ch != null && ch.isNotEmpty && !ctrl) {
+      final code = ch.codeUnitAt(0);
+      if (code >= 0x20 && code != 0x7F) {
+        final out = alt ? '\x1b$ch' : ch;
+        if (widget.virtualAlt) {
+          widget.onConsumeVirtualModifiers?.call();
+        }
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
+  String? _encodeSpecialKey(
+    LogicalKeyboardKey key, {
+    required bool ctrl,
+    required bool alt,
+    required bool shift,
+    required bool appCursor,
+  }) {
+    final prefix = alt ? '\x1b' : '';
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+      return '$prefix\r';
+    }
+    if (key == LogicalKeyboardKey.backspace) return '$prefix\x7f';
+    if (key == LogicalKeyboardKey.tab) return shift ? '\x1b[Z' : '$prefix\t';
+    if (key == LogicalKeyboardKey.escape) return '\x1b';
+    if (key == LogicalKeyboardKey.arrowUp) return appCursor ? '\x1bOA' : '\x1b[A';
+    if (key == LogicalKeyboardKey.arrowDown) return appCursor ? '\x1bOB' : '\x1b[B';
+    if (key == LogicalKeyboardKey.arrowRight) return appCursor ? '\x1bOC' : '\x1b[C';
+    if (key == LogicalKeyboardKey.arrowLeft) return appCursor ? '\x1bOD' : '\x1b[D';
+    if (key == LogicalKeyboardKey.home) return '\x1b[H';
+    if (key == LogicalKeyboardKey.end) return '\x1b[F';
+    if (key == LogicalKeyboardKey.insert) return '\x1b[2~';
+    if (key == LogicalKeyboardKey.delete) return '\x1b[3~';
+    if (key == LogicalKeyboardKey.pageUp) return '\x1b[5~';
+    if (key == LogicalKeyboardKey.pageDown) return '\x1b[6~';
+    if (key == LogicalKeyboardKey.f1) return '\x1bOP';
+    if (key == LogicalKeyboardKey.f2) return '\x1bOQ';
+    if (key == LogicalKeyboardKey.f3) return '\x1bOR';
+    if (key == LogicalKeyboardKey.f4) return '\x1bOS';
+    if (key == LogicalKeyboardKey.f5) return '\x1b[15~';
+    if (key == LogicalKeyboardKey.f6) return '\x1b[17~';
+    if (key == LogicalKeyboardKey.f7) return '\x1b[18~';
+    if (key == LogicalKeyboardKey.f8) return '\x1b[19~';
+    if (key == LogicalKeyboardKey.f9) return '\x1b[20~';
+    if (key == LogicalKeyboardKey.f10) return '\x1b[21~';
+    if (key == LogicalKeyboardKey.f11) return '\x1b[23~';
+    if (key == LogicalKeyboardKey.f12) return '\x1b[24~';
+    return null;
+  }
+
+  // ---- Mouse selection & scrolling ----
+
+  (int row, int col) _posToCell(Offset local) {
+    final snap = _snapshot;
+    final maxRow = (snap?.rows ?? widget.pane.rows) - 1;
+    final maxCol = (snap?.cols ?? widget.pane.cols) - 1;
+    final col = ((local.dx - 8.0) / _cellWidth).floor().clamp(0, maxCol.clamp(0, 500));
+    final row = ((local.dy - 6.0) / _cellHeight).floor().clamp(0, maxRow.clamp(0, 300));
+    return (row, col);
+  }
+
+  void _scheduleResize(Size size) {
+    final innerW = (size.width - 16.0).clamp(20.0, 10000.0);
+    final innerH = (size.height - 12.0).clamp(20.0, 10000.0);
+    final cols = (innerW / _cellWidth).floor().clamp(2, 500);
+    final rows = (innerH / _cellHeight).floor().clamp(1, 300);
+    if (_pendingResize == (cols, rows)) return;
+    _resizeDebounce?.cancel();
+    _pendingResize = null;
+    if (cols == widget.pane.cols && rows == widget.pane.rows) return;
+    _pendingResize = (cols, rows);
+    _resizeDebounce = Timer(const Duration(milliseconds: 80), () {
+      _pendingResize = null;
+      if (!mounted) return;
+      unawaited(widget.controller.resizePane(widget.pane, cols, rows));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final glyphLayout = _configureRendering(_resolveDevicePixelRatio(context));
+    final c = context.orbit;
+    final typography = widget.controller.preferences.terminalTypography;
+    final background = typography.colorsEnabled
+        ? typographyColor(typography.colors['background'] ?? TerminalTypography.defaultColors['background']!)
+        : c.terminalBg;
+    final cursor = typography.colorsEnabled
+        ? typographyColor(typography.colors['cursor'] ?? TerminalTypography.defaultColors['cursor']!)
+        : c.accentPrimary;
+    final viewport = LayoutBuilder(
+      builder: (context, constraints) {
+        _scheduleResize(constraints.biggest);
+        return Focus(
+          focusNode: _focusNode,
+          onKeyEvent: _onKeyEvent,
+          child: Listener(
+            onPointerSignal: (signal) {
+              if (signal is PointerScrollEvent) {
+                final lines = signal.scrollDelta.dy > 0 ? -3 : 3;
+                unawaited(widget.controller.scrollTerminal(widget.pane.sessionId, lines));
+              }
+            },
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: isMobilePlatform
+                  ? null
+                  : (_) {
+                      _keyboardDismissed = false;
+                      widget.onRequestFocus();
+                      if (_focusNode.hasFocus) {
+                        _openIme(forceShow: true);
+                      } else {
+                        _focusNode.requestFocus();
+                      }
+                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                    },
+              onTap: isMobilePlatform
+                  ? () {
+                      showKeyboard();
+                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                    }
+                  : null,
+              onSecondaryTapDown: widget.onSecondaryTapDown,
+              onLongPressStart: widget.onSecondaryTapDown == null
+                  ? null
+                  : (details) => widget.onSecondaryTapDown!(
+                        TapDownDetails(
+                          globalPosition: details.globalPosition,
+                          localPosition: details.localPosition,
+                        ),
+                      ),
+              onPanStart: (details) {
+                if (details.kind == PointerDeviceKind.touch) {
+                  _touchScrolling = true;
+                  _touchScrollAccum = 0.0;
+                  _draggingSelection = false;
+                  return;
+                }
+                widget.onRequestFocus();
+                _focusNode.requestFocus();
+                final (r, col) = _posToCell(details.localPosition);
+                _selStartRow = r;
+                _selStartCol = col;
+                _draggingSelection = true;
+                _touchScrolling = false;
+              },
+              onPanUpdate: (details) {
+                if (_touchScrolling) {
+                  _touchScrollAccum += details.delta.dy;
+                  final lines = (_touchScrollAccum / _cellHeight).truncate();
+                  if (lines != 0) {
+                    _touchScrollAccum -= lines * _cellHeight;
+                    unawaited(widget.controller.scrollTerminal(widget.pane.sessionId, lines));
+                  }
+                  return;
+                }
+                if (!_draggingSelection || _selStartRow == null || _selStartCol == null) return;
+                final (r, col) = _posToCell(details.localPosition);
+                unawaited(
+                  widget.controller.setSelection(
+                    widget.pane.sessionId,
+                    _selStartRow!,
+                    _selStartCol!,
+                    r,
+                    col,
+                  ),
+                );
+              },
+              onPanEnd: (_) {
+                if (_touchScrolling) {
+                  _touchScrolling = false;
+                  _touchScrollAccum = 0.0;
+                  return;
+                }
+                if (_draggingSelection && widget.controller.preferences.copyOnSelect) {
+                  unawaited(_handleCopy());
+                }
+                _draggingSelection = false;
+              },
+              child: Container(
+                color: background,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          willChange: true,
+                          painter: _TerminalCanvasPainter(
+                            repaint: _paintTick,
+                            getSnapshot: () => _snapshot,
+                            layout: glyphLayout,
+                            atlas: _atlas,
+                            paragraphs: _paragraphs,
+                            batches: _paintBuffers,
+                            cellWidth: _cellWidth,
+                            cellHeight: _cellHeight,
+                            rowPictures: _rowPictures,
+                            defaultBg: background,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: RepaintBoundary(
+                        child: CustomPaint(painter: _TerminalOverlayPainter(
+                          repaint: _overlayTick,
+                          getSnapshot: () => _snapshot,
+                          cellWidth: _cellWidth,
+                          cellHeight: _cellHeight,
+                          focused: _focusNode.hasFocus,
+                          cursorColor: cursor,
+                        )),
+                      ),
+                    ),
+                    // Inline IME composing preview anchored right on the terminal cursor.
+                    if (_composingText.isNotEmpty && _snapshot != null)
+                      Positioned(
+                        left: (_snapshot!.cursorCol.clamp(0, _snapshot!.cols) * _cellWidth) + 8.0,
+                        top: (_snapshot!.cursorRow.clamp(0, _snapshot!.rows) * _cellHeight) + 6.0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: c.surface2,
+                            border: Border(bottom: BorderSide(color: c.accentPrimary, width: 1.5)),
+                          ),
+                          child: Text(
+                            _composingText,
+                            style: TextStyle(
+                              color: c.textPrimary,
+                              fontSize: widget.controller.preferences.terminalFontSize,
+                              fontFamily: glyphLayout.fontFamily,
+                              fontFamilyFallback: glyphLayout.fontFallback,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    return MouseRegion(cursor: SystemMouseCursors.text, child: viewport);
+  }
+}
+
+final class _QuadBatch {
+  _QuadBatch(int initialQuads) {
+    _growTo(initialQuads);
+  }
+
+  static const int _maxQuadsPerChunk = 16380;
+
+  late Float32List _positions;
+  late Int32List _colors;
+  late Uint16List _indices;
+  int _cap = 0;
+  int count = 0;
+  final Paint _paint = Paint();
+
+  void _growTo(int targetCap) {
+    final nextCap = targetCap.clamp(64, _maxQuadsPerChunk);
+    if (nextCap <= _cap) return;
+    final nextPos = Float32List(nextCap * 8);
+    final nextCol = Int32List(nextCap * 4);
+    final nextIdx = Uint16List(nextCap * 6);
+    if (count > 0) {
+      nextPos.setRange(0, count * 8, _positions);
+      nextCol.setRange(0, count * 4, _colors);
+    }
+    for (var q = 0; q < nextCap; q++) {
+      final vi = q * 4;
+      final ii = q * 6;
+      nextIdx[ii] = vi;
+      nextIdx[ii + 1] = vi + 1;
+      nextIdx[ii + 2] = vi + 2;
+      nextIdx[ii + 3] = vi;
+      nextIdx[ii + 4] = vi + 2;
+      nextIdx[ii + 5] = vi + 3;
+    }
+    _positions = nextPos;
+    _colors = nextCol;
+    _indices = nextIdx;
+    _cap = nextCap;
+  }
+
+  @pragma('vm:prefer-inline')
+  void addRect(Canvas canvas, double l, double t, double r, double b, int argb, {required bool batched}) {
+    if (count >= _cap) {
+      if (_cap >= _maxQuadsPerChunk) {
+        flush(canvas, batched: batched);
+      } else {
+        _growTo(_cap * 2);
+      }
+    }
+    final p = count << 3;
+    _positions[p] = l;
+    _positions[p + 1] = t;
+    _positions[p + 2] = r;
+    _positions[p + 3] = t;
+    _positions[p + 4] = r;
+    _positions[p + 5] = b;
+    _positions[p + 6] = l;
+    _positions[p + 7] = b;
+
+    final c = count << 2;
+    _colors[c] = argb;
+    _colors[c + 1] = argb;
+    _colors[c + 2] = argb;
+    _colors[c + 3] = argb;
+    count++;
+  }
+
+  void flush(Canvas canvas, {required bool batched}) {
+    final n = count;
+    if (n == 0) return;
+    count = 0;
+    if (!batched || n == 1) {
+      for (var i = 0; i < n; i++) {
+        final p = i << 3;
+        _paint.color = Color(_colors[i << 2]);
+        canvas.drawRect(
+          Rect.fromLTRB(_positions[p], _positions[p + 1], _positions[p + 4], _positions[p + 5]),
+          _paint,
+        );
+      }
+      return;
+    }
+    final vertices = ui.Vertices.raw(
+      VertexMode.triangles,
+      Float32List.sublistView(_positions, 0, n << 3),
+      colors: Int32List.sublistView(_colors, 0, n << 2),
+      indices: Uint16List.sublistView(_indices, 0, n * 6),
+    );
+    canvas.drawVertices(vertices, BlendMode.src, _paint);
+    vertices.dispose();
+  }
+}
+
+final class _SpritePageBatch {
+  _SpritePageBatch(int initialCap) {
+    _growTo(initialCap);
+  }
+
+  late Float32List transforms;
+  late Float32List rects;
+  late Int32List colors;
+  int _cap = 0;
+  int count = 0;
+
+  void _growTo(int nextCap) {
+    final nextT = Float32List(nextCap << 2);
+    final nextR = Float32List(nextCap << 2);
+    final nextC = Int32List(nextCap);
+    if (count > 0) {
+      nextT.setRange(0, count << 2, transforms);
+      nextR.setRange(0, count << 2, rects);
+      nextC.setRange(0, count, colors);
+    }
+    transforms = nextT;
+    rects = nextR;
+    colors = nextC;
+    _cap = nextCap;
+  }
+
+  @pragma('vm:prefer-inline')
+  void add(double scale, double x, double y, GlyphSprite sp, int fgArgb) {
+    if (count >= _cap) {
+      _growTo(_cap << 1);
+    }
+    final i4 = count << 2;
+    transforms[i4] = scale;
+    transforms[i4 + 1] = 0.0;
+    transforms[i4 + 2] = x;
+    transforms[i4 + 3] = y;
+    rects[i4] = sp.srcLeft;
+    rects[i4 + 1] = sp.srcTop;
+    rects[i4 + 2] = sp.srcRight;
+    rects[i4 + 3] = sp.srcBottom;
+    colors[count] = fgArgb;
+    count++;
+  }
+
+  void flush(Canvas canvas, ui.Image atlasImage, Paint paint, {required bool tinted}) {
+    final n = count;
+    if (n == 0) return;
+    count = 0;
+    canvas.drawRawAtlas(
+      atlasImage,
+      Float32List.sublistView(transforms, 0, n << 2),
+      Float32List.sublistView(rects, 0, n << 2),
+      tinted ? Int32List.sublistView(colors, 0, n) : null,
+      tinted ? BlendMode.modulate : null,
+      null,
+      paint,
+    );
+  }
+}
+
+final class _TerminalPaintBuffers {
+  final _QuadBatch bgQuads = _QuadBatch(256);
+  final _QuadBatch decoQuads = _QuadBatch(128);
+  late final List<_SpritePageBatch> tintedPages = List<_SpritePageBatch>.generate(
+    TerminalGlyphAtlas.maxPages,
+    (i) => _SpritePageBatch(i == 0 ? 4096 : 1024),
+    growable: false,
+  );
+  late final List<_SpritePageBatch?> colorPages =
+      List<_SpritePageBatch?>.filled(TerminalGlyphAtlas.maxPages, null, growable: false);
+  // Glyphs in TerminalGlyphAtlas are baked at exact physical-pixel size and placed on
+  // physical-pixel-snapped coordinates, so FilterQuality.none fetches 1:1 texels crisply
+  // with 4x lower texture bandwidth and zero bilinear blur.
+  final Paint atlasPaint = Paint()..filterQuality = FilterQuality.none;
+
+  void resetGlyphCounts() {
+    for (var i = 0; i < TerminalGlyphAtlas.maxPages; i++) {
+      tintedPages[i].count = 0;
+      colorPages[i]?.count = 0;
+    }
+  }
+}
+
+/// Bounded cache for individual glyphs and operator runs in the direct drawing path.
+final class _TerminalParagraphs {
+  _TerminalParagraphs(this.layout);
+
+  static const _capacity = 2048;
+  final TerminalGlyphLayout layout;
+  final _cache = <(Object, int, int), (ui.Paragraph, double)>{};
+
+  void draw(Canvas canvas, Object glyph, int flags, int color, double x, double y, double spanWidth) {
+    final style = flags & (ViewportSnapshot.flagBold | ViewportSnapshot.flagItalic);
+    final key = (glyph, style, color);
+    var entry = _cache.remove(key);
+    if (entry == null) {
+      if (_cache.length == _capacity) {
+        _cache.remove(_cache.keys.first)!.$1.dispose();
+      }
+      final text = glyph is int ? String.fromCharCode(glyph) : glyph as String;
+      final paragraph = layout.layoutParagraph(text, style, color: Color(color));
+      entry = (paragraph, paragraph.maxIntrinsicWidth);
+    }
+    _cache[key] = entry;
+    TerminalGlyphLayout.drawParagraph(canvas, entry.$1, x, y, entry.$2, spanWidth);
+  }
+
+  void dispose() {
+    for (final (paragraph, _) in _cache.values) {
+      paragraph.dispose();
+    }
+    _cache.clear();
+  }
+}
+
+// Keep recorded text for eight-row bands while the terminal sends sparse updates.
+class _RowPictures {
+  static const bandHeight = 8;
+  final pictures = <ui.Picture>[];
+  int generation = 0;
+  int? background;
+
+  void advanceCursor(int base, int next) {
+    if (generation == base) generation = next;
+  }
+
+  void clear() {
+    for (final picture in pictures) {
+      picture.dispose();
+    }
+    pictures.clear();
+    generation = 0;
+  }
+}
+
+class _TerminalCanvasPainter extends CustomPainter {
+  _TerminalCanvasPainter({
+    required Listenable repaint,
+    required this.getSnapshot,
+    required this.layout,
+    required this.atlas,
+    required this.paragraphs,
+    required this.batches,
+    required this.cellWidth,
+    required this.cellHeight,
+    required this.rowPictures,
+    required this.defaultBg,
+  }) : super(repaint: repaint);
+
+  final ViewportSnapshot? Function() getSnapshot;
+  final TerminalGlyphLayout layout;
+  final TerminalGlyphAtlas? atlas;
+  final _TerminalParagraphs? paragraphs;
+  final _TerminalPaintBuffers batches;
+  final double cellWidth;
+  final double cellHeight;
+  final _RowPictures rowPictures;
+  final Color defaultBg;
+
+  static final Uint8List _operatorLut = () {
+    final lut = Uint8List(128);
+    for (final unit in r'!#$%&*+-./:<=>?@\^_|~'.codeUnits) {
+      lut[unit] = 1;
+    }
+    return lut;
+  }();
+
+  @pragma('vm:prefer-inline')
+  static bool _operator(int cp) => cp > 0x20 && cp < 0x7f && _operatorLut[cp] != 0;
+
+  static const double _padX = 8.0;
+  static const double _padY = 6.0;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final bgPaint = Paint()..color = defaultBg;
+    canvas.drawRect(Offset.zero & size, bgPaint);
+
+    final snap = getSnapshot();
+    if (snap == null || snap.cols == 0 || snap.rows == 0) return;
+
+    final changedRows = snap.endChangedRow - snap.firstChangedRow;
+    if (snap.damageBase == 0 || changedRows * 2 > snap.rows) {
+      rowPictures.clear();
+      _paintRows(canvas, snap, 0, snap.rows);
+      return;
+    }
+    final bandCount = (snap.rows + _RowPictures.bandHeight - 1) ~/ _RowPictures.bandHeight;
+    final reuse = rowPictures.pictures.length == bandCount &&
+        rowPictures.background == defaultBg.toARGB32() &&
+        (rowPictures.generation == snap.damageBase || rowPictures.generation == snap.generation);
+    if (!reuse) rowPictures.clear();
+    for (var band = 0; band < bandCount; band++) {
+      final first = band * _RowPictures.bandHeight;
+      final end = (first + _RowPictures.bandHeight).clamp(0, snap.rows);
+      final bandChanged = first < snap.endChangedRow && end > snap.firstChangedRow;
+      if (!reuse || (rowPictures.generation != snap.generation && bandChanged)) {
+        final recorder = ui.PictureRecorder();
+        _paintRows(Canvas(recorder), snap, first, end);
+        final picture = recorder.endRecording();
+        if (reuse) {
+          rowPictures.pictures[band].dispose();
+          rowPictures.pictures[band] = picture;
+        } else {
+          rowPictures.pictures.add(picture);
+        }
+      }
+      canvas.drawPicture(rowPictures.pictures[band]);
+    }
+    rowPictures.generation = snap.generation;
+    rowPictures.background = defaultBg.toARGB32();
+  }
+
+  void _paintRows(Canvas canvas, ViewportSnapshot snap, int firstRow, int endRow) {
+    final atlas = this.atlas;
+    final batched = atlas != null;
+    final bgQuads = batches.bgQuads;
+    final decoQuads = batches.decoQuads;
+    if (batched) batches.resetGlyphCounts();
+    final tintedPages = batched ? batches.tintedPages : null;
+    final colorPages = batched ? batches.colorPages : null;
+
+    final defaultBgValue = defaultBg.toARGB32();
+    final cols = snap.cols;
+    final dpr = layout.spec.devicePixelRatio;
+    final scale = atlas?.scaleToLogical ?? 1.0;
+    final pixelToLogical = 1 / dpr;
+    final ligatures = layout.spec.ligatures;
+
+    // Pass 1: Coalesce horizontal background runs into a single GPU vertex batch.
+    for (var row = firstRow; row < endRow; row++) {
+      final y = _padY + row * cellHeight;
+      final yBottom = y + cellHeight + 0.5;
+      final rowBase = row * cols;
+      var runStart = -1;
+      var runColor = defaultBgValue;
+      for (var col = 0; col < cols; col++) {
+        final bg = snap.bgArgbAt(rowBase + col);
+        if (bg != runColor) {
+          if (runStart >= 0 && runColor != defaultBgValue) {
+            final x0 = _padX + runStart * cellWidth;
+            bgQuads.addRect(canvas, x0, y, _padX + col * cellWidth + 0.5, yBottom, runColor, batched: batched);
+          }
+          runStart = bg == defaultBgValue ? -1 : col;
+          runColor = bg;
+        }
+      }
+      if (runStart >= 0 && runColor != defaultBgValue) {
+        final x0 = _padX + runStart * cellWidth;
+        bgQuads.addRect(canvas, x0, y, _padX + cols * cellWidth + 0.5, yBottom, runColor, batched: batched);
+      }
+    }
+    bgQuads.flush(canvas, batched: batched);
+
+    // Submit queued sprites before an atlas page index can be reused.
+    var anyColorSprite = false;
+    void flushGlyphs() {
+      if (atlas == null) return;
+      atlas.flushPending();
+
+      final pageCount = atlas.pageCount;
+      final atlasPaint = batches.atlasPaint;
+      for (var p = 0; p < pageCount; p++) {
+        final pageImg = atlas.pageImage(p);
+        if (pageImg == null) continue;
+        if (tintedPages![p].count > 0) {
+          tintedPages[p].flush(canvas, pageImg, atlasPaint, tinted: true);
+        }
+        if (anyColorSprite) {
+          final colorBatch = colorPages![p];
+          if (colorBatch != null && colorBatch.count > 0) {
+            colorBatch.flush(canvas, pageImg, atlasPaint, tinted: false);
+          }
+        }
+      }
+    }
+    var row = firstRow;
+    while (row < endRow) {
+      final rawY = _padY + row * cellHeight;
+      final snappedY = (rawY * dpr).roundToDouble() * pixelToLogical;
+      final rowBase = row * cols;
+
+      for (var col = 0; col < cols; col++) {
+        final idx = rowBase + col;
+        final flags = snap.flagsAt(idx);
+        if ((flags & ViewportSnapshot.flagWideSpacer) != 0) continue;
+        final cp = snap.codepointAt(idx);
+        final fg = snap.fgArgbAt(idx);
+        final rawX = _padX + col * cellWidth;
+        final snappedX = (rawX * dpr).roundToDouble() * pixelToLogical;
+
+        if (ligatures &&
+            (flags & ~(ViewportSnapshot.flagBold | ViewportSnapshot.flagItalic)) == 0 &&
+            _operator(cp)) {
+          final background = snap.bgArgbAt(idx);
+          var end = col + 1;
+          while (end < cols && end - col < 12) {
+            final next = rowBase + end;
+            if (!_operator(snap.codepointAt(next)) ||
+                snap.flagsAt(next) != flags ||
+                snap.fgArgbAt(next) != fg ||
+                snap.bgArgbAt(next) != background) {
+              break;
+            }
+            end++;
+          }
+          if (end > col + 1) {
+            if (atlas != null) {
+              final sp = atlas.resolveOperatorRun(snap, idx, end - col, flags, beforeRecycle: flushGlyphs);
+              tintedPages![sp.pageIndex].add(scale, snappedX, snappedY, sp, fg);
+            } else {
+              final run = String.fromCharCodes([
+                for (var i = idx; i < rowBase + end; i++) snap.codepointAt(i),
+              ]);
+              paragraphs!.draw(canvas, run, flags, fg, snappedX, snappedY, cellWidth * (end - col));
+            }
+            col = end - 1;
+            continue;
+          }
+        }
+
+        final spanW = (flags & ViewportSnapshot.flagWide) != 0 ? cellWidth * 2.0 : cellWidth;
+        if (cp > 0x20) {
+          if (atlas == null) {
+            paragraphs!.draw(canvas, cp, flags, fg, snappedX, snappedY, spanW);
+          } else {
+            final sp = atlas.resolveCodepoint(cp, flags, beforeRecycle: flushGlyphs);
+            if (sp.isColor) {
+              final batch = colorPages![sp.pageIndex] ??= _SpritePageBatch(64);
+              batch.add(scale, snappedX, snappedY, sp, 0xFFFFFFFF);
+              anyColorSprite = true;
+            } else {
+              tintedPages![sp.pageIndex].add(scale, snappedX, snappedY, sp, fg);
+            }
+          }
+        }
+
+        if ((flags & ViewportSnapshot.flagUnderline) != 0) {
+          final uy = rawY + cellHeight - 2.0;
+          decoQuads.addRect(canvas, rawX, uy - 0.55, rawX + spanW, uy + 0.55, fg, batched: batched);
+        }
+        if ((flags & ViewportSnapshot.flagStrikeout) != 0) {
+          final sy = rawY + cellHeight * 0.52;
+          decoQuads.addRect(canvas, rawX, sy - 0.55, rawX + spanW, sy + 0.55, fg, batched: batched);
+        }
+      }
+      row++;
+    }
+
+    flushGlyphs();
+    decoQuads.flush(canvas, batched: batched);
+  }
+
+  @override
+  bool shouldRepaint(covariant _TerminalCanvasPainter oldDelegate) =>
+      oldDelegate.atlas != atlas ||
+      oldDelegate.paragraphs != paragraphs ||
+      oldDelegate.defaultBg != defaultBg;
+}
+
+class _TerminalOverlayPainter extends CustomPainter {
+  _TerminalOverlayPainter({required Listenable repaint, required this.getSnapshot,
+    required this.cellWidth, required this.cellHeight, required this.focused, required this.cursorColor})
+      : super(repaint: repaint);
+
+  final ViewportSnapshot? Function() getSnapshot;
+  final double cellWidth;
+  final double cellHeight;
+  final bool focused;
+  final Color cursorColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final snap = getSnapshot();
+    if (snap == null) return;
+    final rows = snap.rows;
+    final cols = snap.cols;
+    const padX = _TerminalCanvasPainter._padX;
+    const padY = _TerminalCanvasPainter._padY;
+    // Pass 3: Cursor rendering (solid block/beam/underline when focused, hollow outline when unfocused).
+    if (snap.cursorVisible &&
+        snap.cursorRow >= 0 &&
+        snap.cursorRow < rows &&
+        snap.cursorCol >= 0 &&
+        snap.cursorCol < cols) {
+      final cx = padX + snap.cursorCol * cellWidth;
+      final cy = padY + snap.cursorRow * cellHeight;
+      final cursorPaint = Paint()..color = cursorColor.withValues(alpha: focused ? 0.82 : 0.65);
+
+      if (!focused || snap.cursorShape == 3) {
+        cursorPaint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2;
+        canvas.drawRect(Rect.fromLTWH(cx + 0.5, cy + 0.5, cellWidth - 1, cellHeight - 1), cursorPaint);
+      } else if (snap.cursorShape == 1) {
+        canvas.drawRect(Rect.fromLTWH(cx, cy + cellHeight - 2.5, cellWidth, 2.5), cursorPaint);
+      } else if (snap.cursorShape == 2) {
+        canvas.drawRect(Rect.fromLTWH(cx, cy + 1, 2.0, cellHeight - 2), cursorPaint);
+      } else {
+        canvas.drawRect(Rect.fromLTWH(cx, cy, cellWidth, cellHeight), cursorPaint);
+      }
+    }
+
+    // Pass 4: Subtle scrollback indicator bar on the right edge when scrolled up.
+    if (snap.totalLines > rows) {
+      final trackH = size.height - 12;
+      final ratio = (rows / snap.totalLines).clamp(0.05, 1.0);
+      final thumbH = (trackH * ratio).clamp(24.0, trackH);
+      final maxOffset = (snap.totalLines - rows).clamp(1, 1000000);
+      final progress = 1.0 - (snap.displayOffset / maxOffset).clamp(0.0, 1.0);
+      final thumbTop = 6.0 + (trackH - thumbH) * progress;
+      final barPaint = Paint()
+        ..color = cursorColor.withValues(alpha: snap.displayOffset > 0 ? 0.55 : 0.18);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(size.width - 6, thumbTop, 4, thumbH),
+          const Radius.circular(2),
+        ),
+        barPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _TerminalOverlayPainter oldDelegate) =>
+      oldDelegate.cellWidth != cellWidth || oldDelegate.cellHeight != cellHeight ||
+      oldDelegate.focused != focused || oldDelegate.cursorColor != cursorColor;
+}

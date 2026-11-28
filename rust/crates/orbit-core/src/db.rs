@@ -1,0 +1,1103 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Utc;
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::models::{
+    AppPreferences, AuthKind, Host, HostGroup, HostGroupInput, HostInput, HostSyncExtrasRow,
+    KnownHostEntry, LegacyImportResult, SyncAccountPatch, SyncAccountRow, SyncCommitPayload,
+};
+use crate::validation::{normalize_ssh_host, validate_host_input, ValidationError};
+use crate::vault::{SecretVault, VaultError};
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("数据库错误: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Validation(#[from] ValidationError),
+    #[error("{0}")]
+    Vault(#[from] VaultError),
+    #[error("记录不存在: {0}")]
+    NotFound(String),
+    #[error("序列化错误: {0}")]
+    Serde(#[from] serde_json::Error),
+}
+
+pub struct OrbitDb {
+    conn: Mutex<Connection>,
+    vault: Arc<dyn SecretVault>,
+}
+
+impl OrbitDb {
+    pub fn open(db_path: &Path, vault: Arc<dyn SecretVault>) -> Result<Self, DbError> {
+        if let Some(parent) = db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS hosts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                address TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL,
+                auth TEXT NOT NULL CHECK (auth IN ('password', 'agent')),
+                keepalive INTEGER NOT NULL DEFAULT 30,
+                group_name TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                favorite INTEGER NOT NULL DEFAULT 0,
+                secret_cipher BLOB,
+                last_used_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS host_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT NOT NULL DEFAULT '#d4af63',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS known_hosts (
+                host_key TEXT PRIMARY KEY,
+                algorithm TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_preferences (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_url TEXT NOT NULL DEFAULT '',
+                allow_insecure_http INTEGER NOT NULL DEFAULT 0,
+                email TEXT NOT NULL DEFAULT '',
+                remember_email INTEGER NOT NULL DEFAULT 1,
+                keep_signed_in INTEGER NOT NULL DEFAULT 0,
+                auto_sync INTEGER NOT NULL DEFAULT 1,
+                write_mode TEXT NOT NULL DEFAULT 'realtime',
+                device_id TEXT NOT NULL DEFAULT '',
+                device_name TEXT NOT NULL DEFAULT '',
+                vault_id TEXT,
+                key_version INTEGER NOT NULL DEFAULT 1,
+                sync_passwords INTEGER NOT NULL DEFAULT 0,
+                sync_private_keys INTEGER NOT NULL DEFAULT 0,
+                last_revision TEXT,
+                last_etag TEXT,
+                last_sync_at TEXT,
+                pending_changes INTEGER NOT NULL DEFAULT 0,
+                read_only_remote_schema INTEGER NOT NULL DEFAULT 0,
+                remote_schema_version INTEGER,
+                encrypted_refresh_token BLOB,
+                encrypted_vault_key BLOB,
+                base_doc_cipher BLOB,
+                doc_extra_json TEXT,
+                preserved_tunnels_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS host_sync_extras (
+                host_id TEXT PRIMARY KEY,
+                raw_auth_type TEXT,
+                server_extra_json TEXT,
+                profile_extra_json TEXT,
+                secrets_cipher BLOB
+            );
+
+            CREATE TABLE IF NOT EXISTS group_sync_extras (
+                group_id TEXT PRIMARY KEY,
+                unknown_extra_json TEXT
+            );
+            "#,
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            vault,
+        })
+    }
+
+    pub fn vault(&self) -> &Arc<dyn SecretVault> {
+        &self.vault
+    }
+
+    pub fn list_hosts(&self) -> Result<Vec<Host>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, address, port, username, auth, keepalive, group_name, notes,
+                    favorite, secret_cipher IS NOT NULL, last_used_at, updated_at
+             FROM hosts
+             ORDER BY favorite DESC, COALESCE(last_used_at, '') DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], map_host_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn get_host(&self, id: &str) -> Result<Host, DbError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, name, address, port, username, auth, keepalive, group_name, notes,
+                    favorite, secret_cipher IS NOT NULL, last_used_at, updated_at
+             FROM hosts WHERE id = ?1",
+            params![id],
+            map_host_row,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("主机 {id}")))
+    }
+
+    pub fn get_host_password(&self, id: &str) -> Result<Option<String>, DbError> {
+        let cipher: Option<Vec<u8>> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT secret_cipher FROM hosts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        match cipher {
+            Some(blob) if !blob.is_empty() => Ok(Some(self.vault.decrypt(&blob)?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn save_host(&self, input: &HostInput) -> Result<Host, DbError> {
+        validate_host_input(input)?;
+        let now = Utc::now().to_rfc3339();
+        let id = input
+            .id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let address = normalize_ssh_host(&input.address);
+        let name = input.name.trim().to_string();
+        let username = input.username.trim().to_string();
+        let group = input.group.trim().to_string();
+
+        let conn = self.conn.lock();
+        let existing_cipher: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT secret_cipher FROM hosts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        let next_cipher: Option<Vec<u8>> = if input.auth == AuthKind::Agent || input.clear_password {
+            None
+        } else if input.save_password {
+            match input.password.as_deref() {
+                Some(pwd) if !pwd.is_empty() => Some(self.vault.encrypt(pwd)?),
+                _ => existing_cipher,
+            }
+        } else {
+            existing_cipher
+        };
+
+        conn.execute(
+            "INSERT INTO hosts (
+                id, name, address, port, username, auth, keepalive, group_name, notes,
+                favorite, secret_cipher, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                address = excluded.address,
+                port = excluded.port,
+                username = excluded.username,
+                auth = excluded.auth,
+                keepalive = excluded.keepalive,
+                group_name = excluded.group_name,
+                notes = excluded.notes,
+                favorite = excluded.favorite,
+                secret_cipher = excluded.secret_cipher,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                name,
+                address,
+                i64::from(input.port),
+                username,
+                input.auth.as_str(),
+                i64::from(input.keepalive),
+                group,
+                input.notes,
+                i64::from(input.favorite),
+                next_cipher,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_host(&id)
+    }
+
+    pub fn delete_host(&self, id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock();
+        let count = conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn touch_host_last_used(&self, id: &str) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE hosts SET last_used_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<HostGroup>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, color, updated_at FROM host_groups ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HostGroup {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn save_group(&self, input: &HostGroupInput) -> Result<HostGroup, DbError> {
+        let name = input.name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err(ValidationError::Invalid("分组名称长度需在 1–60 个字符之间".into()).into());
+        }
+        let color = if input.color.trim().is_empty() {
+            "#d4af63".to_string()
+        } else {
+            input.color.trim().to_string()
+        };
+        let id = input
+            .id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO host_groups (id, name, color, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                color = excluded.color,
+                updated_at = excluded.updated_at",
+            params![id, name, color, now],
+        )?;
+        Ok(HostGroup {
+            id,
+            name: name.to_string(),
+            color,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_group(&self, id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock();
+        let count = conn.execute("DELETE FROM host_groups WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn list_db_known_hosts(&self) -> Result<Vec<KnownHostEntry>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT host_key, algorithm, fingerprint, updated_at
+             FROM known_hosts
+             ORDER BY updated_at DESC, host_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(KnownHostEntry {
+                host_key: row.get(0)?,
+                algorithm: row.get(1)?,
+                fingerprint: row.get(2)?,
+                source: "orbit".to_string(),
+                updated_at: row.get(3)?,
+            })
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn lookup_db_known_host(&self, host_key: &str) -> Result<Option<KnownHostEntry>, DbError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT host_key, algorithm, fingerprint, updated_at FROM known_hosts WHERE host_key = ?1",
+            params![host_key],
+            |row| {
+                Ok(KnownHostEntry {
+                    host_key: row.get(0)?,
+                    algorithm: row.get(1)?,
+                    fingerprint: row.get(2)?,
+                    source: "orbit".to_string(),
+                    updated_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn upsert_db_known_host(
+        &self,
+        host_key: &str,
+        algorithm: &str,
+        fingerprint: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO known_hosts (host_key, algorithm, fingerprint, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(host_key) DO UPDATE SET
+                algorithm = excluded.algorithm,
+                fingerprint = excluded.fingerprint,
+                updated_at = excluded.updated_at",
+            params![host_key, algorithm, fingerprint, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_db_known_host(&self, host_key: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock();
+        let count = conn.execute("DELETE FROM known_hosts WHERE host_key = ?1", params![host_key])?;
+        Ok(count > 0)
+    }
+
+    pub fn load_preferences(&self) -> Result<AppPreferences, DbError> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM app_preferences WHERE key = 'app'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            None => Ok(AppPreferences::default()),
+        }
+    }
+
+    pub fn save_preferences(&self, prefs: &AppPreferences) -> Result<(), DbError> {
+        let json = serde_json::to_string(prefs)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO app_preferences (key, value_json) VALUES ('app', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    /// Reads hosts and groups from an existing Electron `orbit.sqlite` without mutating it.
+    pub fn import_legacy_electron_db(&self, legacy_path: &Path) -> Result<LegacyImportResult, DbError> {
+        let legacy = Connection::open_with_flags(
+            legacy_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut imported_hosts = 0usize;
+        let mut skipped_hosts = 0usize;
+        let mut imported_groups = 0usize;
+
+        if table_exists(&legacy, "hosts")? {
+            let mut stmt = legacy.prepare(
+                "SELECT id, name, address, port, username, auth,
+                        COALESCE(keepalive, 30), COALESCE(group_name, ''), COALESCE(notes, ''),
+                        COALESCE(favorite, 0), COALESCE(updated_at, '')
+                 FROM hosts",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, String>(10)?,
+                ))
+            })?;
+            let conn = self.conn.lock();
+            for row in rows {
+                let Ok((id, name, address, port, username, auth, keepalive, group_name, notes, fav, updated_at)) =
+                    row
+                else {
+                    skipped_hosts += 1;
+                    continue;
+                };
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO hosts (
+                        id, name, address, port, username, auth, keepalive, group_name, notes,
+                        favorite, secret_cipher, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
+                    params![
+                        id,
+                        name,
+                        address,
+                        port.clamp(1, 65535),
+                        username,
+                        AuthKind::from_db(&auth).as_str(),
+                        keepalive.clamp(0, 3600),
+                        group_name,
+                        notes,
+                        i64::from(fav != 0),
+                        if updated_at.is_empty() {
+                            Utc::now().to_rfc3339()
+                        } else {
+                            updated_at
+                        },
+                    ],
+                )?;
+                if inserted > 0 {
+                    imported_hosts += 1;
+                } else {
+                    skipped_hosts += 1;
+                }
+            }
+        }
+
+        if table_exists(&legacy, "sync_groups")? {
+            let mut stmt = legacy.prepare(
+                "SELECT id, name, COALESCE(color, '#d4af63'), COALESCE(updated_at, '') FROM sync_groups",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            let conn = self.conn.lock();
+            for row in rows.flatten() {
+                let updated = if row.3.is_empty() {
+                    Utc::now().to_rfc3339()
+                } else {
+                    row.3
+                };
+                if conn.execute(
+                    "INSERT OR IGNORE INTO host_groups (id, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![row.0, row.1, row.2, updated],
+                )? > 0
+                {
+                    imported_groups += 1;
+                }
+            }
+        }
+
+        Ok(LegacyImportResult {
+            imported_hosts,
+            skipped_hosts,
+            imported_groups,
+        })
+    }
+
+    // ---- Cloud Sync Persistence ----
+
+    pub fn get_sync_account(&self) -> Result<Option<SyncAccountRow>, DbError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT server_url, allow_insecure_http, email, remember_email, keep_signed_in,
+                    auto_sync, write_mode, device_id, device_name, vault_id, key_version,
+                    sync_passwords, sync_private_keys, last_revision, last_etag, last_sync_at,
+                    pending_changes, read_only_remote_schema, remote_schema_version,
+                    encrypted_refresh_token, encrypted_vault_key, base_doc_cipher,
+                    doc_extra_json, preserved_tunnels_json
+             FROM sync_account WHERE id = 1",
+            [],
+            map_sync_account_row,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn upsert_sync_account(&self, patch: &SyncAccountPatch) -> Result<SyncAccountRow, DbError> {
+        let existing = self.get_sync_account()?;
+        let mut row = existing.unwrap_or_else(|| SyncAccountRow {
+            server_url: String::new(),
+            allow_insecure_http: false,
+            email: String::new(),
+            remember_email: true,
+            keep_signed_in: false,
+            auto_sync: true,
+            write_mode: "realtime".to_string(),
+            device_id: Uuid::new_v4().to_string(),
+            device_name: "Orbit Desktop".to_string(),
+            vault_id: None,
+            key_version: 1,
+            sync_passwords: false,
+            sync_private_keys: false,
+            last_revision: None,
+            last_etag: None,
+            last_sync_at: None,
+            pending_changes: false,
+            read_only_remote_schema: false,
+            remote_schema_version: None,
+            encrypted_refresh_token: None,
+            encrypted_vault_key: None,
+            base_doc_cipher: None,
+            doc_extra_json: None,
+            preserved_tunnels_json: None,
+        });
+
+        if let Some(v) = &patch.server_url {
+            row.server_url = v.clone();
+        }
+        if let Some(v) = patch.allow_insecure_http {
+            row.allow_insecure_http = v;
+        }
+        if let Some(v) = &patch.email {
+            row.email = v.clone();
+        }
+        if let Some(v) = patch.remember_email {
+            row.remember_email = v;
+        }
+        if let Some(v) = patch.keep_signed_in {
+            row.keep_signed_in = v;
+        }
+        if let Some(v) = patch.auto_sync {
+            row.auto_sync = v;
+        }
+        if let Some(v) = &patch.write_mode {
+            row.write_mode = v.clone();
+        }
+        if let Some(v) = &patch.device_id {
+            row.device_id = v.clone();
+        }
+        if let Some(v) = &patch.device_name {
+            row.device_name = v.clone();
+        }
+        if let Some(v) = &patch.vault_id {
+            row.vault_id = v.clone();
+        }
+        if let Some(v) = patch.key_version {
+            row.key_version = v;
+        }
+        if let Some(v) = patch.sync_passwords {
+            row.sync_passwords = v;
+        }
+        if let Some(v) = patch.sync_private_keys {
+            row.sync_private_keys = v;
+        }
+        if let Some(v) = patch.pending_changes {
+            row.pending_changes = v;
+        }
+        if let Some(v) = &patch.encrypted_refresh_token {
+            row.encrypted_refresh_token = v.clone();
+        }
+        if let Some(v) = &patch.encrypted_vault_key {
+            row.encrypted_vault_key = v.clone();
+        }
+        if patch.reset_sync_cursor {
+            row.last_revision = None;
+            row.last_etag = None;
+            row.last_sync_at = None;
+            row.pending_changes = false;
+            row.read_only_remote_schema = false;
+            row.remote_schema_version = None;
+            row.base_doc_cipher = None;
+            row.doc_extra_json = None;
+            row.preserved_tunnels_json = None;
+        }
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO sync_account (
+                id, server_url, allow_insecure_http, email, remember_email, keep_signed_in,
+                auto_sync, write_mode, device_id, device_name, vault_id, key_version,
+                sync_passwords, sync_private_keys, last_revision, last_etag, last_sync_at,
+                pending_changes, read_only_remote_schema, remote_schema_version,
+                encrypted_refresh_token, encrypted_vault_key, base_doc_cipher,
+                doc_extra_json, preserved_tunnels_json
+             ) VALUES (
+                1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                server_url = excluded.server_url,
+                allow_insecure_http = excluded.allow_insecure_http,
+                email = excluded.email,
+                remember_email = excluded.remember_email,
+                keep_signed_in = excluded.keep_signed_in,
+                auto_sync = excluded.auto_sync,
+                write_mode = excluded.write_mode,
+                device_id = excluded.device_id,
+                device_name = excluded.device_name,
+                vault_id = excluded.vault_id,
+                key_version = excluded.key_version,
+                sync_passwords = excluded.sync_passwords,
+                sync_private_keys = excluded.sync_private_keys,
+                last_revision = excluded.last_revision,
+                last_etag = excluded.last_etag,
+                last_sync_at = excluded.last_sync_at,
+                pending_changes = excluded.pending_changes,
+                read_only_remote_schema = excluded.read_only_remote_schema,
+                remote_schema_version = excluded.remote_schema_version,
+                encrypted_refresh_token = excluded.encrypted_refresh_token,
+                encrypted_vault_key = excluded.encrypted_vault_key,
+                base_doc_cipher = excluded.base_doc_cipher,
+                doc_extra_json = excluded.doc_extra_json,
+                preserved_tunnels_json = excluded.preserved_tunnels_json",
+            params![
+                row.server_url,
+                i64::from(row.allow_insecure_http),
+                row.email,
+                i64::from(row.remember_email),
+                i64::from(row.keep_signed_in),
+                i64::from(row.auto_sync),
+                row.write_mode,
+                row.device_id,
+                row.device_name,
+                row.vault_id,
+                i64::from(row.key_version),
+                i64::from(row.sync_passwords),
+                i64::from(row.sync_private_keys),
+                row.last_revision,
+                row.last_etag,
+                row.last_sync_at,
+                i64::from(row.pending_changes),
+                i64::from(row.read_only_remote_schema),
+                row.remote_schema_version.map(i64::from),
+                row.encrypted_refresh_token,
+                row.encrypted_vault_key,
+                row.base_doc_cipher,
+                row.doc_extra_json,
+                row.preserved_tunnels_json,
+            ],
+        )?;
+        Ok(row)
+    }
+
+    pub fn clear_sync_auth(&self) -> Result<Option<SyncAccountRow>, DbError> {
+        let Some(existing) = self.get_sync_account()? else {
+            return Ok(None);
+        };
+        let email = if existing.remember_email {
+            existing.email
+        } else {
+            String::new()
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sync_account SET
+                email = ?1,
+                encrypted_refresh_token = NULL,
+                encrypted_vault_key = NULL
+             WHERE id = 1",
+            params![email],
+        )?;
+        drop(conn);
+        self.get_sync_account()
+    }
+
+    pub fn mark_sync_pending(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute("UPDATE sync_account SET pending_changes = 1 WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub fn set_sync_read_only_schema(&self, remote_version: u32) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sync_account SET read_only_remote_schema = 1, remote_schema_version = ?1 WHERE id = 1",
+            params![i64::from(remote_version)],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_sync_checkpoint(
+        &self,
+        revision: Option<&str>,
+        etag: Option<&str>,
+        base_doc_json: Option<&str>,
+        doc_extra_json: Option<&str>,
+        preserved_tunnels_json: Option<&str>,
+        key_version: Option<u32>,
+        sync_passwords: Option<bool>,
+    ) -> Result<(), DbError> {
+        let base_cipher = match base_doc_json.filter(|s| !s.is_empty()) {
+            Some(json) if self.vault.status().available => Some(self.vault.encrypt(json)?),
+            _ => None,
+        };
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sync_account SET
+                last_revision = COALESCE(?1, last_revision),
+                last_etag = COALESCE(?2, last_etag),
+                last_sync_at = ?3,
+                base_doc_cipher = COALESCE(?4, base_doc_cipher),
+                doc_extra_json = ?5,
+                preserved_tunnels_json = ?6,
+                key_version = COALESCE(?7, key_version),
+                sync_passwords = COALESCE(?8, sync_passwords),
+                pending_changes = 0,
+                read_only_remote_schema = 0
+             WHERE id = 1",
+            params![
+                revision,
+                etag,
+                now,
+                base_cipher,
+                doc_extra_json,
+                preserved_tunnels_json,
+                key_version.map(i64::from),
+                sync_passwords.map(i64::from),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_host_secret_plaintexts(&self) -> Result<HashMap<String, String>, DbError> {
+        let blobs: Vec<(String, Vec<u8>)> = {
+            let conn = self.conn.lock();
+            let mut stmt =
+                conn.prepare("SELECT id, secret_cipher FROM hosts WHERE secret_cipher IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
+        let mut out = HashMap::new();
+        if !self.vault.status().available {
+            return Ok(out);
+        }
+        for (id, blob) in blobs {
+            if !blob.is_empty() {
+                if let Ok(plain) = self.vault.decrypt(&blob) {
+                    if !plain.is_empty() {
+                        out.insert(id, plain);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_host_sync_extras(&self) -> Result<HashMap<String, HostSyncExtrasRow>, DbError> {
+        let rows_raw: Vec<(String, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT host_id, raw_auth_type, server_extra_json, profile_extra_json, secrets_cipher
+                 FROM host_sync_extras",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r?);
+            }
+            list
+        };
+        let can_decrypt = self.vault.status().available;
+        let mut map = HashMap::new();
+        for (host_id, raw_auth_type, server_extra_json, profile_extra_json, secrets_cipher) in rows_raw
+        {
+            let secrets_json = match secrets_cipher {
+                Some(blob) if !blob.is_empty() && can_decrypt => self.vault.decrypt(&blob).ok(),
+                _ => None,
+            };
+            map.insert(
+                host_id.clone(),
+                HostSyncExtrasRow {
+                    host_id,
+                    raw_auth_type,
+                    server_extra_json,
+                    profile_extra_json,
+                    secrets_json,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    pub fn list_group_sync_extras(&self) -> Result<HashMap<String, String>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT group_id, unknown_extra_json FROM group_sync_extras")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, extra) = row?;
+            if let Some(json) = extra {
+                map.insert(id, json);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn apply_sync_commit(&self, commit: &SyncCommitPayload) -> Result<(), DbError> {
+        let vault_available = self.vault.status().available;
+        let mut encrypted_passwords: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+        let mut encrypted_extra_secrets: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+
+        for row in &commit.hosts {
+            if row.password_touched {
+                let blob = match row.plaintext_password.as_deref().filter(|s| !s.is_empty()) {
+                    Some(pw) => {
+                        if !vault_available {
+                            return Err(DbError::Vault(VaultError::Unavailable));
+                        }
+                        Some(self.vault.encrypt(pw)?)
+                    }
+                    None => None,
+                };
+                encrypted_passwords.insert(row.host.id.clone(), blob);
+            }
+            let extra_blob = match row.extras.secrets_json.as_deref().filter(|s| !s.is_empty()) {
+                Some(sec) if vault_available => Some(self.vault.encrypt(sec)?),
+                _ => None,
+            };
+            encrypted_extra_secrets.insert(row.host.id.clone(), extra_blob);
+        }
+
+        let base_doc_cipher = match commit.base_doc_json.as_deref().filter(|s| !s.is_empty()) {
+            Some(json) if vault_available => Some(self.vault.encrypt(json)?),
+            _ => None,
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        for del_id in &commit.deleted_host_ids {
+            tx.execute("DELETE FROM hosts WHERE id = ?1", params![del_id])?;
+            tx.execute(
+                "DELETE FROM host_sync_extras WHERE host_id = ?1",
+                params![del_id],
+            )?;
+        }
+
+        for row in &commit.hosts {
+            let h = &row.host;
+            let existing_cipher: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT secret_cipher FROM hosts WHERE id = ?1",
+                    params![h.id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+
+            let next_cipher = if row.password_touched {
+                encrypted_passwords.get(&h.id).cloned().flatten()
+            } else {
+                existing_cipher
+            };
+
+            tx.execute(
+                "INSERT INTO hosts (
+                    id, name, address, port, username, auth, keepalive, group_name, notes,
+                    favorite, secret_cipher, last_used_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    address = excluded.address,
+                    port = excluded.port,
+                    username = excluded.username,
+                    auth = excluded.auth,
+                    keepalive = excluded.keepalive,
+                    secret_cipher = excluded.secret_cipher,
+                    updated_at = excluded.updated_at",
+                params![
+                    h.id,
+                    h.name,
+                    h.address,
+                    i64::from(h.port),
+                    h.username,
+                    h.auth.as_str(),
+                    i64::from(h.keepalive),
+                    h.group,
+                    h.notes,
+                    i64::from(h.favorite),
+                    next_cipher,
+                    h.last_used_at,
+                    h.updated_at,
+                ],
+            )?;
+
+            let sec_blob = encrypted_extra_secrets.get(&h.id).cloned().flatten();
+            tx.execute(
+                "INSERT INTO host_sync_extras (
+                    host_id, raw_auth_type, server_extra_json, profile_extra_json, secrets_cipher
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(host_id) DO UPDATE SET
+                    raw_auth_type = excluded.raw_auth_type,
+                    server_extra_json = excluded.server_extra_json,
+                    profile_extra_json = excluded.profile_extra_json,
+                    secrets_cipher = excluded.secrets_cipher",
+                params![
+                    h.id,
+                    row.extras.raw_auth_type,
+                    row.extras.server_extra_json,
+                    row.extras.profile_extra_json,
+                    sec_blob,
+                ],
+            )?;
+        }
+
+        // Reconcile groups cleanly without UNIQUE(name) conflicts
+        tx.execute("DELETE FROM host_groups", [])?;
+        tx.execute("DELETE FROM group_sync_extras", [])?;
+        for g in &commit.groups {
+            tx.execute(
+                "INSERT OR REPLACE INTO host_groups (id, name, color, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![g.group.id, g.group.name, g.group.color, g.group.updated_at],
+            )?;
+            if let Some(extra) = &g.unknown_extra_json {
+                tx.execute(
+                    "INSERT INTO group_sync_extras (group_id, unknown_extra_json) VALUES (?1, ?2)",
+                    params![g.group.id, extra],
+                )?;
+            }
+        }
+
+        for fp in &commit.fingerprints {
+            tx.execute(
+                "INSERT OR IGNORE INTO known_hosts (host_key, algorithm, fingerprint, updated_at)
+                 VALUES (?1, 'sync', ?2, ?3)",
+                params![fp.host_key, fp.fingerprint, now],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE sync_account SET
+                sync_passwords = ?1,
+                sync_private_keys = ?2,
+                last_revision = ?3,
+                last_etag = ?4,
+                last_sync_at = ?5,
+                pending_changes = 0,
+                read_only_remote_schema = 0,
+                remote_schema_version = NULL,
+                base_doc_cipher = COALESCE(?6, base_doc_cipher),
+                doc_extra_json = ?7,
+                preserved_tunnels_json = ?8
+             WHERE id = 1",
+            params![
+                i64::from(commit.sync_passwords),
+                i64::from(commit.sync_private_keys),
+                commit.revision,
+                commit.etag,
+                now,
+                base_doc_cipher,
+                commit.doc_extra_json,
+                commit.preserved_tunnels_json,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn map_sync_account_row(row: &rusqlite::Row<'_>) -> Result<SyncAccountRow, rusqlite::Error> {
+    let key_version: i64 = row.get(10)?;
+    let remote_schema: Option<i64> = row.get(18)?;
+    Ok(SyncAccountRow {
+        server_url: row.get(0)?,
+        allow_insecure_http: row.get::<_, i64>(1)? != 0,
+        email: row.get(2)?,
+        remember_email: row.get::<_, i64>(3)? != 0,
+        keep_signed_in: row.get::<_, i64>(4)? != 0,
+        auto_sync: row.get::<_, i64>(5)? != 0,
+        write_mode: row.get(6)?,
+        device_id: row.get(7)?,
+        device_name: row.get(8)?,
+        vault_id: row.get(9)?,
+        key_version: u32::try_from(key_version).unwrap_or(1),
+        sync_passwords: row.get::<_, i64>(11)? != 0,
+        sync_private_keys: row.get::<_, i64>(12)? != 0,
+        last_revision: row.get(13)?,
+        last_etag: row.get(14)?,
+        last_sync_at: row.get(15)?,
+        pending_changes: row.get::<_, i64>(16)? != 0,
+        read_only_remote_schema: row.get::<_, i64>(17)? != 0,
+        remote_schema_version: remote_schema.and_then(|v| u32::try_from(v).ok()),
+        encrypted_refresh_token: row.get(19)?,
+        encrypted_vault_key: row.get(20)?,
+        base_doc_cipher: row.get(21)?,
+        doc_extra_json: row.get(22)?,
+        preserved_tunnels_json: row.get(23)?,
+    })
+}
+
+pub fn default_legacy_electron_db_path() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        dirs::config_dir().map(|dir| dir.join("graphite-orbit").join("orbit.sqlite"))
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {
+    let port_raw: i64 = row.get(3)?;
+    let auth_raw: String = row.get(5)?;
+    let keepalive_raw: i64 = row.get(6)?;
+    let favorite_raw: i64 = row.get(9)?;
+    let has_password_raw: i64 = row.get(10)?;
+    Ok(Host {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        address: row.get(2)?,
+        port: u16::try_from(port_raw).unwrap_or(22),
+        username: row.get(4)?,
+        auth: AuthKind::from_db(&auth_raw),
+        keepalive: u32::try_from(keepalive_raw).unwrap_or(30),
+        group: row.get(7)?,
+        notes: row.get(8)?,
+        favorite: favorite_raw != 0,
+        has_password: has_password_raw != 0,
+        last_used_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}

@@ -1,0 +1,24 @@
+[package]
+name = "orbit-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "orbit_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+orbit-core = { path = "../orbit-core" }
+orbit-sftp = { path = "../orbit-sftp" }
+orbit-ssh = { path = "../orbit-ssh" }
+orbit-sync = { path = "../orbit-sync" }
+orbit-vt = { path = "../orbit-vt" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

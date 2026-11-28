@@ -1,0 +1,214 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:graphite_orbit/bridge/orbit_bridge.dart';
+import 'package:graphite_orbit/models/orbit_models.dart';
+import 'package:graphite_orbit/models/typography_preferences.dart';
+
+void main() {
+  test('Shutdown cancels an active native request and allows the core to reopen', () async {
+    final dir = await Directory.systemTemp.createTemp('orbit_shutdown_test_');
+    final bridge = OrbitBridge.open();
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final subscription = server.listen(accepted.complete);
+    OrbitBridge? reopened;
+    try {
+      await bridge.initialize(dir.path);
+      final request = bridge.invoke('openSshSession', {
+        'sessionId': 'shutdown-pending-handshake',
+        'address': '127.0.0.1',
+        'port': server.port,
+        'username': 'deploy',
+        'password': 'test-password',
+      });
+      final cancelled = expectLater(request, throwsStateError);
+      await accepted.future.timeout(const Duration(seconds: 3));
+      await bridge.shutdown().timeout(const Duration(seconds: 3));
+      await cancelled;
+      expect(() => bridge.invoke('listHosts', const {}), throwsStateError);
+
+      reopened = OrbitBridge.open();
+      final boot = await reopened.initialize(dir.path).timeout(const Duration(seconds: 3));
+      expect(boot.hosts, isEmpty);
+    } finally {
+      await bridge.shutdown();
+      await reopened?.shutdown();
+      await subscription.cancel();
+      if (accepted.isCompleted) (await accepted.future).destroy();
+      await server.close();
+      await dir.delete(recursive: true);
+    }
+  });
+
+  test('Terminal GPU rendering defaults on and retains an off setting after reopening', () async {
+    final directory = await Directory.systemTemp.createTemp('orbit_render_preferences_test_');
+    var bridge = OrbitBridge.open();
+    try {
+      final oldPreferences = AppPreferencesModel().toJson()..remove('terminalGpuRendering');
+      await bridge.initialize(directory.path);
+      await bridge.invoke('savePreferences', oldPreferences);
+      final legacy = await bridge.initialize(directory.path);
+      expect(legacy.preferences.terminalGpuRendering, isTrue);
+
+      await bridge.invoke(
+        'savePreferences',
+        legacy.preferences.copyWith(terminalGpuRendering: false).toJson(),
+      );
+      await bridge.shutdown();
+      bridge = OrbitBridge.open();
+      final restored = await bridge.initialize(directory.path);
+      expect(restored.preferences.terminalGpuRendering, isFalse);
+    } finally {
+      await bridge.shutdown();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('Dart FFI bridge initializes real Rust orbit_ffi.dll and round-trips CRUD', () async {
+    final tempDir = await Directory.systemTemp.createTemp('orbit_ffi_test_');
+    final bridge = OrbitBridge.open();
+    try {
+      // A window event can reach the bridge while the support directory is loading.
+      await expectLater(
+        bridge.invoke('syncSetBackgrounded', {'backgrounded': true})
+            .timeout(const Duration(seconds: 1)),
+        throwsStateError,
+      );
+      final boot = await bridge.initialize(tempDir.path);
+      expect(boot.platform, isNotEmpty);
+      expect(boot.hosts, isEmpty);
+      if (Platform.isWindows) {
+        expect(boot.encryptionAvailable, isTrue);
+        expect(boot.encryptionBackend, 'dpapi');
+      }
+
+      // Save host with encrypted password via Rust SQLite + Windows DPAPI
+      final saved = await bridge.invoke('saveHost', {
+        'name': 'ffi-test-server',
+        'address': '10.10.0.5',
+        'port': 2222,
+        'username': 'deploy',
+        'auth': 'password',
+        'keepalive': 45,
+        'group': 'Staging',
+        'notes': 'FFI roundtrip check',
+        'favorite': true,
+        'password': 'FfiSecretPassword!99',
+        'savePassword': boot.encryptionAvailable,
+        'clearPassword': false,
+      }) as Map<String, dynamic>;
+      final host = HostModel.fromJson(saved);
+      expect(host.name, 'ffi-test-server');
+      expect(host.port, 2222);
+      expect(host.hasPassword, boot.encryptionAvailable);
+
+      final hostsRaw = await bridge.invoke('listHosts', const {}) as List<dynamic>;
+      expect(hostsRaw, hasLength(1));
+
+      // Save preferences & verify persistence
+      final prefs = AppPreferencesModel(
+        locale: 'en-US',
+        highContrast: true,
+        terminalTheme: 'obsidian-gold',
+        terminalFontSize: 15,
+        terminalFrameRate: 240,
+        terminalTypography: TerminalTypography(
+          font: (id: 'embedded-maple-mono', custom: ''),
+          boldWeight: 700,
+          minimumContrast: 7,
+          colorsEnabled: true,
+          colors: {...TerminalTypography.defaultColors, 'foreground': '#a1b2c3'},
+        ),
+        panelTypography: PanelTypography(
+          body: (id: 'embedded-inter', custom: ''),
+          heading: (id: 'custom', custom: 'Cinzel, serif'),
+          size: 16.5,
+        ),
+        sftpShowHidden: true,
+        sftpSpeedLimitBps: 5 * 1024 * 1024,
+        sftpConcurrency: 8,
+        sftpPreserveMtime: false,
+        sftpDualPane: true,
+        sftpBookmarks: const {
+          'prod-node': ['/etc/nginx', '/var/log'],
+        },
+      );
+      await bridge.invoke('savePreferences', prefs.toJson());
+      final liveSpeedRes = await bridge.invoke('sftpSetSpeedLimit', {
+        'speedLimitBps': 2 * 1024 * 1024,
+      }) as Map<String, dynamic>;
+      expect(liveSpeedRes['speedLimitBps'], 2 * 1024 * 1024);
+
+      final bootAfter = await bridge.initialize(tempDir.path);
+      expect(bootAfter.preferences.locale, 'en-US');
+      expect(bootAfter.preferences.highContrast, isTrue);
+      expect(bootAfter.preferences.terminalFrameRate, 240);
+      expect(bootAfter.preferences.terminalTheme, 'obsidian-gold');
+      expect(bootAfter.preferences.terminalTypography.toJson(), prefs.terminalTypography.toJson());
+      expect(bootAfter.preferences.panelTypography.toJson(), prefs.panelTypography.toJson());
+      expect(bootAfter.preferences.sftpSpeedLimitBps, 5 * 1024 * 1024);
+      expect(bootAfter.preferences.sftpConcurrency, 8);
+      expect(bootAfter.preferences.sftpPreserveMtime, isFalse);
+      expect(bootAfter.preferences.sftpDualPane, isTrue);
+      expect(bootAfter.preferences.sftpBookmarks['prod-node'], ['/etc/nginx', '/var/log']);
+
+      // Delete host cleanly
+      final del = await bridge.invoke('deleteHost', {'id': host.id}) as Map<String, dynamic>;
+      expect(del['deleted'], isTrue);
+
+      // Cloud Sync RPC sanity + insecure HTTP guard
+      final syncStatusRaw = await bridge.invoke('syncGetStatus', const {}) as Map<String, dynamic>;
+      final syncStatus = SyncStatusModel.fromJson(syncStatusRaw);
+      expect(syncStatus.phase, 'unconfigured');
+      expect(syncStatus.signedIn, isFalse);
+      expect(syncStatus.syncPasswords, isFalse);
+
+      final syncDefaultsRaw = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final syncDefaults = SyncFormDefaultsModel.fromJson(syncDefaultsRaw);
+      expect(syncDefaults.encryptionAvailable, boot.encryptionAvailable);
+
+      await expectLater(
+        bridge.invoke('syncLogin', {
+          'serverUrl': 'http://sync.example.com',
+          'allowInsecureHttp': false,
+          'email': 'test@example.com',
+          'password': 'password123',
+          'rememberEmail': true,
+          'keepSignedIn': false,
+        }),
+        throwsA(isA<Exception>()),
+      );
+
+      // Verify closing a tab mid-handshake cancels openSshSession immediately via FFI
+      final stalledServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final acceptedSockets = <Socket>[];
+      final sub = stalledServer.listen(acceptedSockets.add);
+      try {
+        final sw = Stopwatch()..start();
+        final connectFuture = bridge.invoke('openSshSession', {
+          'sessionId': 'ffi-mid-handshake-cancel',
+          'address': '127.0.0.1',
+          'port': stalledServer.port,
+          'username': 'root',
+          'password': 'secret',
+          'mode': 'shell',
+        });
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await bridge.invoke('closeSession', {'sessionId': 'ffi-mid-handshake-cancel'});
+        await expectLater(connectFuture, throwsA(isA<Exception>()));
+        expect(sw.elapsedMilliseconds, lessThan(3000));
+      } finally {
+        for (final s in acceptedSockets) {
+          s.destroy();
+        }
+        await sub.cancel();
+        await stalledServer.close();
+      }
+    } finally {
+      bridge.dispose();
+      await tempDir.delete(recursive: true);
+    }
+  });
+}

@@ -1,0 +1,2354 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:graphite_orbit/theme/flutter_material.dart';
+import 'package:graphite_orbit/bridge/orbit_bridge.dart';
+import 'package:graphite_orbit/l10n/strings.dart';
+import 'package:graphite_orbit/main.dart';
+import 'package:graphite_orbit/models/orbit_models.dart';
+import 'package:graphite_orbit/state/workbench_controller.dart';
+import 'package:graphite_orbit/theme/orbit_theme.dart';
+import 'package:graphite_orbit/utils/display_corner_insets.dart';
+import 'package:graphite_orbit/utils/platform_file_io.dart';
+import 'package:graphite_orbit/utils/sftp_paths.dart';
+import 'package:graphite_orbit/widgets/host_sidebar.dart';
+import 'package:graphite_orbit/widgets/hosts_page.dart';
+import 'package:graphite_orbit/widgets/orbit_ui.dart';
+import 'package:graphite_orbit/widgets/settings_page.dart';
+import 'package:graphite_orbit/widgets/sftp_drawer.dart';
+import 'package:graphite_orbit/widgets/sftp_editor_dialog.dart';
+import 'package:graphite_orbit/widgets/sftp_local_pane.dart';
+import 'package:graphite_orbit/widgets/split_workspace.dart';
+import 'package:graphite_orbit/widgets/sync_page.dart';
+import 'package:graphite_orbit/widgets/terminal_pane.dart';
+import 'package:graphite_orbit/widgets/terminal_viewport.dart';
+import 'package:graphite_orbit/widgets/title_bar.dart';
+import 'package:graphite_orbit/widgets/workspace_drag.dart';
+import 'package:graphite_orbit/widgets/workspace_tabs.dart';
+import 'package:path/path.dart' as p;
+
+class _FakeOrbitBridge implements OrbitBridge {
+  final _events = StreamController<Map<String, dynamic>>.broadcast();
+  final List<(String method, Map<String, dynamic> payload)> calls = [];
+  Future<dynamic> Function(String method, Map<String, dynamic> payload)? handler;
+
+  @override
+  void Function(String sessionId, int generation)? onFrameDirty;
+
+  @override
+  Stream<Map<String, dynamic>> get events => _events.stream;
+
+  @override
+  Future<BootstrapModel> initialize(String appDataDir) async => BootstrapModel.fromJson({});
+
+  @override
+  Future<dynamic> invoke(String method, Map<String, dynamic> payload) {
+    calls.add((method, Map<String, dynamic>.from(payload)));
+    final fn = handler;
+    if (fn != null) {
+      return fn(method, payload);
+    }
+    if (method == 'listHosts' || method == 'listGroups' || method == 'listKnownHosts') {
+      return Future<dynamic>.value(const <dynamic>[]);
+    }
+    return Future<dynamic>.value(const <String, dynamic>{});
+  }
+
+  ViewportSnapshot? Function(String, int, void Function()?)? snapshotHandler;
+
+  @override
+  ViewportSnapshot? getViewportSnapshot(String sessionId, int lastGeneration, {void Function()? onBusy}) =>
+      snapshotHandler?.call(sessionId, lastGeneration, onBusy);
+
+  @override
+  Future<void> shutdown() async {}
+
+  @override
+  void dispose() {
+    _events.close();
+  }
+}
+
+void _mockSupportDirectory() {
+  final temp = Directory.systemTemp.createTempSync('orbit-workbench-test-');
+  addTearDown(() => temp.deleteSync(recursive: true));
+  const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(pathProvider, (call) async => temp.path);
+  addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+}
+
+Future<WorkspaceTabState> _openTerminal(WorkbenchController controller, String user) async {
+  await controller.openQuickConnect(username: user, address: 'example.test');
+  return controller.activeTab!;
+}
+
+Finder _terminalDragSource(WorkspaceTabState tab, [TerminalPaneState? pane]) {
+  return find.byWidgetPredicate(
+    (widget) => widget is WorkspaceDragSource &&
+        widget.data == (tabId: tab.tabId, paneId: pane?.paneId),
+  );
+}
+
+Future<TestGesture> _startTerminalDrag(WidgetTester tester, Finder source) async {
+  final gesture = await tester.startGesture(tester.getCenter(source), kind: PointerDeviceKind.mouse);
+  await gesture.moveBy(const Offset(0, 24));
+  await tester.pump();
+  return gesture;
+}
+
+void main() {
+  testWidgets('Host card actions fit and stay usable at a narrow width', (tester) async {
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    addTearDown(controller.dispose);
+    final host = HostModel.fromJson({
+      'id': 'narrow-host',
+      'name': 'Test host',
+      'address': 'example.test',
+      'port': 22,
+      'username': 'deploy',
+      'group': 'Production',
+    });
+    controller.hosts = [host];
+    HostModel? edited;
+    await tester.pumpWidget(MaterialApp(
+      theme: buildOrbitTheme(highContrast: false),
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 308.6,
+            child: HostsPage(
+              controller: controller,
+              onNewHost: () {},
+              onEditHost: (host) => edited = host,
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byTooltip(controller.strings.t('hosts.openSsh')));
+    expect(controller.pendingPassword?.hostId, host.id);
+    expect(controller.pendingPassword?.sftpPageTab, isFalse);
+    controller.dismissPasswordPrompt();
+
+    await tester.tap(find.byTooltip(controller.strings.t('hosts.openSftp')));
+    expect(controller.pendingPassword?.hostId, host.id);
+    expect(controller.pendingPassword?.sftpPageTab, isTrue);
+
+    await tester.tap(find.byTooltip('编辑主机'));
+    expect(edited, same(host));
+    await tester.tap(find.byTooltip('删除主机'));
+    await tester.pump();
+    final deletes = bridge.calls.where((call) => call.$1 == 'deleteHost');
+    expect(deletes.single.$2, {'id': host.id});
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('Dragging terminal tabs previews other tabs and restores selection on cancel or reorder', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    final alpha = await _openTerminal(controller, 'alpha');
+    final beta = await _openTerminal(controller, 'beta');
+    final gamma = await _openTerminal(controller, 'gamma');
+    await tester.pumpAndSettle();
+
+    final alphaLeft = tester.getRect(_terminalDragSource(alpha)).centerLeft + const Offset(4, 0);
+    final canceled = await _startTerminalDrag(tester, _terminalDragSource(gamma));
+    expect(controller.activeTab, same(beta));
+    await canceled.moveTo(alphaLeft);
+    await tester.pump(const Duration(milliseconds: 421));
+    expect(controller.activeTab, same(alpha));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(controller.activeTab, same(gamma));
+    await canceled.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha, beta, gamma]);
+
+    final reorder = await _startTerminalDrag(tester, _terminalDragSource(gamma));
+    await reorder.moveTo(alphaLeft);
+    await reorder.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [gamma, alpha, beta]);
+    expect(controller.activeTab, same(gamma));
+
+    controller.setPage(OrbitPage.settings);
+    await tester.pumpAndSettle();
+    final append = await _startTerminalDrag(tester, _terminalDragSource(gamma));
+    expect(controller.activeTab, same(alpha));
+    expect(controller.page, OrbitPage.workspace);
+    await append.moveTo(tester.getRect(find.byType(WorkspaceTabStrip)).centerRight - const Offset(24, 0));
+    await append.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha, beta, gamma]);
+    expect(controller.activeTab, same(gamma));
+    expect(controller.page, OrbitPage.settings);
+  });
+
+  testWidgets('Docking, repositioning and detaching panes reuse the same SSH sessions', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    final alpha = await _openTerminal(controller, 'alpha');
+    final alphaPane = alpha.panes.single;
+    final beta = await _openTerminal(controller, 'beta');
+    final betaPane = beta.panes.single;
+    final originalSessionIds = [alphaPane.sessionId, betaPane.sessionId];
+    await tester.pumpAndSettle();
+    bridge.calls.clear();
+
+    final dock = await _startTerminalDrag(tester, _terminalDragSource(beta));
+    final workspace = tester.getRect(find.byType(SplitWorkspaceView));
+    await dock.moveTo(workspace.centerRight - const Offset(60, 0));
+    await tester.pump();
+    expect(find.text('并入右侧分屏'), findsOneWidget);
+    await dock.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha]);
+    expect(alpha.panes, [alphaPane, betaPane]);
+    expect(alpha.focusedPane, same(betaPane));
+    expect(find.byType(TerminalPaneWidget), findsNWidgets(2));
+
+    controller.updateSplitRatio(alpha, 0.35);
+    await tester.pumpAndSettle();
+    final swap = await _startTerminalDrag(tester, _terminalDragSource(alpha, betaPane));
+    await swap.moveTo(workspace.centerLeft + const Offset(42, 0));
+    await tester.pump();
+    expect(find.text('移至左侧分屏'), findsOneWidget);
+    await swap.up();
+    await tester.pumpAndSettle();
+    expect(alpha.panes, [betaPane, alphaPane]);
+    expect(alpha.splitRatio, closeTo(0.65, 0.00001));
+
+    final left = tester.getRect(find.byWidgetPredicate((w) => w is TerminalPaneWidget && w.pane == betaPane));
+    final rotate = await _startTerminalDrag(tester, _terminalDragSource(alpha, alphaPane));
+    await rotate.moveTo(left.topCenter + const Offset(0, 50));
+    await tester.pump();
+    expect(find.text('移至上方分屏'), findsOneWidget);
+    await rotate.up();
+    await tester.pumpAndSettle();
+    expect(alpha.splitAxis, Axis.vertical);
+    expect(alpha.panes, [alphaPane, betaPane]);
+    expect(alpha.splitRatio, 0.5);
+
+    final detach = await _startTerminalDrag(tester, _terminalDragSource(alpha, betaPane));
+    await detach.moveTo(tester.getRect(find.byType(WorkspaceTabStrip)).centerRight - const Offset(24, 0));
+    await tester.pump();
+    expect(find.text('松开以拆分为标签'), findsOneWidget);
+    await detach.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, hasLength(2));
+    expect(alpha.panes, [alphaPane]);
+    expect(controller.activeTab, same(controller.tabs.last));
+    expect(controller.focusedPane, same(betaPane));
+
+    final detached = controller.activeTab!;
+    final redock = await _startTerminalDrag(tester, _terminalDragSource(detached, betaPane));
+    await redock.moveTo(tester.getCenter(_terminalDragSource(alpha)));
+    await tester.pump(const Duration(milliseconds: 421));
+    expect(controller.activeTab, same(alpha));
+    expect(_terminalDragSource(detached, betaPane), findsNothing);
+    await redock.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha]);
+    expect(alpha.splitAxis, Axis.horizontal);
+    expect(alpha.panes, [alphaPane, betaPane]);
+    expect([alphaPane.sessionId, betaPane.sessionId], originalSessionIds);
+    expect(bridge.calls.where((call) => ['openSshSession', 'closeSession'].contains(call.$1)), isEmpty);
+  });
+
+  testWidgets('Compact terminal dragging supports vertical splits and leaves invalid drops alone', (tester) async {
+    _mockSupportDirectory();
+    tester.view.physicalSize = const Size(420, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    final alpha = await _openTerminal(controller, 'alpha');
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final workspace = tester.getRect(find.byType(SplitWorkspaceView));
+    final bottom = workspace.bottomCenter - const Offset(0, 50);
+    final self = await _startTerminalDrag(tester, _terminalDragSource(alpha));
+    await self.moveTo(bottom);
+    await tester.pump();
+    expect(find.text('并入下方分屏'), findsNothing);
+    await self.up();
+    await tester.pumpAndSettle();
+    expect(alpha.panes, hasLength(1));
+
+    final beta = await _openTerminal(controller, 'beta');
+    final betaPane = beta.panes.single;
+    await tester.pumpAndSettle();
+    final dock = await _startTerminalDrag(tester, _terminalDragSource(beta));
+    await dock.moveTo(workspace.centerRight - const Offset(16, 0));
+    await tester.pump();
+    expect(find.text('并入右侧分屏'), findsNothing);
+    await dock.moveTo(bottom);
+    await tester.pump();
+    expect(find.text('并入下方分屏'), findsOneWidget);
+    await dock.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha]);
+    expect(alpha.panes.last, same(betaPane));
+    expect(alpha.splitAxis, Axis.vertical);
+
+    final gamma = await _openTerminal(controller, 'gamma');
+    await tester.pumpAndSettle();
+    final blocked = await _startTerminalDrag(tester, _terminalDragSource(gamma));
+    await blocked.moveTo(bottom);
+    await tester.pump();
+    expect(find.text('并入下方分屏'), findsNothing);
+    await blocked.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs, [alpha, gamma]);
+    expect(alpha.panes, hasLength(2));
+    expect(controller.activeTab, same(gamma));
+  });
+
+  testWidgets('Dragging at the edge of the tab strip scrolls through overflow', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    final tabs = <WorkspaceTabState>[
+      for (var i = 0; i < 16; i++) await _openTerminal(controller, 'user$i'),
+    ];
+    await tester.pumpAndSettle();
+    final list = find.descendant(of: find.byType(WorkspaceTabStrip), matching: find.byType(ListView));
+    final scroll = tester.widget<ListView>(list).controller!;
+    final drag = await _startTerminalDrag(tester, _terminalDragSource(tabs.first));
+    await drag.moveTo(tester.getRect(list).centerRight - const Offset(8, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(scroll.offset, greaterThan(0));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(controller.tabs.indexOf(tabs.first), greaterThan(1));
+    expect(controller.activeTab, same(tabs.last));
+  });
+
+  testWidgets('A busy terminal viewport retries on vsync and stops when hidden or unchanged', (tester) async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    final pane = TerminalPaneState(
+      paneId: 'pane', sessionId: 'ssh', title: 'test', address: 'localhost', port: 22, username: 'dev',
+    );
+    addTearDown(ctrl.dispose);
+    addTearDown(pane.frameTick.dispose);
+    var busy = true;
+    var reads = 0;
+    bridge.snapshotHandler = (sid, generation, onBusy) {
+      reads++;
+      if (busy) onBusy!();
+      return null;
+    };
+    await tester.pumpWidget(MaterialApp(home: TerminalViewport(
+      pane: pane, controller: ctrl, focused: false, onRequestFocus: () {},
+    )));
+    final initial = reads;
+    pane.frameTick.value++;
+    pane.frameTick.value++;
+    await tester.pump();
+    expect(reads, initial + 1);
+    ctrl.setWindowVisible(false);
+    await tester.pump();
+    expect(reads, initial + 1);
+    ctrl.setWindowVisible(true);
+    pane.frameTick.value++;
+    busy = false;
+    await tester.pump();
+    expect(reads, initial + 2);
+    await tester.pump();
+    expect(reads, initial + 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Mouse uses the text cursor only inside the terminal viewport', (tester) async {
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    final pane = TerminalPaneState(
+      paneId: 'pane',
+      sessionId: 'ssh',
+      title: 'Local',
+      address: 'localhost',
+      port: 22,
+      username: 'deploy',
+    );
+    addTearDown(controller.dispose);
+    addTearDown(pane.frameTick.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 320,
+            height: 200,
+            child: TerminalViewport(
+              controller: controller,
+              pane: pane,
+              focused: false,
+              onRequestFocus: () {},
+            ),
+          ),
+        ),
+      ),
+    ));
+
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: const Offset(5, 5)));
+    await tester.sendEventToBinding(mouse.hover(tester.getCenter(find.byType(TerminalViewport))));
+    await tester.pump();
+    final tracker = RendererBinding.instance.mouseTracker;
+    expect(tracker.debugDeviceActiveCursor(mouse.device), SystemMouseCursors.text);
+
+    await tester.sendEventToBinding(mouse.hover(const Offset(5, 5)));
+    await tester.pump();
+    expect(tracker.debugDeviceActiveCursor(mouse.device), SystemMouseCursors.basic);
+    await tester.sendEventToBinding(mouse.removePointer());
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Workbench distinguishes clickable, draggable, editable, and disabled controls', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    controller.setPage(OrbitPage.settings);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    controller.hosts = [
+      HostModel.fromJson({
+        'id': 'test-host',
+        'name': 'Test host',
+        'address': 'localhost',
+        'port': 22,
+        'username': 'deploy',
+        'group': 'Test group',
+      }),
+    ];
+    controller.setHostSearch('');
+    await tester.pump();
+
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: const Offset(10, 5)));
+    final tracker = RendererBinding.instance.mouseTracker;
+    Future<void> expectCursor(Finder target, MouseCursor cursor) async {
+      await tester.sendEventToBinding(mouse.hover(tester.getCenter(target)));
+      await tester.pump();
+      expect(tracker.debugDeviceActiveCursor(mouse.device), cursor, reason: '$target');
+    }
+
+    await expectCursor(find.byTooltip(controller.strings.t('nav.settings')), SystemMouseCursors.click);
+    await expectCursor(find.byTooltip('最小化'), SystemMouseCursors.click);
+    await expectCursor(find.text('Test host'), SystemMouseCursors.click);
+    await expectCursor(find.text('Test group'), SystemMouseCursors.click);
+    await expectCursor(find.text('Graphite Orbit'), SystemMouseCursors.move);
+    await expectCursor(
+      find.descendant(of: find.byType(HostSidebar), matching: find.byType(TextField)),
+      SystemMouseCursors.text,
+    );
+
+    final disabledImport = find.text(controller.strings.t('settings.importNow'));
+    await tester.ensureVisible(disabledImport);
+    await tester.pump();
+    await expectCursor(disabledImport, SystemMouseCursors.basic);
+    await tester.sendEventToBinding(mouse.removePointer());
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('ViewportSnapshot decodes Rust binary header and cells accurately', () {
+    const cols = 4;
+    const rows = 2;
+    final bytes = Uint8List(ViewportSnapshot.headerBytes + cols * rows * ViewportSnapshot.cellBytes);
+    final bd = ByteData.sublistView(bytes);
+    bd.setUint64(0, 42, Endian.little);
+    bd.setUint16(8, cols, Endian.little);
+    bd.setUint16(10, rows, Endian.little);
+    bd.setUint32(12, 3, Endian.little);
+    bd.setUint32(16, 120, Endian.little);
+    bd.setInt16(20, 1, Endian.little);
+    bd.setInt16(22, 2, Endian.little);
+    bd.setUint8(24, 0);
+    bd.setUint8(25, 1);
+    bd.setUint16(26, ViewportSnapshot.modeBracketedPaste | ViewportSnapshot.modeAppCursor, Endian.little);
+    bd.setUint32(28, cols * rows, Endian.little);
+
+    // Cell 0 = '中' (0x4E2D), bold + wide, gold fg, obsidian bg
+    const off0 = ViewportSnapshot.headerBytes;
+    bd.setUint32(off0, 0x4E2D, Endian.little);
+    bd.setUint32(off0 + 4, 0xFFD4AF63, Endian.little);
+    bd.setUint32(off0 + 8, 0xFF080B0A, Endian.little);
+    bd.setUint16(off0 + 12, ViewportSnapshot.flagBold | ViewportSnapshot.flagWide, Endian.little);
+
+    final snap = ViewportSnapshot(bytes);
+    expect(snap.generation, 42);
+    expect(snap.cols, 4);
+    expect(snap.rows, 2);
+    expect(snap.displayOffset, 3);
+    expect(snap.totalLines, 120);
+    expect(snap.cursorRow, 1);
+    expect(snap.cursorCol, 2);
+    expect(snap.cursorVisible, isTrue);
+    expect(snap.bracketedPaste, isTrue);
+    expect(snap.appCursor, isTrue);
+    expect(snap.altScreen, isFalse);
+    expect(snap.codepointAt(0), 0x4E2D);
+    expect(snap.fgArgbAt(0), 0xFFD4AF63);
+    expect(snap.bgArgbAt(0), 0xFF080B0A);
+    expect(snap.flagsAt(0), ViewportSnapshot.flagBold | ViewportSnapshot.flagWide);
+  });
+
+  test('Orbit theme, localization, and byte formatters match spec', () {
+    final theme = buildOrbitTheme(highContrast: false);
+    final tokens = theme.extension<OrbitColorTokens>()!;
+    expect(tokens.appBg.toARGB32(), 0xFF080B0A);
+    expect(tokens.accentPrimary.toARGB32(), 0xFFD4AF63);
+    expect(tokens.accentSecondary.toARGB32(), 0xFF5EC4A6);
+
+    expect(OrbitStrings('zh-CN').t('nav.workspace'), '工作台');
+    expect(OrbitStrings('en-US').t('nav.workspace'), 'Workspace');
+    expect(formatBytes(1536), '1.50 KB');
+    expect(formatSpeed(2 * 1024 * 1024), '2.00 MB/s');
+  });
+
+  testWidgets('The GPU setting immediately switches the open terminal drawing path', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1200, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    final pane = TerminalPaneState(
+      paneId: 'rendering',
+      sessionId: 'rendering',
+      title: 'Rendering test',
+      address: 'example.test',
+      port: 22,
+      username: 'tester',
+    );
+    addTearDown(controller.dispose);
+    addTearDown(pane.frameTick.dispose);
+
+    const glyphs = [0x41, 0x4E2D, 0x20, 0x3D, 0x3E]; // A中 =>
+    final bytes = Uint8List(ViewportSnapshot.headerBytes + glyphs.length * ViewportSnapshot.cellBytes);
+    final data = ByteData.sublistView(bytes);
+    data.setUint64(0, 1, Endian.little);
+    data.setUint16(8, glyphs.length, Endian.little);
+    data.setUint16(10, 1, Endian.little);
+    data.setUint32(28, glyphs.length, Endian.little);
+    for (var i = 0; i < glyphs.length; i++) {
+      final offset = ViewportSnapshot.headerBytes + i * ViewportSnapshot.cellBytes;
+      data.setUint32(offset, glyphs[i], Endian.little);
+      data.setUint32(offset + 4, 0xFFD4AF63, Endian.little);
+      data.setUint32(offset + 8, i == 0 ? 0xFF303030 : 0xFF202020, Endian.little);
+      data.setUint16(offset + 12, switch (i) {
+        1 => ViewportSnapshot.flagWide | ViewportSnapshot.flagUnderline,
+        2 => ViewportSnapshot.flagWideSpacer,
+        _ => 0,
+      }, Endian.little);
+    }
+    bridge.snapshotHandler = (_, generation, _) => generation == 0 ? ViewportSnapshot(bytes) : null;
+
+    await tester.pumpWidget(MaterialApp(
+      theme: buildOrbitTheme(highContrast: false),
+      home: Scaffold(
+        body: ListenableBuilder(
+          listenable: controller,
+          builder: (context, _) => Row(
+            children: [
+              SizedBox(width: 700, child: SettingsPage(controller: controller)),
+              Expanded(child: TerminalViewport(
+                controller: controller,
+                pane: pane,
+                focused: false,
+                onRequestFocus: () {},
+              )),
+            ],
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final viewport = find.byType(TerminalViewport);
+    final originalState = tester.state(viewport);
+    final row = find.ancestor(of: find.text('GPU 批量渲染'), matching: find.byType(Row)).first;
+    final toggle = find.descendant(of: row, matching: find.byType(Switch));
+    final painter = find.descendant(of: viewport, matching: find.byType(CustomPaint)).first;
+    List<Symbol> paintMethods() {
+      final render = tester.renderObject<RenderCustomPaint>(painter);
+      final canvas = TestRecordingCanvas();
+      render.painter!.paint(canvas, render.size);
+      return canvas.invocations.map((call) => call.invocation.memberName).toList();
+    }
+
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    expect(paintMethods(), containsAll([#drawRawAtlas, #drawVertices]));
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+
+    expect(tester.state(viewport), same(originalState));
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    final direct = paintMethods();
+    expect(direct, isNot(contains(#drawRawAtlas)));
+    expect(direct, isNot(contains(#drawVertices)));
+    expect(direct.where((method) => method == #drawParagraph), hasLength(3));
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(paintMethods(), containsAll([#drawRawAtlas, #drawVertices]));
+    final writes = bridge.calls.where((call) => call.$1 == 'savePreferences');
+    expect(writes.map((call) => call.$2['terminalGpuRendering']), [false, true]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Picking a bundled body font updates the theme and saves the choice', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(960, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    controller.setPage(OrbitPage.settings);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    final selector = find.widgetWithText(DropdownButton<String>, '系统默认界面字体');
+    await tester.tap(selector);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Inter').last);
+    await tester.pumpAndSettle();
+
+    final context = tester.element(find.byType(SettingsPage));
+    expect(Theme.of(context).textTheme.bodyMedium?.fontFamily, 'Inter');
+    expect(controller.preferences.panelTypography.body.id, 'embedded-inter');
+    final save = bridge.calls.singleWhere((call) => call.$1 == 'savePreferences');
+    expect(save.$2['panelTypography']['body']['id'], 'embedded-inter');
+
+    final prefs = controller.preferences;
+    await controller.updatePreferences(prefs.copyWith(
+      panelTypography: prefs.panelTypography.copyWith(size: 20, lineHeight: 1.9, copyOnSelect: true),
+    ));
+    await tester.pumpAndSettle();
+    expect(MediaQuery.textScalerOf(tester.element(find.byType(SettingsPage))).scale(13), 20);
+    expect(find.byType(SelectionArea), findsOneWidget);
+  });
+
+  testWidgets('A stale fingerprint dialog cannot confirm the next queued host', (tester) async {
+    _mockSupportDirectory();
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    await ctrl.initialize();
+    for (final id in ['first', 'second']) {
+      bridge._events.add({
+        'type': 'hostTrust', 'sessionId': id, 'address': id, 'port': 22,
+        'algorithm': 'ssh-ed25519', 'fingerprint': 'test-$id',
+      });
+    }
+    await tester.pump();
+    final first = ctrl.pendingTrust!;
+    expect(first.sessionId, 'first');
+    await ctrl.resolveHostTrust(first, false);
+    await ctrl.resolveHostTrust(first, true);
+    expect(ctrl.pendingTrust!.sessionId, 'second');
+    final decisions = bridge.calls.where((call) => call.$1 == 'resolveHostTrust');
+    expect(decisions.single.$2, {'sessionId': 'first', 'accept': false});
+    await ctrl.resolveHostTrust(ctrl.pendingTrust!, false);
+    expect(ctrl.pendingTrust, isNull);
+  });
+
+  testWidgets('Escape from desktop search clears highlights and returns input to the terminal', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: ctrl));
+    await tester.pumpAndSettle();
+    final pane = (await _openTerminal(ctrl, 'dev')).panes.single;
+    ctrl.setPaneSearchOpen(pane, true);
+    await tester.pumpAndSettle();
+    final field = find.descendant(of: find.byType(TerminalPaneWidget), matching: find.byType(TextField));
+    await tester.enterText(field, 'needle');
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(pane.searchOpen, false);
+    expect(bridge.calls.where((c) => c.$1 == 'searchTerminal').last.$2['pattern'], '');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(bridge.calls.where((c) => c.$1 == 'sendTerminalInput').last.$2['data'], '\r');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('Search coalesces typing and ignores old responses after a new query or close', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    final pane = (await _openTerminal(ctrl, 'me')).panes.single;
+    ctrl.setPaneSearchOpen(pane, true);
+    final slow = Completer<Map<String, dynamic>>();
+    bridge.handler = (method, payload) async {
+      if (payload['pattern'] == 'slow') return slow.future;
+      return payload['pattern'] == '' ? {'total': 0, 'activeIndex': -1} : {'total': 3, 'activeIndex': 0};
+    };
+    final old = ctrl.searchPane(pane, pattern: 'slow');
+    final a = ctrl.searchPane(pane, pattern: 'n', debounce: true);
+    final b = ctrl.searchPane(pane, pattern: 'ne', debounce: true);
+    final c = ctrl.searchPane(pane, pattern: 'new', debounce: true);
+    await Future.wait([a, b, c]);
+    final calls = bridge.calls.where((call) => call.$1 == 'searchTerminal');
+    expect(calls.map((call) => call.$2['pattern']), ['slow', 'new']);
+    expect(pane.searchTotal, 3);
+    ctrl.setPaneSearchOpen(pane, false);
+    slow.complete({'total': 99, 'activeIndex': 98});
+    await old;
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.last.$2['pattern'], '');
+    expect(pane.searchTotal, 0);
+    expect(pane.searchOpen, false);
+  });
+
+  test('A delayed SSH handshake flushes the latest layout and serializes terminal input', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    final handshake = Completer<void>();
+    final writing = Completer<void>();
+    final resizing = Completer<void>();
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') await handshake.future;
+      if (method == 'resizeTerminal' && payload['cols'] == 160) await resizing.future;
+      if (method == 'sendTerminalInput' && payload['data'] == 'a') await writing.future;
+      if (method == 'listHosts' || method == 'listGroups') return [];
+      return {};
+    };
+    final opening = ctrl.openQuickConnect(username: 'test', address: 'localhost');
+    final pane = ctrl.activeTab!.panes.single;
+    await ctrl.resizePane(pane, 160, 45);
+    await ctrl.sendInput(pane.sessionId, 'too early');
+    final sizes = bridge.calls.where((call) => call.$1 == 'resizeTerminal');
+    final inputs = bridge.calls.where((call) => call.$1 == 'sendTerminalInput');
+    expect(sizes, isEmpty);
+    expect(inputs, isEmpty);
+    handshake.complete();
+    await opening;
+    expect(sizes.single.$2['cols'], 160);
+    await ctrl.resizePane(pane, 180, 50);
+    await ctrl.resizePane(pane, 200, 60);
+    resizing.complete();
+    final a = ctrl.sendInput(pane.sessionId, 'a', clearSelection: true);
+    final b = ctrl.sendInput(pane.sessionId, '中');
+    final c = ctrl.sendInput(pane.sessionId, '\\r');
+    await Future<void>.delayed(Duration.zero);
+    expect(inputs.single.$2['clearSelection'], true);
+    expect(inputs.single.$2['data'], 'a');
+    expect(sizes.map((call) => (call.$2['cols'], call.$2['rows'])), [(160, 45), (200, 60)]);
+    writing.complete();
+    await Future.wait([a, b, c]);
+    expect(inputs.map((call) => call.$2['data']), ['a', '中', '\\r']);
+  });
+
+  test('Slow SSH connections and rapid window changes apply the latest visibility', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    final handshake = Completer<Map<String, dynamic>>();
+    final hiddenUpdate = Completer<Map<String, dynamic>>();
+    final cloudUpdate = Completer<Map<String, dynamic>>();
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') return handshake.future;
+      if (method == 'syncSetBackgrounded' && payload['backgrounded'] == true) {
+        return cloudUpdate.future;
+      }
+      if (method == 'setTerminalVisibility' && payload['visible'] == false) {
+        return hiddenUpdate.future;
+      }
+      if (method == 'listHosts' || method == 'listGroups') return <dynamic>[];
+      return <String, dynamic>{};
+    };
+
+    final connection = ctrl.openQuickConnect(username: 'deploy', address: 'localhost');
+    ctrl.setWindowVisible(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.calls.where((call) => call.$1 == 'setTerminalVisibility'), isEmpty);
+
+    handshake.complete({});
+    await connection;
+    final visibilityCalls = bridge.calls.where((call) => call.$1 == 'setTerminalVisibility');
+    expect(visibilityCalls.single.$2['visible'], isFalse);
+
+    ctrl.setWindowVisible(true);
+    ctrl.setPage(OrbitPage.hosts);
+    ctrl.setPage(OrbitPage.workspace);
+    expect(visibilityCalls, hasLength(1));
+    hiddenUpdate.complete({});
+    await Future<void>.delayed(Duration.zero);
+    expect(visibilityCalls.map((call) => call.$2['visible']), [false, true]);
+    final cloudCalls = bridge.calls
+        .where((call) => call.$1 == 'syncSetBackgrounded')
+        .map((call) => call.$2['backgrounded']);
+    expect(cloudCalls, [true]);
+    cloudUpdate.complete({});
+    await Future<void>.delayed(Duration.zero);
+    expect(cloudCalls, [true, false]);
+  });
+
+  testWidgets('SFTP progress updates transfer listeners without rebuilding the workbench', (tester) async {
+    _mockSupportDirectory();
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    await ctrl.initialize();
+    expect(ctrl.initialized, isTrue, reason: ctrl.initError);
+    ctrl.setWindowVisible(false);
+
+    var workbenchUpdates = 0;
+    var progressUpdates = 0;
+    final transferCounts = <int>[];
+    ctrl.addListener(() => workbenchUpdates++);
+    ctrl.transferUpdates.addListener(() => progressUpdates++);
+    ctrl.activeTransferCountListenable.addListener(() {
+      transferCounts.add(ctrl.activeTransferCount);
+    });
+    void progress(String status, int bytes) {
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'transfer-1',
+        'sessionId': 'sftp-1',
+        'direction': 'download',
+        'status': status,
+        'totalBytes': 100,
+        'transferredBytes': bytes,
+      });
+    }
+
+    progress('running', 1);
+    await tester.pump();
+    expect(ctrl.transferQueueOpen, isTrue);
+    ctrl.toggleTransferQueue();
+    progress('running', 50);
+    await tester.pump();
+    expect(ctrl.transferQueueOpen, isFalse);
+    expect(ctrl.transfers.values.single.transferredBytes, 50);
+    progress('completed', 100);
+    await tester.pump();
+    ctrl.clearFinishedTransfers();
+
+    expect(ctrl.transfers, isEmpty);
+    expect(workbenchUpdates, 0);
+    expect(progressUpdates, 5);
+    expect(transferCounts, [1, 0]);
+  });
+
+  testWidgets('Windows tray initialization failure keeps the window on the taskbar', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const trayChannel = MethodChannel('tray_manager');
+    const windowChannel = MethodChannel('window_manager');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final trayCalls = <String>[];
+    final windowCalls = <String>[];
+    messenger.setMockMethodCallHandler(trayChannel, (call) async {
+      trayCalls.add(call.method);
+      if (call.method == 'setContextMenu') throw PlatformException(code: 'tray-unavailable');
+      return true;
+    });
+    messenger.setMockMethodCallHandler(windowChannel, (call) async {
+      windowCalls.add(call.method);
+      return true;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(trayChannel, null);
+      messenger.setMockMethodCallHandler(windowChannel, null);
+    });
+
+    final ctrl = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: ctrl));
+    await tester.pumpAndSettle();
+    expect(trayCalls, ['setIcon', 'setToolTip', 'setContextMenu', 'destroy']);
+    windowCalls.clear();
+
+    final titleBar = tester.widget<OrbitTitleBar>(find.byType(OrbitTitleBar));
+    titleBar.onMinimize();
+    await tester.pumpAndSettle();
+    expect(windowCalls, ['minimize']);
+
+    ctrl.preferences = ctrl.preferences.copyWith(
+      tray: ctrl.preferences.tray.copyWith(closeAction: 'tray'),
+    );
+    titleBar.onClose();
+    await tester.pumpAndSettle();
+    expect(windowCalls, ['minimize', 'minimize']);
+  }, skip: !Platform.isWindows);
+
+  test('WorkbenchController prevents SFTP host switch and directory refresh races', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+
+    final openHostASsh = Completer<Map<String, dynamic>>();
+    final openHostBSftp = Completer<Map<String, dynamic>>();
+    final listHostBHome = Completer<Map<String, dynamic>>();
+    final listSlowDir = Completer<Map<String, dynamic>>();
+    final listFastDir = Completer<Map<String, dynamic>>();
+
+    bridge.handler = (method, payload) {
+      if (method == 'openSshSession' && payload['hostId'] == 'host-a') {
+        return openHostASsh.future;
+      }
+      if (method == 'openSftp' && payload['sshSessionId'] == 'ssh-b') {
+        return openHostBSftp.future;
+      }
+      if (method == 'sftpList') {
+        final sftpId = payload['sftpSessionId'];
+        final path = payload['path'];
+        if (sftpId == 'sftp-b' && path == '/home/b') {
+          return listHostBHome.future;
+        }
+        if (sftpId == 'sftp-b' && path == '/var/log/huge') {
+          return listSlowDir.future;
+        }
+        if (sftpId == 'sftp-b' && path == '/etc') {
+          return listFastDir.future;
+        }
+      }
+      if (method == 'listHosts' || method == 'listGroups' || method == 'listKnownHosts') {
+      return Future<dynamic>.value(const <dynamic>[]);
+    }
+    return Future<dynamic>.value(const <String, dynamic>{});
+    };
+
+    // Seed an older active SFTP session to verify switching immediately clears operable target.
+    ctrl.activeSftpSessionId = 'sftp-old';
+    ctrl.sftpEntries = const [
+      SftpEntryModel(
+        name: 'old.txt',
+        path: '/old.txt',
+        kind: 'file',
+        size: 10,
+        mode: 0x1A4,
+        permissions: '-rw-r--r--',
+        mtime: 0,
+        uid: 0,
+        gid: 0,
+      ),
+    ];
+
+    const hostA = HostModel(
+      id: 'host-a',
+      name: 'Alpha',
+      address: '10.0.0.1',
+      port: 22,
+      username: 'root',
+      auth: 'agent',
+      keepalive: 30,
+      group: '',
+      notes: '',
+      favorite: false,
+      hasPassword: false,
+      updatedAt: '',
+    );
+
+    // 1. User selects Host A first (slow), then immediately switches to SSH Session B (fast).
+    final futA = ctrl.openStandaloneSftp(hostA);
+    expect(ctrl.activeSftpSessionId, isNull);
+    expect(ctrl.sftpEntries, isEmpty);
+    expect(ctrl.sftpLoading, isTrue);
+
+    final futB = ctrl.attachSftpToSshSession('ssh-b', 'Bravo');
+    expect(ctrl.sftpTargetTitle, 'Bravo');
+    expect(ctrl.activeSftpSessionId, isNull);
+
+    openHostBSftp.complete({'sftpSessionId': 'sftp-b', 'home': '/home/b'});
+    await Future<void>.delayed(Duration.zero);
+    listHostBHome.complete({
+      'path': '/home/b',
+      'parentPath': '/home',
+      'entries': [
+        {
+          'name': 'bravo.conf',
+          'path': '/home/b/bravo.conf',
+          'kind': 'file',
+          'size': 42,
+          'mode': 420,
+          'permissions': '-rw-r--r--',
+          'mtime': 1,
+          'uid': 0,
+          'gid': 0,
+        },
+      ],
+    });
+    await futB;
+
+    expect(ctrl.sftpTargetTitle, 'Bravo');
+    expect(ctrl.activeSftpSessionId, 'sftp-b');
+    expect(ctrl.sftpPath, '/home/b');
+    expect(ctrl.sftpEntries.single.name, 'bravo.conf');
+    expect(ctrl.sftpLoading, isFalse);
+
+    // Now stale Host A finishes connecting AFTER B is already active -> must NOT hijack B,
+    // and must close the unused standalone SSH session.
+    openHostASsh.complete({'id': 'late-a'});
+    await futA;
+
+    expect(ctrl.sftpTargetTitle, 'Bravo');
+    expect(ctrl.activeSftpSessionId, 'sftp-b');
+    expect(ctrl.sftpPath, '/home/b');
+    expect(ctrl.sftpEntries.single.name, 'bravo.conf');
+    expect(bridge.calls.any((c) => c.$1 == 'closeSession'), isTrue);
+
+    // 2. Directory refresh race within Session B: slow request followed by fast request.
+    final slowRefresh = ctrl.refreshSftp(path: '/var/log/huge');
+    final fastRefresh = ctrl.refreshSftp(path: '/etc');
+
+    // Even if slow request fails first, loading stays true while fast request is still in flight.
+    listSlowDir.completeError(Exception('timeout reading /var/log/huge'));
+    await slowRefresh;
+    expect(ctrl.sftpError, isNull);
+    expect(ctrl.sftpLoading, isTrue);
+
+    listFastDir.complete({
+      'path': '/etc',
+      'parentPath': '/',
+      'entries': [
+        {
+          'name': 'hosts',
+          'path': '/etc/hosts',
+          'kind': 'file',
+          'size': 128,
+          'mode': 420,
+          'permissions': '-rw-r--r--',
+          'mtime': 2,
+          'uid': 0,
+          'gid': 0,
+        },
+      ],
+    });
+    await fastRefresh;
+
+    expect(ctrl.sftpPath, '/etc');
+    expect(ctrl.sftpEntries.single.name, 'hosts');
+    expect(ctrl.sftpError, isNull);
+    expect(ctrl.sftpLoading, isFalse);
+  });
+
+  test('Standalone SftpPage supports multi-tab SFTP sessions and tab cleanup', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') {
+        return {'id': payload['sessionId']};
+      }
+      if (method == 'openSftp') {
+        final sid = payload['sshSessionId'] as String;
+        return {'sftpSessionId': 'sftp-for-$sid', 'home': '/srv/$sid'};
+      }
+      if (method == 'sftpList') {
+        final path = payload['path'] as String;
+        return {
+          'path': path,
+          'parentPath': '/',
+          'entries': [
+            {
+              'name': 'deploy.sh',
+              'path': '$path/deploy.sh',
+              'kind': 'file',
+              'size': 512,
+              'mode': 493,
+              'permissions': '-rwxr-xr-x',
+              'mtime': 1700000000,
+              'uid': 0,
+              'gid': 0,
+            },
+          ],
+        };
+      }
+      return const <String, dynamic>{};
+    };
+
+    const host1 = HostModel(
+      id: 'h1',
+      name: 'Prod-Web',
+      address: '10.1.0.10',
+      port: 22,
+      username: 'ubuntu',
+      auth: 'agent',
+      keepalive: 30,
+      group: 'Prod',
+      notes: '',
+      favorite: true,
+      hasPassword: false,
+      updatedAt: '',
+    );
+
+    ctrl.setPage(OrbitPage.sftp);
+    expect(ctrl.page, OrbitPage.sftp);
+    expect(ctrl.activeSftpTab, isNull);
+
+    await ctrl.openSftpHostTab(host1);
+    expect(ctrl.page, OrbitPage.sftp);
+    expect(ctrl.sftpTabs, hasLength(1));
+    final firstTab = ctrl.activeSftpTab!;
+    expect(firstTab.title, 'Prod-Web');
+    expect(firstTab.state, 'running');
+    expect(firstTab.entries.single.name, 'deploy.sh');
+
+    await ctrl.openQuickSftpTab(
+      name: 'Backup-NAS',
+      username: 'admin',
+      address: '10.1.0.99',
+      port: 2222,
+      password: 'pw',
+      initialPath: '/mnt/backup',
+    );
+    expect(ctrl.sftpTabs, hasLength(2));
+    expect(ctrl.activeSftpTab!.title, 'Backup-NAS');
+    expect(ctrl.activeSftpTab!.currentPath, '/mnt/backup');
+
+    await ctrl.closeSftpTab(firstTab.tabId);
+    expect(ctrl.sftpTabs, hasLength(1));
+    expect(
+      bridge.calls.any((c) => c.$1 == 'closeSession' && c.$2['sessionId'] == firstTab.sshSessionId),
+      isTrue,
+    );
+  });
+
+  testWidgets('Opening SyncPage when signed in loads manage data without build-phase setState', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final bridge = _FakeOrbitBridge();
+    bridge.handler = (method, payload) async {
+      if (method == 'listHosts' ||
+          method == 'listGroups' ||
+          method == 'listKnownHosts' ||
+          method == 'syncListDevices' ||
+          method == 'syncListRevisions') {
+        return <dynamic>[];
+      }
+      if (method == 'syncGetStatus') {
+        return {
+          'phase': 'synced',
+          'signedIn': true,
+          'vaultConfigured': true,
+          'vaultUnlocked': true,
+          'email': 'user@example.com',
+          'serverUrl': 'https://sync.example.com',
+        };
+      }
+      return <String, dynamic>{};
+    };
+
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(controller.syncStatus.signedIn, isTrue);
+
+    controller.setPage(OrbitPage.sync);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.byType(SyncPage), findsOneWidget);
+    expect(bridge.calls.any((c) => c.$1 == 'syncListDevices'), isTrue);
+    expect(bridge.calls.any((c) => c.$1 == 'syncListRevisions'), isTrue);
+  });
+
+  testWidgets('Compact mobile layout renders all pages and terminal extra keys without overflow', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final bridge = _FakeOrbitBridge();
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') {
+        return {'id': payload['sessionId']};
+      }
+      if (method == 'openSftp') {
+        return {'sftpSessionId': 'sftp-mobile-1', 'home': '/root'};
+      }
+      if (method == 'sftpList') {
+        return {
+          'path': '/root',
+          'parentPath': '/',
+          'entries': [
+            {
+              'name': 'README.md',
+              'path': '/root/README.md',
+              'kind': 'file',
+              'size': 2048,
+              'mode': 420,
+              'permissions': '-rw-r--r--',
+              'mtime': 1700000000,
+              'uid': 0,
+              'gid': 0,
+            },
+          ],
+        };
+      }
+      if (method == 'listHosts' ||
+          method == 'listGroups' ||
+          method == 'listKnownHosts' ||
+          method == 'syncListDevices' ||
+          method == 'syncListRevisions') {
+        return <dynamic>[];
+      }
+      return <String, dynamic>{};
+    };
+
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // Seed a host and open an SSH terminal tab to verify mobile extra keys bar
+    final host = HostModel.fromJson({
+      'id': 'mobile-h1',
+      'name': 'Edge Node',
+      'address': '10.0.0.8',
+      'port': 22,
+      'username': 'root',
+      'auth': 'agent',
+      'group': 'Prod',
+    });
+    controller.hosts = [host];
+    await controller.openHostTab(host);
+    await tester.pumpAndSettle();
+    expect(find.text('ESC'), findsOneWidget);
+    expect(find.text('CTRL'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Cycle through every page on 390x844 phone dimensions to catch any overflow
+    for (final page in OrbitPage.values) {
+      controller.setPage(page);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'Overflow or error on $page');
+    }
+
+    // Open an SFTP tab in compact mode and verify mobile file row renders cleanly
+    await controller.openSftpHostTab(host);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Obsidian Gold component themes and micro-interactions settle cleanly', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final theme = buildOrbitTheme(highContrast: false);
+    final elevatedShape =
+        theme.elevatedButtonTheme.style?.shape?.resolve(const <WidgetState>{});
+    final outlinedShape =
+        theme.outlinedButtonTheme.style?.shape?.resolve(const <WidgetState>{});
+    expect(
+      elevatedShape,
+      isA<RoundedRectangleBorder>().having(
+        (s) => s.borderRadius,
+        'borderRadius',
+        BorderRadius.circular(5),
+      ),
+    );
+    expect(
+      outlinedShape,
+      isA<RoundedRectangleBorder>().having(
+        (s) => s.borderRadius,
+        'borderRadius',
+        BorderRadius.circular(5),
+      ),
+    );
+
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // Toggle sidebar collapse/expand animation
+    controller.toggleSidebar();
+    await tester.pumpAndSettle();
+    expect(find.byType(HostSidebar), findsNothing);
+    controller.toggleSidebar();
+    await tester.pumpAndSettle();
+    expect(find.byType(HostSidebar), findsOneWidget);
+
+    // Trigger animated toast notice and modal password prompt
+    controller.showNotice('已同步配置');
+    await tester.pumpAndSettle();
+    expect(find.text('已同步配置'), findsOneWidget);
+
+    for (final page in OrbitPage.values) {
+      controller.setPage(page);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull, reason: 'Failed settling on $page');
+    }
+  });
+
+  test('DisplayCornerInsets computes safe bottom and horizontal clearance for rounded screens', () {
+    const corners = DisplayCornerInsets(
+      topLeft: 40,
+      topRight: 40,
+      bottomLeft: 40,
+      bottomRight: 40,
+    );
+
+    // Hidden gesture indicator (padding.bottom == 0) still reserves bottom + corner clearance.
+    final hiddenBar = corners.resolveBottomNavPadding(
+      mediaPadding: EdgeInsets.zero,
+      isMobileOverride: true,
+      isAndroidOverride: true,
+    );
+    expect(hiddenBar.bottom, greaterThanOrEqualTo(14.0));
+    expect(hiddenBar.left, greaterThanOrEqualTo(14.0));
+    expect(hiddenBar.right, greaterThanOrEqualTo(14.0));
+
+    // Visible gesture bar (padding.bottom == 20) keeps 20dp bottom + horizontal corner clearance.
+    final gestureBar = corners.resolveBottomNavPadding(
+      mediaPadding: const EdgeInsets.only(bottom: 20),
+      isMobileOverride: true,
+      isAndroidOverride: true,
+    );
+    expect(gestureBar.bottom, 20.0);
+    expect(gestureBar.left, greaterThanOrEqualTo(10.0));
+    expect(gestureBar.right, greaterThanOrEqualTo(10.0));
+
+    // 3-button nav bar tall enough to clear the 40dp corner radius needs no horizontal inset.
+    final threeButtonBar = corners.resolveBottomNavPadding(
+      mediaPadding: const EdgeInsets.only(bottom: 48),
+      isMobileOverride: true,
+      isAndroidOverride: true,
+    );
+    expect(threeButtonBar.bottom, 48.0);
+    expect(threeButtonBar.left, 0.0);
+    expect(threeButtonBar.right, 0.0);
+  });
+
+  testWidgets('MobileBottomNav keeps all items inside rounded screen corners without overflow', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    addTearDown(controller.dispose);
+    const corners = DisplayCornerInsets(bottomLeft: 40, bottomRight: 40);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: MediaQuery(
+          data: const MediaQueryData(size: Size(360, 800), padding: EdgeInsets.zero),
+          child: Scaffold(
+            body: const SizedBox.expand(),
+            bottomNavigationBar: MobileBottomNav(
+              controller: controller,
+              cornerInsets: corners,
+              isMobileOverride: true,
+              isAndroidOverride: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    final navRect = tester.getRect(find.byType(MobileBottomNav));
+    final firstItemRect = tester.getRect(find.text('终端'));
+    final lastItemRect = tester.getRect(find.text('设置'));
+
+    expect(firstItemRect.left, greaterThan(15.0));
+    expect(360.0 - lastItemRect.right, greaterThan(15.0));
+    expect(navRect.bottom - firstItemRect.bottom, greaterThan(18.0));
+    expect(navRect.bottom - lastItemRect.bottom, greaterThan(18.0));
+  });
+
+  testWidgets('Mobile terminal keyboard toggle hides and re-shows IME inside Scaffold without refocus bounce', (tester) async {
+    _mockSupportDirectory();
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final bridge = _FakeOrbitBridge();
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') {
+        return {'id': payload['sessionId']};
+      }
+      if (method == 'listHosts' ||
+          method == 'listGroups' ||
+          method == 'listKnownHosts' ||
+          method == 'syncListDevices' ||
+          method == 'syncListRevisions') {
+        return <dynamic>[];
+      }
+      return <String, dynamic>{};
+    };
+
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final tab = await _openTerminal(controller, 'deploy');
+    tab.panes.single.state = 'running';
+    await tester.pumpAndSettle();
+
+    // Simulate soft keyboard currently open (Scaffold consumes MediaQuery.viewInsets.bottom to 0).
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pumpAndSettle();
+
+    final hideBtn = find.byTooltip('收起虚拟键盘');
+    expect(hideBtn, findsOneWidget);
+
+    final textInputLog = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.textInput,
+      (call) async {
+        textInputLog.add(call.method);
+        return null;
+      },
+    );
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.textInput, null));
+
+    // Tapping the virtual keyboard button while keyboard is open must hide IME and keep it dismissed across rebuilds.
+    await tester.tap(hideBtn);
+    await tester.pumpAndSettle();
+
+    expect(textInputLog, contains('TextInput.hide'));
+
+    // Simulate keyboard closing + parent rebuild; didUpdateWidget must NOT bounce the keyboard back open.
+    textInputLog.clear();
+    tester.view.viewInsets = FakeViewPadding.zero;
+    controller.setHostSearch('');
+    await tester.pumpAndSettle();
+
+    expect(textInputLog.where((m) => m == 'TextInput.show'), isEmpty);
+
+    // Now tapping the virtual keyboard button again must attach & show IME in proper order.
+    final showBtn = find.byTooltip('打开虚拟键盘');
+    expect(showBtn, findsOneWidget);
+
+    await tester.tap(showBtn);
+    await tester.pumpAndSettle();
+
+    final setClientIdx = textInputLog.indexOf('TextInput.setClient');
+    final setStateIdx = textInputLog.indexOf('TextInput.setEditingState');
+    final showIdx = textInputLog.indexOf('TextInput.show');
+    expect(setClientIdx, greaterThanOrEqualTo(0));
+    expect(setStateIdx, greaterThan(setClientIdx));
+    expect(showIdx, greaterThan(setStateIdx));
+  });
+
+  test('SFTP shell quoting, ETA formatting, and smart double-click preview routing', () {
+    expect(quotePosixShellArg(''), "''");
+    expect(quotePosixShellArg('/var/log/my app'), "'/var/log/my app'");
+    expect(quotePosixShellArg("/tmp/a'b"), r"'/tmp/a'\''b'");
+    expect(quotePosixShellArg(r'/tmp/$(whoami);rm -rf /'), r"'/tmp/$(whoami);rm -rf /'");
+
+    expect(formatEta(null), '');
+    expect(formatEta(0), '');
+    expect(formatEta(9), '9s');
+    expect(formatEta(125), '2m 05s');
+    expect(formatEta(3720), '1h 02m');
+
+    SftpEntryModel makeEntry(String name, int size, {String kind = 'file'}) => SftpEntryModel(
+          name: name,
+          path: '/srv/$name',
+          kind: kind,
+          size: size,
+          mode: 420,
+          permissions: '-rw-r--r--',
+          mtime: 1700000000,
+          uid: 0,
+          gid: 0,
+        );
+
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('docker-compose.yml', 4096)), isTrue);
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('access.log', 50 * 1024 * 1024)), isTrue);
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('backup.tar.gz', 1024)), isFalse);
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('diagram.png', 2 * 1024 * 1024)), isTrue);
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('raw.png', 20 * 1024 * 1024)), isFalse);
+    expect(shouldOpenInPreviewOnDoubleTap(makeEntry('subdir', 0, kind: 'directory')), isFalse);
+  });
+
+  testWidgets(
+    'WorkbenchController queues SFTP conflicts FIFO, cascades batch applyAll, cleans standalone drawer sessions, and coalesces upload refreshes',
+    (tester) async {
+      _mockSupportDirectory();
+      final bridge = _FakeOrbitBridge();
+      final ctrl = WorkbenchController(bridge);
+      addTearDown(ctrl.dispose);
+      await ctrl.initialize();
+
+      bridge.handler = (method, payload) async {
+        if (method == 'openSshSession') {
+          return {'id': payload['sessionId']};
+        }
+        if (method == 'openSftp') {
+          final sid = payload['sshSessionId'] as String;
+          return {'sftpSessionId': 'lease-$sid', 'home': '/root'};
+        }
+        if (method == 'sftpList') {
+          return {
+            'path': payload['path'] ?? '/root',
+            'parentPath': '/',
+            'entries': const <dynamic>[],
+          };
+        }
+        return const <String, dynamic>{};
+      };
+
+      const standaloneHost = HostModel(
+        id: 'sa-1',
+        name: 'Standalone-DB',
+        address: '10.0.2.15',
+        port: 22,
+        username: 'postgres',
+        auth: 'agent',
+        keepalive: 30,
+        group: '',
+        notes: '',
+        favorite: false,
+        hasPassword: false,
+        updatedAt: '',
+      );
+
+      // 1. Standalone drawer SFTP -> switching to terminal SSH session closes standalone SSH,
+      //    and switching between shared terminal SSH sessions closes only the SFTP lease!
+      await ctrl.openStandaloneSftp(standaloneHost);
+      final standaloneSshId = ctrl.activeSftpSshSessionId!;
+      expect(ctrl.standaloneSftpSessions, containsPair(standaloneSshId, 'Standalone-DB (SFTP)'));
+
+      await ctrl.attachSftpToSshSession('term-ssh-0', 'Terminal-0');
+      await tester.pump();
+      expect(
+        bridge.calls.any((c) => c.$1 == 'closeSession' && c.$2['sessionId'] == standaloneSshId),
+        isTrue,
+      );
+
+      await ctrl.attachSftpToSshSession('term-ssh-1', 'Terminal-1');
+      await tester.pump();
+      expect(
+        bridge.calls.any((c) => c.$1 == 'closeSftp' && c.$2['sftpSessionId'] == 'lease-term-ssh-0'),
+        isTrue,
+      );
+      expect(
+        bridge.calls.any((c) => c.$1 == 'closeSession' && c.$2['sessionId'] == 'term-ssh-0'),
+        isFalse,
+      );
+      expect(ctrl.activeSftpSessionId, 'lease-term-ssh-1');
+
+      // 2. Concurrent SFTP conflict prompts queue FIFO and cascade batch applyAll.
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p1',
+        'transferId': 't1',
+        'batchId': 'batch-alpha',
+        'direction': 'download',
+        'targetPath': '/tmp/a.bin',
+        'sourceSize': 1024,
+        'targetSize': 512,
+        'canResume': true,
+      });
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p2',
+        'transferId': 't2',
+        'batchId': 'batch-alpha',
+        'direction': 'download',
+        'targetPath': '/tmp/b.bin',
+        'sourceSize': 1024,
+        'targetSize': 2048,
+        'canResume': false,
+      });
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p3',
+        'transferId': 't3',
+        'batchId': 'batch-beta',
+        'direction': 'upload',
+        'targetPath': '/root/c.txt',
+        'canResume': true,
+      });
+      await tester.pump();
+
+      expect(ctrl.pendingConflict?.promptId, 'p1');
+      expect(ctrl.pendingConflictCount, 3);
+
+      await ctrl.resolveSftpConflict('resume', true);
+      await tester.pump();
+
+      final resolveCalls = bridge.calls.where((c) => c.$1 == 'sftpResolveConflict').toList();
+      expect(resolveCalls, hasLength(2));
+      expect(resolveCalls[0].$2['promptId'], 'p1');
+      expect(resolveCalls[0].$2['decision'], 'resume');
+      // p2 had canResume == false, so cascading 'resume' safely maps to 'overwrite'
+      expect(resolveCalls[1].$2['promptId'], 'p2');
+      expect(resolveCalls[1].$2['decision'], 'overwrite');
+
+      // p3 belongs to batch-beta and is now at the head of the queue
+      expect(ctrl.pendingConflict?.promptId, 'p3');
+      expect(ctrl.pendingConflictCount, 1);
+
+      // Cancelling t3 clears stale conflict prompt p3 automatically
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 't3',
+        'sessionId': 'lease-term-ssh-1',
+        'direction': 'upload',
+        'status': 'cancelled',
+        'totalBytes': 100,
+        'transferredBytes': 0,
+      });
+      await tester.pump();
+      expect(ctrl.pendingConflict, isNull);
+
+      // 3. 8 rapid completed uploads coalesce into a single debounced sftpList refresh
+      bridge.calls.removeWhere((c) => c.$1 == 'sftpList');
+      for (var i = 0; i < 8; i++) {
+        bridge._events.add({
+          'type': 'sftpProgress',
+          'transferId': 'up-$i',
+          'sessionId': 'lease-term-ssh-1',
+          'direction': 'upload',
+          'remotePath': '/root/file_$i.txt',
+          'status': 'completed',
+          'totalBytes': 64,
+          'transferredBytes': 64,
+        });
+      }
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(bridge.calls.where((c) => c.$1 == 'sftpList'), isEmpty);
+
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(bridge.calls.where((c) => c.$1 == 'sftpList'), hasLength(1));
+    },
+  );
+
+  test('SFTP navigation history, per-host bookmarks, and bidirectional Terminal CWD sync work end-to-end', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+
+    bridge.handler = (method, payload) async {
+      if (method == 'openSshSession') {
+        return {'id': payload['sessionId']};
+      }
+      if (method == 'openSftp') {
+        return {'sftpSessionId': 'sftp-nav-1', 'home': '/home/ubuntu'};
+      }
+      if (method == 'sftpList') {
+        final p = payload['path'] as String;
+        return {
+          'path': p,
+          'parentPath': '/',
+          'entries': const <dynamic>[],
+        };
+      }
+      if (method == 'getTerminalWorkingDir') {
+        return {'cwd': '/srv/releases/current'};
+      }
+      if (method == 'listHosts' || method == 'listGroups' || method == 'listKnownHosts') {
+        return const <dynamic>[];
+      }
+      return const <String, dynamic>{};
+    };
+
+    final tab = await _openTerminal(ctrl, 'ubuntu');
+    final pane = tab.panes.single;
+    pane.state = 'running';
+
+    await ctrl.attachSftpToSshSession(pane.sessionId, 'App-Server');
+    expect(ctrl.sftpPath, '/home/ubuntu');
+
+    await ctrl.refreshSftp(path: '/var');
+    await ctrl.refreshSftp(path: '/var/log');
+    expect(ctrl.sftpPath, '/var/log');
+    expect(ctrl.sftpBackStack, ['/home/ubuntu', '/var']);
+
+    await ctrl.sftpGoBack();
+    expect(ctrl.sftpPath, '/var');
+    expect(ctrl.sftpForwardStack, ['/var/log']);
+
+    await ctrl.sftpGoForward();
+    expect(ctrl.sftpPath, '/var/log');
+
+    // Per-host bookmarks persist via savePreferences
+    await ctrl.toggleSftpBookmark('host-1', '/var/log');
+    expect(ctrl.isPathBookmarked('host-1', '/var/log'), isTrue);
+    expect(ctrl.bookmarksForKey('host-1'), ['/var/log']);
+    await ctrl.toggleSftpBookmark('host-1', '/var/log');
+    expect(ctrl.isPathBookmarked('host-1', '/var/log'), isFalse);
+
+    // SFTP -> Terminal cd quotes special characters safely
+    await ctrl.cdFocusedTerminalTo("/var/log/app's dir");
+    final termInputs = bridge.calls.where((c) => c.$1 == 'sendTerminalInput').toList();
+    expect(termInputs.last.$2['data'], "cd -- '/var/log/app'\\''s dir'\r");
+
+    // Terminal OSC 7 -> SFTP drawer syncs CWD
+    await ctrl.syncSftpDrawerWithTerminalCwd();
+    expect(ctrl.sftpPath, '/srv/releases/current');
+  });
+
+  test('Windows drive selector enumerates assigned letters without probing volumes', () {
+    final attempts = <String>[];
+    final roots = IOOverrides.runZoned(windowsDriveRoots, createDirectory: (path) {
+      attempts.add(path);
+      throw StateError('Unexpected volume probe');
+    });
+    expect(attempts, isEmpty);
+    expect(roots, contains('${Platform.environment['SystemDrive']}\\'));
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Local explorer coalesces refreshes received during directory loading', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('orbit-local-refresh-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    final key = GlobalKey<SftpLocalExplorerPaneState>();
+    var loads = 0;
+    var observing = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SftpLocalExplorerPane(
+        key: key,
+        controller: controller,
+        remoteReady: true,
+        initialPath: dir.path,
+        onUploadToRemote: (_) async {},
+        onDownloadFromRemoteDrop: (_, _) async {},
+        onDirectoryChanged: (_) {
+          if (observing && ++loads == 1) {
+            File(p.join(dir.path, 'download.txt')).writeAsStringSync('done');
+          }
+        },
+      )),
+    ));
+    await tester.runAsync(() async {
+      observing = true;
+      final pane = key.currentState!;
+      final listing = pane.refresh(path: dir.path);
+      final refresh = pane.refresh();
+      final repeated = pane.refresh();
+      await Future.wait([listing, refresh, repeated]);
+    });
+    await tester.pumpAndSettle();
+    expect(loads, 2);
+    expect(find.text('download.txt'), findsOneWidget);
+  });
+
+  testWidgets(
+    'SftpPage Dual-Pane explorer, statvfs disk bar, and SftpPreviewEditorDialog atomic Ctrl+S save work cleanly',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final localTempDir = Directory.systemTemp.createTempSync('orbit-dual-pane-local-');
+      File('${localTempDir.path}${Platform.pathSeparator}local_note.txt').writeAsStringSync('hello');
+      final localSubdir = Directory(p.join(localTempDir.path, 'empty'))..createSync();
+      addTearDown(() => localTempDir.deleteSync(recursive: true));
+
+      final bridge = _FakeOrbitBridge();
+      bridge.handler = (method, payload) async {
+        if (method == 'openSshSession') {
+          return {'id': payload['sessionId']};
+        }
+        if (method == 'openSftp') {
+          return {'sftpSessionId': 'sftp-dual-1', 'home': '/etc/nginx'};
+        }
+        if (method == 'sftpList') {
+          return {
+            'path': '/etc/nginx',
+            'parentPath': '/etc',
+            'fsInfo': {
+              'totalBytes': 100 * 1024 * 1024 * 1024,
+              'freeBytes': 45 * 1024 * 1024 * 1024,
+              'availBytes': 40 * 1024 * 1024 * 1024,
+            },
+            'entries': [
+              {
+                'name': 'nginx.conf',
+                'path': '/etc/nginx/nginx.conf',
+                'kind': 'file',
+                'size': 24,
+                'mode': 420,
+                'permissions': '-rw-r--r--',
+                'mtime': 1700000000,
+                'uid': 0,
+                'gid': 0,
+              },
+            ],
+          };
+        }
+        if (method == 'sftpReadPreview') {
+          return {
+            'path': '/etc/nginx/nginx.conf',
+            'name': 'nginx.conf',
+            'kind': 'text',
+            'size': 22,
+            'mtime': 1700000000,
+            'mode': 420,
+            'permissions': '-rw-r--r--',
+            'truncated': false,
+            'tailMode': false,
+            'editable': true,
+            'content': 'worker_processes auto;',
+          };
+        }
+        if (method == 'sftpWriteFile') {
+          return {
+            'name': 'nginx.conf',
+            'path': '/etc/nginx/nginx.conf',
+            'kind': 'file',
+            'size': (payload['content'] as String).length,
+            'mode': 420,
+            'permissions': '-rw-r--r--',
+            'mtime': 1700000050,
+            'uid': 0,
+            'gid': 0,
+          };
+        }
+        if (method == 'listHosts' ||
+            method == 'listGroups' ||
+            method == 'listKnownHosts' ||
+            method == 'syncListDevices' ||
+            method == 'syncListRevisions') {
+          return <dynamic>[];
+        }
+        return <String, dynamic>{};
+      };
+
+      final controller = WorkbenchController(bridge);
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      const host = HostModel(
+        id: 'nginx-1',
+        name: 'Edge-Gateway',
+        address: '10.2.0.5',
+        port: 22,
+        username: 'root',
+        auth: 'agent',
+        keepalive: 30,
+        group: 'Prod',
+        notes: '',
+        favorite: true,
+        hasPassword: false,
+        updatedAt: '',
+      );
+      await controller.openSftpHostTab(host);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(SftpDiskSpaceBar), findsOneWidget);
+
+      // Toggle Dual-Pane Local <-> Remote workbench
+      await controller.updatePreferences(
+        controller.preferences.copyWith(sftpDualPane: true),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.byType(SftpLocalExplorerPane), findsOneWidget);
+
+      final localPaneState = tester.state<SftpLocalExplorerPaneState>(
+        find.byType(SftpLocalExplorerPane),
+      );
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await localPaneState.refresh(path: localTempDir.path, recordHistory: false);
+      });
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('local_note.txt'), findsOneWidget);
+
+      final localEntrance = find.descendant(
+        of: find.byType(SftpLocalExplorerPane),
+        matching: find.byType(OrbitDirectionalEntrance),
+      );
+      final localEntranceState = tester.state(localEntrance);
+      await tester.runAsync(() => localPaneState.refresh(path: localSubdir.path));
+      await tester.pumpAndSettle();
+      expect(tester.state(localEntrance), same(localEntranceState));
+      expect(tester.widget<OrbitDirectionalEntrance>(localEntrance).direction, 1);
+      await tester.runAsync(() => localPaneState.refresh(path: localTempDir.path));
+      await tester.pump();
+      expect(tester.state(localEntrance), same(localEntranceState));
+      final localSlide = tester.widget<Transform>(
+        find.descendant(of: localEntrance, matching: find.byType(Transform)).first,
+      );
+      expect(localSlide.transform.getTranslation().y, lessThan(0));
+      await tester.pumpAndSettle();
+
+      await tester.binding.setSurfaceSize(const Size(850, 860));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(controller.preferences.sftpDualPane, isTrue);
+      expect(find.byType(SftpLocalExplorerPane), findsNothing);
+      expect(find.text('nginx.conf'), findsOneWidget);
+
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      await tester.pump();
+      expect(find.byType(SftpLocalExplorerPane), findsOneWidget);
+      // Allow the remounted pane's real filesystem listing to finish.
+      for (var i = 0; i < 100 && find.text('local_note.txt').evaluate().isEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('local_note.txt'), findsOneWidget);
+
+      // Open built-in atomic editor dialog for nginx.conf
+      final entry = controller.activeSftpTab!.entries.single;
+      final navContext = tester.element(find.byType(SftpDiskSpaceBar));
+      unawaited(
+        openSftpPreviewEditorDialog(
+          navContext,
+          controller: controller,
+          sftpSessionId: 'sftp-dual-1',
+          entry: entry,
+          onDownload: () {},
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('worker_processes auto;'), findsOneWidget);
+
+      // Edit content and save via button
+      final editorField = find.widgetWithText(TextField, 'worker_processes auto;');
+      await tester.enterText(editorField, 'worker_processes 4;');
+      await tester.pump();
+
+      final saveBtn = find.text(controller.strings.t('sftp.editor.save'));
+      await tester.tap(saveBtn);
+      await tester.pump(const Duration(milliseconds: 350));
+
+      final writeCalls = bridge.calls.where((c) => c.$1 == 'sftpWriteFile').toList();
+      expect(writeCalls, hasLength(1));
+      expect(writeCalls.single.$2['path'], '/etc/nginx/nginx.conf');
+      expect(writeCalls.single.$2['content'], 'worker_processes 4;');
+      expect(writeCalls.single.$2['expectedMtime'], 1700000000);
+    },
+  );
+
+  testWidgets(
+    'HostSidebar connects in 0ms without double-tap lag, switches live servers offstage, and SFTP rows select in 0ms',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = _FakeOrbitBridge();
+      bridge.handler = (method, payload) async {
+        if (method == 'openSshSession') {
+          return {'id': payload['sessionId']};
+        }
+        if (method == 'openSftp') {
+          return {'sftpSessionId': 'sftp-instant', 'home': '/etc'};
+        }
+        if (method == 'sftpList') {
+          return {
+            'path': '/etc',
+            'parentPath': '/',
+            'entries': [
+              {
+                'name': 'hosts',
+                'path': '/etc/hosts',
+                'kind': 'file',
+                'size': 64,
+                'mode': 420,
+                'permissions': '-rw-r--r--',
+                'mtime': 1700000000,
+                'uid': 0,
+                'gid': 0,
+              },
+            ],
+          };
+        }
+        if (method == 'sftpReadPreview') {
+          return {
+            'path': '/etc/hosts',
+            'name': 'hosts',
+            'kind': 'text',
+            'size': 19,
+            'mtime': 1700000000,
+            'mode': 420,
+            'permissions': '-rw-r--r--',
+            'truncated': false,
+            'tailMode': false,
+            'editable': true,
+            'content': '127.0.0.1 localhost',
+          };
+        }
+        if (method == 'listHosts') {
+          return [
+            {
+              'id': 'h-alpha',
+              'name': 'Node-Alpha',
+              'address': '10.0.0.1',
+              'port': 22,
+              'username': 'root',
+              'auth': 'agent',
+              'group': 'Prod',
+            },
+            {
+              'id': 'h-beta',
+              'name': 'Node-Beta',
+              'address': '10.0.0.2',
+              'port': 22,
+              'username': 'root',
+              'auth': 'agent',
+              'group': 'Prod',
+            },
+          ];
+        }
+        if (method == 'listGroups' ||
+            method == 'listKnownHosts' ||
+            method == 'syncListDevices' ||
+            method == 'syncListRevisions') {
+          return <dynamic>[];
+        }
+        return <String, dynamic>{};
+      };
+
+      final controller = WorkbenchController(bridge);
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+      await controller.refreshInventory();
+      await tester.pumpAndSettle();
+
+      // 1. Single tap on Node-Alpha MUST trigger openSshSession on the VERY NEXT microtask/frame (0ms, no 300ms wait!)
+      await tester.tap(find.text('Node-Alpha'));
+      await tester.pump();
+      expect(
+        bridge.calls.where((c) => c.$1 == 'openSshSession' && c.$2['hostId'] == 'h-alpha'),
+        hasLength(1),
+      );
+      await tester.pumpAndSettle();
+      final alphaViewportState = tester.state(find.byType(TerminalViewport));
+
+      // 2. Connect Node-Beta, then click Node-Alpha in sidebar -> switches back to existing tab while preserving Viewport state!
+      await tester.tap(find.text('Node-Beta'));
+      await tester.pumpAndSettle();
+      expect(controller.tabs, hasLength(2));
+      expect(controller.activeTab!.panes.single.hostId, 'h-beta');
+
+      final alphaInSidebar = find.descendant(
+        of: find.byType(HostSidebar),
+        matching: find.text('Node-Alpha'),
+      );
+      await tester.tap(alphaInSidebar);
+      await tester.pumpAndSettle();
+      expect(controller.tabs, hasLength(2));
+      expect(controller.activeTab!.panes.single.hostId, 'h-alpha');
+      expect(tester.state(find.byType(TerminalViewport)), same(alphaViewportState));
+
+      final splitTab = controller.activeTab!;
+      await controller.openHostTab(controller.hosts.last, splitInActiveTab: true);
+      await tester.pumpAndSettle();
+      expect(splitTab.focusedPane.hostId, 'h-beta');
+
+      await tester.tap(alphaInSidebar);
+      await tester.pump();
+      expect(controller.activeTab, same(splitTab));
+      expect(splitTab.focusedPane.hostId, 'h-alpha');
+      await tester.tap(alphaInSidebar);
+      await tester.pumpAndSettle();
+      expect(controller.tabs, hasLength(2));
+      expect(
+        bridge.calls.where((c) => c.$1 == 'openSshSession' && c.$2['hostId'] == 'h-alpha'),
+        hasLength(1),
+      );
+
+      final onlineBadge = find.descendant(
+        of: find.byKey(const ValueKey('sidebar-host-h-alpha')),
+        matching: find.byWidgetPredicate((widget) =>
+            widget is Semantics &&
+            widget.properties.label == controller.strings.t('terminal.status.running')),
+      );
+      expect(onlineBadge, findsOneWidget);
+      bridge._events.add({
+        'type': 'sessionState',
+        'sessionId': splitTab.focusedPane.sessionId,
+        'state': 'exited',
+      });
+      await tester.pumpAndSettle();
+      expect(onlineBadge, findsNothing);
+
+      // 3. SFTP row selects in 0ms on first tap, and opens preview on rapid second tap!
+      await controller.openSftpHostTab(controller.hosts.first);
+      await tester.pumpAndSettle();
+
+      final fileCell = find.text('hosts');
+      await tester.tap(fileCell);
+      await tester.pump();
+      expect(find.text('已选 1 项'), findsOneWidget);
+
+      await tester.tap(fileCell);
+      await tester.pumpAndSettle();
+      expect(find.text('127.0.0.1 localhost'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Compact SFTP selects immediately and preserves direction through empty and loading states',
+      (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(430, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    const rootList = {
+      'path': '/',
+      'parentPath': '/',
+      'entries': [
+        {'name': 'config-dir', 'path': '/config-dir', 'kind': 'directory', 'permissions': 'drwxr-xr-x'},
+      ],
+    };
+    Completer<Map<String, dynamic>>? pendingRoot;
+    final bridge = _FakeOrbitBridge()
+      ..handler = (method, payload) async {
+        switch (method) {
+          case 'openSftp':
+            return {'sftpSessionId': 'sftp-compact', 'home': '/'};
+          case 'sftpList':
+            if (payload['path'] == '/config-dir') {
+              return {'path': '/config-dir', 'parentPath': '/', 'entries': []};
+            }
+            return pendingRoot == null ? rootList : await pendingRoot.future;
+          case 'listHosts':
+          case 'listGroups':
+          case 'listKnownHosts':
+            return [];
+          default:
+            return <String, dynamic>{};
+        }
+      };
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    await controller.openSftpHostTab(const HostModel(
+      id: 'sftp-narrow',
+      name: 'Compact host',
+      address: 'example.test',
+      port: 22,
+      username: 'root',
+      auth: 'agent',
+      keepalive: 30,
+      group: '',
+      notes: '',
+      favorite: false,
+      hasPassword: false,
+      updatedAt: '',
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('收起服务器栏'));
+    await tester.pumpAndSettle();
+
+    final row = find.byKey(const ValueKey('m-sftp-/config-dir'));
+    final name = find.descendant(of: row, matching: find.text('config-dir'));
+    final checkbox = find.descendant(of: row, matching: find.byType(Checkbox));
+    final entrance = find.byType(OrbitDirectionalEntrance);
+    final entranceState = tester.state(entrance);
+    await tester.tap(name);
+    await tester.pump();
+    expect(tester.widget<Checkbox>(checkbox).value, isTrue);
+    expect(controller.activeSftpTab!.currentPath, '/');
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.tap(name);
+    await tester.pump();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(tester.widget<Checkbox>(checkbox).value, isFalse);
+    expect(controller.activeSftpTab!.currentPath, '/');
+
+    await tester.tap(name);
+    await tester.tap(name);
+    await tester.pumpAndSettle();
+    expect(controller.activeSftpTab!.currentPath, '/config-dir');
+    expect(tester.state(entrance), same(entranceState));
+
+    pendingRoot = Completer<Map<String, dynamic>>();
+    await tester.tap(find.byTooltip(controller.strings.t('sftp.up')));
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(tester.state(entrance), same(entranceState));
+
+    pendingRoot.complete(rootList);
+    await tester.pump();
+    final slide = tester.widget<Transform>(
+      find.descendant(of: entrance, matching: find.byType(Transform)).first,
+    );
+    expect(slide.transform.getTranslation().y, lessThan(0));
+    expect(tester.state(entrance), same(entranceState));
+    await tester.pumpAndSettle();
+    expect(controller.activeSftpTab!.currentPath, '/');
+
+    await tester.tap(find.byTooltip(controller.strings.t('filesPage.colActions')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(controller.strings.t('sftp.openDirectory')));
+    await tester.pumpAndSettle();
+    expect(controller.activeSftpTab!.currentPath, '/config-dir');
+  });
+
+  test('SFTP motion counts directory segments below POSIX, drive, and UNC roots', () {
+    expect(sftpDirectoryDirection('/etc/', '/'), -1);
+    expect(sftpDirectoryDirection('/', '/etc'), 1);
+    expect(sftpDirectoryDirection('/etc/../var', '/opt'), 1);
+    expect(sftpDirectoryDirection(r'C:\work', 'C:\\', pathContext: p.windows), -1);
+    expect(sftpDirectoryDirection(r'\\server\share\work', r'\\server\share', pathContext: p.windows), -1);
+  });
+
+  testWidgets('Staggered rows reuse their ticker across the animation cap', (tester) async {
+    Widget row(int index, bool filtered, {bool reduced = false}) => MediaQuery(
+      data: MediaQueryData(disableAnimations: reduced),
+      child: OrbitStaggeredItem(
+        index: index,
+        staggerKey: filtered,
+        child: const SizedBox(key: ValueKey('staggered-child'), width: 24, height: 24),
+      ),
+    );
+
+    await tester.pumpWidget(row(2, true));
+    await tester.pumpAndSettle();
+    final child = tester.element(find.byKey(const ValueKey('staggered-child')));
+
+    await tester.pumpWidget(row(12, false));
+    expect(tester.widget<Opacity>(find.byType(Opacity)).opacity, 1.0);
+    await tester.pumpWidget(row(2, true));
+    expect(tester.takeException(), isNull);
+    expect(tester.widget<Opacity>(find.byType(Opacity)).opacity, lessThan(1.0));
+
+    await tester.pumpWidget(row(2, true, reduced: true));
+    expect(tester.widget<Opacity>(find.byType(Opacity)).opacity, 1.0);
+    expect(tester.element(find.byKey(const ValueKey('staggered-child'))), same(child));
+  });
+
+  testWidgets('Reduced motion finishes the SFTP drawer and keeps the terminal mounted', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+
+    final bridge = _FakeOrbitBridge()
+      ..handler = (method, payload) async => switch (method) {
+        'openSftp' => {'sftpSessionId': 'reduced-drawer', 'home': '/'},
+        'sftpList' => {'path': '/', 'parentPath': '/', 'entries': []},
+        'listHosts' || 'listGroups' || 'listKnownHosts' => [],
+        _ => <String, dynamic>{},
+      };
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    await _openTerminal(controller, 'reduced-motion');
+    await tester.pumpAndSettle();
+    final viewport = find.byType(TerminalViewport);
+    final viewportState = tester.state(viewport);
+    final fullWidth = tester.getSize(viewport).width;
+
+    await controller.toggleSftpDrawer();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 35));
+    final midWidth = tester.getSize(viewport).width;
+    expect(midWidth, lessThan(fullWidth));
+
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    await tester.pump();
+    expect(tester.getSize(viewport).width, lessThan(midWidth));
+    expect(tester.getSize(find.byType(SftpDrawer)).width, controller.sftpDrawerWidth);
+    expect(tester.state(viewport), same(viewportState));
+
+    await controller.toggleSftpDrawer();
+    await tester.pump();
+    expect(find.byType(SftpDrawer), findsNothing);
+    expect(tester.getSize(viewport).width, fullWidth);
+    expect(tester.state(viewport), same(viewportState));
+
+    controller.setPage(OrbitPage.hosts);
+    await tester.pump();
+    expect(find.byType(HostsPage), findsOneWidget);
+    expect(find.byType(SplitWorkspaceView), findsNothing);
+  });
+
+  testWidgets(
+    'OrbitPressable delivers min-hold tactile scale without timer leaks and respects disableAnimations',
+    (tester) async {
+      var taps = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: OrbitPressable(
+                pressScale: 0.90,
+                onTap: () => taps++,
+                builder: (context, hovered, press) => const SizedBox(
+                  width: 100,
+                  height: 40,
+                  child: Text('PressMe'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Instantaneous tap (<1ms) still exhibits visible min-hold compression at t=35ms, then rebounds cleanly
+      await tester.tap(find.text('PressMe'));
+      expect(taps, 1);
+      await tester.pump(); // Latch Ticker start frame
+      await tester.pump(const Duration(milliseconds: 35));
+      final midTransform = tester.widget<Transform>(
+        find.descendant(of: find.byType(OrbitPressable), matching: find.byType(Transform)),
+      );
+      expect(midTransform.transform.storage[0], lessThan(0.98));
+
+      await tester.pumpAndSettle();
+      final endTransform = tester.widget<Transform>(
+        find.descendant(of: find.byType(OrbitPressable), matching: find.byType(Transform)),
+      );
+      expect(endTransform.transform.storage[0], closeTo(1.0, 0.001));
+
+      // Verify accessibility disableAnimations mode settles immediately
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: Scaffold(
+              body: Column(
+                children: [
+                  OrbitStaggeredItem(
+                    index: 2,
+                    child: OrbitPressable(
+                      onTap: () => taps++,
+                      builder: (_, _, _) => const Text('ReducedMotion'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('ReducedMotion'));
+      await tester.pump();
+      expect(taps, 2);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
