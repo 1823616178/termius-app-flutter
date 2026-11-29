@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
@@ -484,9 +487,12 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   late final TextEditingController _group;
   late final TextEditingController _notes;
   final _password = TextEditingController();
+  final _scrollCtrl = ScrollController();
+  late final Listenable _previewListenable;
 
   late String _auth;
   late bool _favorite;
+  bool _obscurePassword = true;
   bool _savePassword = true;
   bool _clearPassword = false;
   bool _saving = false;
@@ -506,6 +512,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _auth = h?.auth ?? 'password';
     _favorite = h?.favorite ?? false;
     _savePassword = widget.encryptionAvailable;
+    _previewListenable = Listenable.merge([_username, _address, _port]);
   }
 
   @override
@@ -518,23 +525,40 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _group.dispose();
     _notes.dispose();
     _password.dispose();
+    _scrollCtrl.dispose();
     super.dispose();
   }
 
+  String _buildCommandPreview() {
+    final user = _username.text.trim().isEmpty ? 'root' : _username.text.trim();
+    final addr = _address.text.trim().isEmpty ? 'host' : _address.text.trim();
+    final port = int.tryParse(_port.text.trim()) ?? 22;
+    return port == 22 ? 'ssh $user@$addr' : 'ssh -p $port $user@$addr';
+  }
+
   Future<void> _submit() async {
+    final addr = _address.text.trim();
+    if (addr.isEmpty) {
+      setState(() => _error = '请输入主机地址（IP 或域名）');
+      return;
+    }
+    final port = int.tryParse(_port.text.trim());
+    if (port == null || port < 1 || port > 65535) {
+      setState(() => _error = '端口需为 1–65535 之间的整数');
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      final port = int.tryParse(_port.text.trim()) ?? 22;
-      final keepalive = int.tryParse(_keepalive.text.trim()) ?? 30;
+      final keepalive = (int.tryParse(_keepalive.text.trim()) ?? 30).clamp(0, 86400);
       await widget.onSave({
         if (widget.initial != null) 'id': widget.initial!.id,
         'name': _name.text.trim(),
-        'address': _address.text.trim(),
+        'address': addr,
         'port': port,
-        'username': _username.text.trim(),
+        'username': _username.text.trim().isEmpty ? 'root' : _username.text.trim(),
         'auth': _auth,
         'keepalive': keepalive,
         'group': _group.text.trim(),
@@ -555,176 +579,1032 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    return AlertDialog(
-      title: Text(widget.initial == null ? '新建 SSH 主机' : '编辑 SSH 主机'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 480),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _FieldLabel('显示名称', _name, hint: '例如：生产主库 prod-db'),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: _FieldLabel(
-                      '主机地址 (IP / 域名)',
-                      _address,
-                      hint: '10.0.1.12',
-                    ),
+    final media = MediaQuery.sizeOf(context);
+    final isEdit = widget.initial != null;
+    final isNarrowScreen = media.width < 720;
+    final groupSuggestions = widget.groups
+        .map((g) => g.name.trim())
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .toList();
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
+          if (!_saving) _submit();
+        },
+        const SingleActivator(LogicalKeyboardKey.enter, meta: true): () {
+          if (!_saving) _submit();
+        },
+      },
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: isNarrowScreen ? 12 : 24,
+          vertical: isNarrowScreen ? 14 : 20,
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            minWidth: 300,
+            maxWidth: 680,
+            maxHeight: 780,
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final dialogWidth = math.min(680.0, constraints.maxWidth);
+              final compact = dialogWidth < 520;
+              final bodyPadH = compact ? 16.0 : 22.0;
+
+              return SizedBox(
+                key: const ValueKey('host-editor-dialog-surface'),
+                width: dialogWidth,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: c.surface1,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: c.accentPrimaryRing),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0xB8000000),
+                        blurRadius: 32,
+                        spreadRadius: 2,
+                        offset: Offset(0, 14),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _FieldLabel('端口', _port, hint: '22'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(child: _FieldLabel('用户名', _username, hint: 'root')),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _FieldLabel('分组', _group, hint: 'Production'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(
-                    '认证方式：',
-                    style: TextStyle(color: c.textSecondary, fontSize: 12.5),
-                  ),
-                  ChoiceChip(
-                    label: const Text('密码'),
-                    selected: _auth == 'password',
-                    onSelected: (_) => setState(() => _auth = 'password'),
-                  ),
-                  ChoiceChip(
-                    label: const Text('OpenSSH Agent'),
-                    selected: _auth == 'agent',
-                    onSelected: (_) => setState(() => _auth = 'agent'),
-                  ),
-                ],
-              ),
-              AnimatedSize(
-                duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                curve: OrbitMotion.out,
-                alignment: Alignment.topCenter,
-                child: _auth == 'password'
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const SizedBox(height: 10),
-                          _FieldLabel(
-                            widget.initial?.hasPassword == true
-                                ? '更新密码（留空保持已保存密码）'
-                                : '登录密码（可选）',
-                            _password,
-                            obscure: true,
-                            hint: '可留空并在连接时临时输入',
-                          ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              Checkbox(
-                                value: _savePassword && widget.encryptionAvailable,
-                                onChanged: widget.encryptionAvailable
-                                    ? (v) => setState(() {
-                                          _savePassword = v ?? false;
-                                          if (_savePassword) _clearPassword = false;
-                                        })
-                                    : null,
-                              ),
-                              Expanded(
-                                child: Text(
-                                  widget.encryptionAvailable
-                                      ? '使用系统安全凭据库加密保存密码'
-                                      : '系统凭据加密不可用',
-                                  style: TextStyle(
-                                    color: c.textSecondary,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(9.5),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        // Header bar with icon badge, live SSH preview, and auth badge
+                        Container(
+                          padding: EdgeInsets.fromLTRB(bodyPadH, 13, bodyPadH - 6, 13),
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [
+                              c.surface2,
+                              c.surface1,
                             ],
                           ),
-                          if (widget.initial?.hasPassword == true)
-                            Row(
+                          border: Border(bottom: BorderSide(color: c.border)),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                color: c.accentPrimarySoft,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: c.accentPrimaryRing),
+                              ),
+                              child: Icon(
+                                isEdit ? LucideIcons.serverCog : LucideIcons.terminal,
+                                size: 18,
+                                color: c.accentPrimary,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    isEdit ? '编辑 SSH 主机' : '新建 SSH 主机',
+                                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                          fontSize: 15.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  ListenableBuilder(
+                                    listenable: _previewListenable,
+                                    builder: (_, _) => Row(
+                                      children: [
+                                        Container(
+                                          width: 6,
+                                          height: 6,
+                                          decoration: BoxDecoration(
+                                            color: _address.text.trim().isNotEmpty
+                                                ? c.accentSecondary
+                                                : c.textMuted,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Flexible(
+                                          child: Text(
+                                            _buildCommandPreview(),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: c.textMuted,
+                                              fontSize: 11.5,
+                                              fontFamily: 'JetBrains Mono',
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            if (!compact)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+                                decoration: BoxDecoration(
+                                  color: _auth == 'agent'
+                                      ? c.accentSecondarySoft
+                                      : c.accentPrimarySoft,
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(
+                                    color: _auth == 'agent'
+                                        ? c.accentSecondary.withValues(alpha: 0.4)
+                                        : c.accentPrimaryRing,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      _auth == 'agent'
+                                          ? LucideIcons.fingerprintPattern
+                                          : LucideIcons.keyRound,
+                                      size: 12,
+                                      color: _auth == 'agent'
+                                          ? c.accentSecondary
+                                          : c.accentPrimary,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      _auth == 'agent' ? 'Agent 认证' : '密码认证',
+                                      style: TextStyle(
+                                        color: _auth == 'agent'
+                                            ? c.accentSecondary
+                                            : c.accentPrimaryHover,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            const SizedBox(width: 6),
+                            OrbitIconAction(
+                              icon: LucideIcons.x,
+                              tooltip: '关闭',
+                              danger: true,
+                              onTap: () {
+                                if (!_saving) Navigator.of(context).pop(false);
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      // Scrollable sectioned form body
+                      Flexible(
+                        child: Scrollbar(
+                          controller: _scrollCtrl,
+                          thumbVisibility: true,
+                          child: SingleChildScrollView(
+                            controller: _scrollCtrl,
+                            padding: EdgeInsets.fromLTRB(bodyPadH, 13, bodyPadH, 14),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Checkbox(
-                                  value: _clearPassword,
-                                  onChanged: (v) => setState(() {
-                                    _clearPassword = v ?? false;
-                                    if (_clearPassword) _password.clear();
-                                  }),
+                                // Section 1: Connection Details
+                                _DialogSection(
+                                  icon: LucideIcons.network,
+                                  title: '连接配置',
+                                  subtitle: '主机地址、端口与登录身份',
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      if (compact) ...[
+                                        _FieldLabel(
+                                          '显示名称',
+                                          _name,
+                                          hint: '例如：生产主库 prod-db（留空自动命名）',
+                                          prefixIcon: LucideIcons.tag,
+                                        ),
+                                        const SizedBox(height: 12),
+                                        _FieldLabel(
+                                          '分组',
+                                          _group,
+                                          hint: '例如：Production',
+                                          prefixIcon: LucideIcons.folder,
+                                        ),
+                                      ] else
+                                        Row(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Expanded(
+                                              flex: 3,
+                                              child: _FieldLabel(
+                                                '显示名称',
+                                                _name,
+                                                hint: '例如：生产主库 prod-db（留空自动命名）',
+                                                prefixIcon: LucideIcons.tag,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              flex: 2,
+                                              child: _FieldLabel(
+                                                '分组',
+                                                _group,
+                                                hint: '例如：Production',
+                                                prefixIcon: LucideIcons.folder,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      if (groupSuggestions.isNotEmpty) ...[
+                                        const SizedBox(height: 8),
+                                        ListenableBuilder(
+                                          listenable: _group,
+                                          builder: (_, _) {
+                                            final cur = _group.text.trim();
+                                            return Wrap(
+                                              spacing: 6,
+                                              runSpacing: 6,
+                                              children: [
+                                                for (final g in groupSuggestions.take(8))
+                                                  _QuickPickChip(
+                                                    label: g,
+                                                    selected: cur == g,
+                                                    onTap: () => _group.text = g,
+                                                  ),
+                                              ],
+                                            );
+                                          },
+                                        ),
+                                      ],
+                                      const SizedBox(height: 12),
+                                      if (compact) ...[
+                                        Row(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Expanded(
+                                              flex: 3,
+                                              child: _FieldLabel(
+                                                '主机地址 (IP / 域名)',
+                                                _address,
+                                                required: true,
+                                                mono: true,
+                                                hint: '10.0.1.12',
+                                                prefixIcon: LucideIcons.globe,
+                                                autofocus: !isEdit,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: _FieldLabel(
+                                                '端口',
+                                                _port,
+                                                mono: true,
+                                                hint: '22',
+                                                keyboardType: TextInputType.number,
+                                                inputFormatters: [
+                                                  FilteringTextInputFormatter.digitsOnly,
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 12),
+                                        _FieldLabel(
+                                          '用户名',
+                                          _username,
+                                          mono: true,
+                                          hint: 'root',
+                                          prefixIcon: LucideIcons.user,
+                                        ),
+                                      ] else
+                                        Row(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Expanded(
+                                              flex: 6,
+                                              child: _FieldLabel(
+                                                '主机地址 (IP / 域名)',
+                                                _address,
+                                                required: true,
+                                                mono: true,
+                                                hint: '10.0.1.12 或 server.example.com',
+                                                prefixIcon: LucideIcons.globe,
+                                                autofocus: !isEdit,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              flex: 2,
+                                              child: _FieldLabel(
+                                                '端口',
+                                                _port,
+                                                mono: true,
+                                                hint: '22',
+                                                keyboardType: TextInputType.number,
+                                                inputFormatters: [
+                                                  FilteringTextInputFormatter.digitsOnly,
+                                                ],
+                                              ),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              flex: 4,
+                                              child: _FieldLabel(
+                                                '用户名',
+                                                _username,
+                                                mono: true,
+                                                hint: 'root',
+                                                prefixIcon: LucideIcons.user,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                    ],
+                                  ),
                                 ),
-                                Text(
-                                  '清除已保存的密码',
-                                  style: TextStyle(color: c.error, fontSize: 12),
+
+                                const SizedBox(height: 14),
+
+                                // Section 2: Authentication
+                                _DialogSection(
+                                  icon: LucideIcons.shieldCheck,
+                                  title: '身份认证',
+                                  subtitle: '选择登录凭据与密钥托管方式',
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (compact) ...[
+                                        _AuthModeCard(
+                                          icon: LucideIcons.keyRound,
+                                          title: '密码认证',
+                                          subtitle: '支持凭据库加密保存或临时输入',
+                                          selected: _auth == 'password',
+                                          onTap: () => setState(() => _auth = 'password'),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        _AuthModeCard(
+                                          icon: LucideIcons.fingerprintPattern,
+                                          title: 'OpenSSH Agent',
+                                          subtitle: '通过本机 ssh-agent 公私钥登录',
+                                          selected: _auth == 'agent',
+                                          onTap: () => setState(() => _auth = 'agent'),
+                                        ),
+                                      ] else
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: _AuthModeCard(
+                                                icon: LucideIcons.keyRound,
+                                                title: '密码认证',
+                                                subtitle: '支持凭据库加密保存或临时输入',
+                                                selected: _auth == 'password',
+                                                onTap: () => setState(() => _auth = 'password'),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: _AuthModeCard(
+                                                icon: LucideIcons.fingerprintPattern,
+                                                title: 'OpenSSH Agent',
+                                                subtitle: '通过本机 ssh-agent 公私钥登录',
+                                                selected: _auth == 'agent',
+                                                onTap: () => setState(() => _auth = 'agent'),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      AnimatedSize(
+                                        duration: OrbitMotion.durationOf(
+                                          context,
+                                          OrbitMotion.normal,
+                                        ),
+                                        curve: OrbitMotion.out,
+                                        alignment: Alignment.topCenter,
+                                        child: _auth == 'password'
+                                            ? Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                children: [
+                                                  const SizedBox(height: 12),
+                                                  _FieldLabel(
+                                                    widget.initial?.hasPassword == true
+                                                        ? '更新密码（留空保持已保存密码）'
+                                                        : '登录密码（可选）',
+                                                    _password,
+                                                    obscure: _obscurePassword,
+                                                    hint: '可留空，在建立连接时临时输入',
+                                                    prefixIcon: LucideIcons.lock,
+                                                    suffixIcon: IconButton(
+                                                      tooltip: _obscurePassword
+                                                          ? '显示密码'
+                                                          : '隐藏密码',
+                                                      icon: Icon(
+                                                        _obscurePassword
+                                                            ? LucideIcons.eye
+                                                            : LucideIcons.eyeOff,
+                                                        size: 15,
+                                                      ),
+                                                      onPressed: () => setState(
+                                                        () => _obscurePassword =
+                                                            !_obscurePassword,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 8),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 6,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: c.surface1.withValues(alpha: 0.72),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                      border: Border.all(color: c.borderSubtle),
+                                                    ),
+                                                    child: Column(
+                                                      children: [
+                                                        Row(
+                                                          children: [
+                                                            Checkbox(
+                                                              value: _savePassword &&
+                                                                  widget.encryptionAvailable,
+                                                              onChanged: widget
+                                                                      .encryptionAvailable
+                                                                  ? (v) => setState(() {
+                                                                        _savePassword = v ?? false;
+                                                                        if (_savePassword) {
+                                                                          _clearPassword = false;
+                                                                        }
+                                                                      })
+                                                                  : null,
+                                                            ),
+                                                            const SizedBox(width: 4),
+                                                            Expanded(
+                                                              child: Text(
+                                                                widget.encryptionAvailable
+                                                                    ? '使用系统安全凭据库加密保存密码'
+                                                                    : '系统凭据加密不可用，密码将不会被本地保存',
+                                                                style: TextStyle(
+                                                                  color: widget.encryptionAvailable
+                                                                      ? c.textSecondary
+                                                                      : c.textMuted,
+                                                                  fontSize: 12,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                        if (widget.initial?.hasPassword == true)
+                                                          Padding(
+                                                            padding: const EdgeInsets.only(top: 2),
+                                                            child: Row(
+                                                              children: [
+                                                                Checkbox(
+                                                                  value: _clearPassword,
+                                                                  onChanged: (v) => setState(() {
+                                                                    _clearPassword = v ?? false;
+                                                                    if (_clearPassword) {
+                                                                      _password.clear();
+                                                                    }
+                                                                  }),
+                                                                ),
+                                                                const SizedBox(width: 4),
+                                                                Expanded(
+                                                                  child: Text(
+                                                                    '清除已保存的密码',
+                                                                    style: TextStyle(
+                                                                      color: c.error,
+                                                                      fontSize: 12,
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ],
+                                              )
+                                            : Padding(
+                                                padding: const EdgeInsets.only(top: 12),
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 12,
+                                                    vertical: 10,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: c.accentSecondarySoft,
+                                                    borderRadius: BorderRadius.circular(6),
+                                                    border: Border.all(
+                                                      color: c.accentSecondary.withValues(
+                                                        alpha: 0.35,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  child: Row(
+                                                    children: [
+                                                      Icon(
+                                                        LucideIcons.info,
+                                                        size: 15,
+                                                        color: c.accentSecondary,
+                                                      ),
+                                                      const SizedBox(width: 9),
+                                                      Expanded(
+                                                        child: Text(
+                                                          '连接时将自动请求系统运行中的 OpenSSH Agent 代理完成免密密钥签名。',
+                                                          style: TextStyle(
+                                                            color: c.textSecondary,
+                                                            fontSize: 12,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
+
+                                const SizedBox(height: 14),
+
+                                // Section 3: Advanced & Notes
+                                _DialogSection(
+                                  icon: LucideIcons.slidersHorizontal,
+                                  title: '会话选项与备注',
+                                  subtitle: '保活心跳间隔与运维备注信息',
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      if (compact) ...[
+                                        _buildKeepaliveField(c),
+                                        const SizedBox(height: 12),
+                                        _buildFavoriteToggleCard(c),
+                                      ] else
+                                        Row(
+                                          crossAxisAlignment: CrossAxisAlignment.end,
+                                          children: [
+                                            Expanded(
+                                              flex: 3,
+                                              child: _buildKeepaliveField(c),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              flex: 2,
+                                              child: _buildFavoriteToggleCard(c),
+                                            ),
+                                          ],
+                                        ),
+                                      const SizedBox(height: 12),
+                                      _FieldLabel(
+                                        '备注',
+                                        _notes,
+                                        maxLines: 3,
+                                        minLines: 2,
+                                        hint: '用途、跳板机链路、所属环境或维护窗口说明...',
+                                      ),
+                                    ],
+                                  ),
+                                ),
+
+                                if (_error != null) ...[
+                                  const SizedBox(height: 12),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 9,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: c.sealSoft,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: c.seal.withValues(alpha: 0.65),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          LucideIcons.circleAlert,
+                                          size: 15,
+                                          color: c.error,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            _error!,
+                                            style: TextStyle(color: c.error, fontSize: 12),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ],
                             ),
-                        ],
-                      )
-                    : const SizedBox.shrink(),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: _FieldLabel('保活间隔 (秒，0=关闭)', _keepalive, hint: '30'),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 18),
-                      child: Row(
-                        children: [
-                          Checkbox(
-                            value: _favorite,
-                            onChanged: (v) => setState(() => _favorite = v ?? false),
                           ),
-                          Text(
-                            '收藏置顶',
-                            style: TextStyle(
-                              color: c.textSecondary,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
+
+                      // Footer bar
+                      Container(
+                        padding: EdgeInsets.symmetric(horizontal: bodyPadH, vertical: 11),
+                        decoration: BoxDecoration(
+                          color: c.surfaceChrome,
+                          border: Border(top: BorderSide(color: c.border)),
+                        ),
+                        child: Row(
+                          children: [
+                            if (!compact)
+                              Expanded(
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      LucideIcons.sparkles,
+                                      size: 13,
+                                      color: c.textMuted,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        isEdit
+                                            ? '修改后将立即同步至主机列表'
+                                            : '留空显示名称时将自动使用 用户名@主机',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(color: c.textMuted, fontSize: 11.5),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else
+                              const Spacer(),
+                            const SizedBox(width: 10),
+                            OutlinedButton(
+                              onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+                              child: const Text('取消'),
+                            ),
+                            const SizedBox(width: 10),
+                            ElevatedButton.icon(
+                              onPressed: _saving ? null : _submit,
+                              icon: _saving
+                                  ? SizedBox(
+                                      width: 13,
+                                      height: 13,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.8,
+                                        color: c.textOnAccent,
+                                      ),
+                                    )
+                                  : const Icon(LucideIcons.check, size: 15),
+                              label: Text(_saving ? '保存中...' : '保存主机'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
-              const SizedBox(height: 10),
-              _FieldLabel('备注', _notes, maxLines: 2, hint: '用途、跳板机说明等'),
-              if (_error != null) ...[
-                const SizedBox(height: 8),
-                Text(_error!, style: TextStyle(color: c.error, fontSize: 12)),
-              ],
-            ],
+              );
+            },
           ),
         ),
       ),
-      actions: [
-        TextButton(
-          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
-          child: const Text('取消'),
+    );
+  }
+
+  Widget _buildKeepaliveField(OrbitColorTokens c) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '保活心跳间隔 (秒，0=关闭)',
+                style: TextStyle(color: c.textSecondary, fontSize: 12),
+              ),
+            ),
+            ListenableBuilder(
+              listenable: _keepalive,
+              builder: (_, _) {
+                final cur = _keepalive.text.trim();
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final sec in const ['0', '30', '60']) ...[
+                      if (sec != '0') const SizedBox(width: 4),
+                      _QuickPickChip(
+                        label: sec == '0' ? '关闭' : '${sec}s',
+                        selected: cur == sec,
+                        onTap: () => _keepalive.text = sec,
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ],
         ),
-        ElevatedButton(
-          onPressed: _saving ? null : _submit,
-          child: Text(_saving ? '保存中...' : '保存主机'),
+        const SizedBox(height: 6),
+        OrbitFocusRing(
+          child: TextField(
+            controller: _keepalive,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            style: TextStyle(
+              color: c.textPrimary,
+              fontSize: 13,
+              fontFamily: 'JetBrains Mono',
+            ),
+            decoration: InputDecoration(
+              hintText: '30',
+              prefixIcon: const Icon(LucideIcons.activity, size: 14),
+              prefixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              suffixText: '秒',
+              suffixStyle: TextStyle(color: c.textMuted, fontSize: 12),
+            ),
+          ),
         ),
       ],
+    );
+  }
+
+  Widget _buildFavoriteToggleCard(OrbitColorTokens c) {
+    return OrbitPressable(
+      onTap: () => setState(() => _favorite = !_favorite),
+      builder: (_, hovered, _) => AnimatedContainer(
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        curve: OrbitMotion.out,
+        height: 40,
+        padding: const EdgeInsets.symmetric(horizontal: 11),
+        decoration: BoxDecoration(
+          color: _favorite
+              ? c.accentPrimarySoft
+              : hovered
+                  ? c.surface2
+                  : c.appBg,
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(
+            color: _favorite
+                ? c.accentPrimaryRing
+                : hovered
+                    ? c.accentPrimary.withValues(alpha: 0.4)
+                    : c.borderControl,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              LucideIcons.star,
+              size: 14.5,
+              color: _favorite ? c.accentPrimary : c.textMuted,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '收藏置顶',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: _favorite ? c.accentPrimaryHover : c.textSecondary,
+                  fontSize: 12.5,
+                  fontWeight: _favorite ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ),
+            SizedBox(
+              height: 22,
+              child: Switch(
+                value: _favorite,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onChanged: (v) => setState(() => _favorite = v),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DialogSection extends StatelessWidget {
+  const _DialogSection({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.child,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 11, 14, 12),
+      decoration: BoxDecoration(
+        color: c.appBg.withValues(alpha: 0.46),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.borderSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 14, color: c.accentPrimary),
+              const SizedBox(width: 7),
+              Text(
+                title,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.2,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: c.textMuted, fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 9),
+          child,
+        ],
+      ),
+    );
+  }
+}
+
+class _AuthModeCard extends StatelessWidget {
+  const _AuthModeCard({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitPressable(
+      onTap: onTap,
+      builder: (_, hovered, _) => AnimatedContainer(
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        curve: OrbitMotion.out,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: selected
+              ? c.accentPrimarySoft
+              : hovered
+                  ? c.surface2
+                  : c.surface1.withValues(alpha: 0.72),
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(
+            color: selected
+                ? c.accentPrimaryRing
+                : hovered
+                    ? c.borderControl
+                    : c.borderSubtle,
+            width: selected ? 1.2 : 1.0,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: selected ? c.accentPrimary.withValues(alpha: 0.18) : c.appBg,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
+                  color: selected ? c.accentPrimaryRing : c.borderSubtle,
+                ),
+              ),
+              child: Icon(
+                icon,
+                size: 14.5,
+                color: selected ? c.accentPrimary : c.textMuted,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: selected ? c.accentPrimaryHover : c.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: c.textMuted, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            Icon(
+              selected ? LucideIcons.circleCheck : LucideIcons.circle,
+              size: 15,
+              color: selected ? c.accentPrimary : c.borderControl,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _QuickPickChip extends StatelessWidget {
+  const _QuickPickChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitPressable(
+      onTap: onTap,
+      pressScale: 0.94,
+      builder: (_, hovered, _) => AnimatedContainer(
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        curve: OrbitMotion.out,
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+        decoration: BoxDecoration(
+          color: selected
+              ? c.accentPrimarySoft
+              : hovered
+                  ? c.surface2
+                  : c.surface1,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: selected
+                ? c.accentPrimaryRing
+                : hovered
+                    ? c.borderControl
+                    : c.borderSubtle,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? c.accentPrimaryHover : c.textMuted,
+            fontSize: 11,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -872,6 +1752,14 @@ class _FieldLabel extends StatelessWidget {
     this.hint,
     this.obscure = false,
     this.maxLines = 1,
+    this.minLines,
+    this.required = false,
+    this.mono = false,
+    this.autofocus = false,
+    this.prefixIcon,
+    this.suffixIcon,
+    this.keyboardType,
+    this.inputFormatters,
   });
 
   final String label;
@@ -879,6 +1767,14 @@ class _FieldLabel extends StatelessWidget {
   final String? hint;
   final bool obscure;
   final int maxLines;
+  final int? minLines;
+  final bool required;
+  final bool mono;
+  final bool autofocus;
+  final IconData? prefixIcon;
+  final Widget? suffixIcon;
+  final TextInputType? keyboardType;
+  final List<TextInputFormatter>? inputFormatters;
 
   @override
   Widget build(BuildContext context) {
@@ -886,14 +1782,56 @@ class _FieldLabel extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: TextStyle(color: c.textSecondary, fontSize: 12)),
-        const SizedBox(height: 5),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: c.textSecondary, fontSize: 12),
+              ),
+            ),
+            if (required) ...[
+              const SizedBox(width: 3),
+              Text(
+                '*',
+                style: TextStyle(
+                  color: c.accentPrimary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 6),
         OrbitFocusRing(
           child: TextField(
             controller: controller,
             obscureText: obscure,
+            autofocus: autofocus,
+            keyboardType: keyboardType,
+            inputFormatters: inputFormatters,
             maxLines: obscure ? 1 : maxLines,
-            decoration: InputDecoration(hintText: hint),
+            minLines: obscure ? 1 : minLines,
+            style: TextStyle(
+              color: c.textPrimary,
+              fontSize: 13,
+              fontFamily: mono ? 'JetBrains Mono' : null,
+            ),
+            decoration: InputDecoration(
+              hintText: hint,
+              prefixIcon: prefixIcon != null ? Icon(prefixIcon, size: 14.5) : null,
+              prefixIconConstraints: prefixIcon != null
+                  ? const BoxConstraints(minWidth: 34, minHeight: 34)
+                  : null,
+              suffixIcon: suffixIcon,
+              suffixIconConstraints: suffixIcon != null
+                  ? const BoxConstraints(minWidth: 34, minHeight: 34)
+                  : null,
+            ),
           ),
         ),
       ],

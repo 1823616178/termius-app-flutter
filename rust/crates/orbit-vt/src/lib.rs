@@ -2,7 +2,7 @@ mod search;
 pub mod themes;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -11,6 +11,7 @@ use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use parking_lot::Mutex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::themes::{dim_argb, ContrastCache, indexed_color_to_argb, TerminalAppearance, TerminalPalette};
@@ -34,6 +35,23 @@ pub const FLAG_DIM: u16 = 1 << 7;
 pub const FLAG_SELECTED: u16 = 1 << 8;
 pub const FLAG_SEARCH_MATCH: u16 = 1 << 9;
 pub const FLAG_SEARCH_ACTIVE: u16 = 1 << 10;
+pub const FLAG_WRAPLINE: u16 = 1 << 11;
+pub const FLAG_HYPERLINK: u16 = 1 << 12;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalLinkSpan {
+    pub row: i32,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalLinkHit {
+    pub url: String,
+    pub spans: Vec<TerminalLinkSpan>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -608,6 +626,143 @@ impl HeadlessTerminal {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    /// Selects the semantic word (or full detected link) at the given viewport cell.
+    pub fn select_word_at(&self, viewport_row: i32, col: usize) -> Option<u64> {
+        let mut state = self.inner.lock();
+        let cols = state.term.columns();
+        if cols == 0 {
+            return None;
+        }
+        let offset = state.term.grid().display_offset() as i32;
+        let top = state.term.topmost_line().0;
+        let bottom = state.term.bottommost_line().0;
+        let line_idx = (viewport_row - offset).clamp(top, bottom);
+        let mut col = col.min(cols - 1);
+        {
+            let grid = state.term.grid();
+            let cell = &grid[Line(line_idx)][Column(col)];
+            if (cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER))
+                && col > 0
+            {
+                col -= 1;
+            }
+        }
+
+        // If double-clicking inside an explicit OSC 8 link or detected URL, select the full link.
+        if let Some((_, start, end)) = find_link_coords_locked(&state, line_idx, col) {
+            state.damage_base = 0;
+            state.selection = Some(SelectionSpan { start, end });
+            return Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1);
+        }
+
+        let (first_line, last_line) = logical_line_range(&state, line_idx);
+        let logical = flatten_logical_line(&state, first_line, last_line);
+        let target_idx = logical.index_at(line_idx, col)?;
+        let target_char = logical.chars[target_idx].ch;
+        let target_class = word_char_class(target_char);
+
+        let mut start_idx = target_idx;
+        while start_idx > 0 && same_word_class(logical.chars[start_idx - 1].ch, target_char, target_class) {
+            start_idx -= 1;
+        }
+        let mut end_idx = target_idx;
+        while end_idx + 1 < logical.chars.len()
+            && same_word_class(logical.chars[end_idx + 1].ch, target_char, target_class)
+        {
+            end_idx += 1;
+        }
+
+        let first = logical.chars[start_idx];
+        let last = logical.chars[end_idx];
+        state.damage_base = 0;
+        state.selection = Some(SelectionSpan {
+            start: CellCoord {
+                line: first.line,
+                col: first.start_col,
+            },
+            end: CellCoord {
+                line: last.line,
+                col: last.end_col,
+            },
+        });
+        Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
+    /// Selects the entire logical (soft-wrapped) line containing [viewport_row].
+    pub fn select_line_at(&self, viewport_row: i32) -> u64 {
+        let mut state = self.inner.lock();
+        let cols = state.term.columns();
+        let offset = state.term.grid().display_offset() as i32;
+        let top = state.term.topmost_line().0;
+        let bottom = state.term.bottommost_line().0;
+        let line_idx = (viewport_row - offset).clamp(top, bottom);
+        let (first_line, last_line) = logical_line_range(&state, line_idx);
+        let last_col = cols.saturating_sub(1);
+        state.damage_base = 0;
+        state.selection = Some(SelectionSpan {
+            start: CellCoord {
+                line: first_line,
+                col: 0,
+            },
+            end: CellCoord {
+                line: last_line,
+                col: last_col,
+            },
+        });
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Resolves an OSC 8 hyperlink or sniffed plain-text URL covering `(viewport_row, col)`.
+    pub fn link_at(&self, viewport_row: i32, col: usize) -> Option<TerminalLinkHit> {
+        let state = self.inner.lock();
+        let cols = state.term.columns();
+        let rows = state.term.screen_lines() as i32;
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let offset = state.term.grid().display_offset() as i32;
+        let top = state.term.topmost_line().0;
+        let bottom = state.term.bottommost_line().0;
+        let line_idx = (viewport_row - offset).clamp(top, bottom);
+        let mut col = col.min(cols - 1);
+        {
+            let grid = state.term.grid();
+            let cell = &grid[Line(line_idx)][Column(col)];
+            if (cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER))
+                && col > 0
+            {
+                col -= 1;
+            }
+        }
+        let (url, start, end) = find_link_coords_locked(&state, line_idx, col)?;
+        let mut spans = Vec::new();
+        for l in start.line..=end.line {
+            let vrow = l + offset;
+            if vrow < 0 || vrow >= rows {
+                continue;
+            }
+            let sc = if l == start.line { start.col } else { 0 };
+            let ec = if l == end.line {
+                end.col.min(cols - 1)
+            } else {
+                cols - 1
+            };
+            if sc <= ec {
+                spans.push(TerminalLinkSpan {
+                    row: vrow,
+                    start_col: sc,
+                    end_col: ec,
+                });
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        Some(TerminalLinkHit { url, spans })
+    }
+
     pub fn extract_selection_text(&self) -> String {
         let state = self.inner.lock();
         let Some(span) = state.selection else {
@@ -939,6 +1094,12 @@ impl HeadlessTerminal {
                 if cell.flags.contains(CellFlags::DIM) {
                     flags |= FLAG_DIM;
                 }
+                if cell.flags.contains(CellFlags::WRAPLINE) {
+                    flags |= FLAG_WRAPLINE;
+                }
+                if cell.hyperlink().is_some() {
+                    flags |= FLAG_HYPERLINK;
+                }
 
                 if state.selection.is_some_and(|s| s.contains(line_idx, col)) {
                     flags |= FLAG_SELECTED;
@@ -1021,6 +1182,325 @@ impl HeadlessTerminal {
 
     pub fn cursor_point(&self) -> Point {
         self.inner.lock().term.grid().cursor.point
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LogicalChar {
+    ch: char,
+    byte_start: usize,
+    byte_end: usize,
+    line: i32,
+    start_col: usize,
+    end_col: usize,
+}
+
+struct LogicalLine {
+    text: String,
+    chars: Vec<LogicalChar>,
+}
+
+impl LogicalLine {
+    fn index_at(&self, line: i32, col: usize) -> Option<usize> {
+        self.chars
+            .iter()
+            .position(|c| c.line == line && col >= c.start_col && col <= c.end_col)
+    }
+}
+
+fn logical_line_range(state: &InnerState, line_idx: i32) -> (i32, i32) {
+    let cols = state.term.columns();
+    if cols == 0 {
+        return (line_idx, line_idx);
+    }
+    let last_col = cols - 1;
+    let top = state.term.topmost_line().0;
+    let bottom = state.term.bottommost_line().0;
+    let grid = state.term.grid();
+
+    let mut first = line_idx.clamp(top, bottom);
+    let min_first = (first - 32).max(top);
+    while first > min_first
+        && grid[Line(first - 1)][Column(last_col)]
+            .flags
+            .contains(CellFlags::WRAPLINE)
+    {
+        first -= 1;
+    }
+
+    let mut last = line_idx.clamp(top, bottom);
+    let max_last = (last + 32).min(bottom);
+    while last < max_last
+        && grid[Line(last)][Column(last_col)]
+            .flags
+            .contains(CellFlags::WRAPLINE)
+    {
+        last += 1;
+    }
+
+    (first, last)
+}
+
+fn flatten_logical_line(state: &InnerState, first_line: i32, last_line: i32) -> LogicalLine {
+    let cols = state.term.columns();
+    let grid = state.term.grid();
+    let row_count = (last_line - first_line + 1).max(0) as usize;
+    let mut text = String::with_capacity(row_count * cols);
+    let mut chars = Vec::with_capacity(row_count * cols);
+
+    for line in first_line..=last_line {
+        let row = &grid[Line(line)];
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let byte_start = text.len();
+            text.push(cell.c);
+            if let Some(zw) = cell.zerowidth() {
+                for &mark in zw {
+                    text.push(mark);
+                }
+            }
+            let byte_end = text.len();
+            let end_col = if cell.flags.contains(CellFlags::WIDE_CHAR) && col + 1 < cols {
+                col + 1
+            } else {
+                col
+            };
+            chars.push(LogicalChar {
+                ch: cell.c,
+                byte_start,
+                byte_end,
+                line,
+                start_col: col,
+                end_col,
+            });
+        }
+    }
+
+    LogicalLine { text, chars }
+}
+
+fn url_regex() -> &'static Regex {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    URL_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:https?://|ftp://|ftps://|mailto:|www\.)[^\s<>"'`|\\^\x00-\x1f\x7f\u{3000}-\u{303F}\u{FF00}-\u{FFEF}\u{4E00}-\u{9FFF}]+"#,
+        )
+        .expect("valid URL regex")
+    })
+}
+
+fn trim_url_candidate(raw: &str) -> &str {
+    let mut s = raw;
+    loop {
+        let Some(last) = s.chars().next_back() else {
+            break;
+        };
+        let drop_last = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
+            ')' => s.matches('(').count() < s.matches(')').count(),
+            ']' => s.matches('[').count() < s.matches(']').count(),
+            '}' => s.matches('{').count() < s.matches('}').count(),
+            _ => false,
+        };
+        if drop_last {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn sanitize_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+    {
+        let scheme_end = trimmed.find("://")? + 3;
+        let rest = &trimmed[scheme_end..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        if host.is_empty() || host == "." {
+            return None;
+        }
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("mailto:") {
+        let addr = &trimmed[7..];
+        let (local, domain) = addr.split_once('@')?;
+        if local.is_empty() || domain.is_empty() || !domain.contains('.') {
+            return None;
+        }
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("www.") {
+        let host = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        let after_www = host.get(4..)?;
+        if !after_www.contains('.') || after_www.starts_with('.') || after_www.ends_with('.') {
+            return None;
+        }
+        return Some(format!("https://{trimmed}"));
+    }
+    None
+}
+
+fn find_link_coords_locked(
+    state: &InnerState,
+    line_idx: i32,
+    col: usize,
+) -> Option<(String, CellCoord, CellCoord)> {
+    let cols = state.term.columns();
+    let grid = state.term.grid();
+
+    // 1. Explicit OSC 8 hyperlink attached to the cell.
+    if let Some(target_link) = grid[Line(line_idx)][Column(col)].hyperlink() {
+        let safe_url = sanitize_external_url(target_link.uri())?;
+        let top = state.term.topmost_line().0;
+        let bottom = state.term.bottommost_line().0;
+        let min_line = (line_idx - 16).max(top);
+        let max_line = (line_idx + 16).min(bottom);
+
+        let mut start_line = line_idx;
+        let mut start_col = col;
+        loop {
+            let (prev_line, prev_col) = if start_col > 0 {
+                (start_line, start_col - 1)
+            } else if start_line > min_line {
+                (start_line - 1, cols - 1)
+            } else {
+                break;
+            };
+            if grid[Line(prev_line)][Column(prev_col)].hyperlink().as_ref() == Some(&target_link) {
+                start_line = prev_line;
+                start_col = prev_col;
+            } else {
+                break;
+            }
+        }
+
+        let mut end_line = line_idx;
+        let mut end_col = col;
+        loop {
+            let (next_line, next_col) = if end_col + 1 < cols {
+                (end_line, end_col + 1)
+            } else if end_line < max_line {
+                (end_line + 1, 0)
+            } else {
+                break;
+            };
+            if grid[Line(next_line)][Column(next_col)].hyperlink().as_ref() == Some(&target_link) {
+                end_line = next_line;
+                end_col = next_col;
+            } else {
+                break;
+            }
+        }
+
+        return Some((
+            safe_url,
+            CellCoord {
+                line: start_line,
+                col: start_col,
+            },
+            CellCoord {
+                line: end_line,
+                col: end_col,
+            },
+        ));
+    }
+
+    // 2. Plain-text URL sniffed across the logical wrapped line.
+    let (first_line, last_line) = logical_line_range(state, line_idx);
+    let logical = flatten_logical_line(state, first_line, last_line);
+    let target_idx = logical.index_at(line_idx, col)?;
+    let target_byte = logical.chars[target_idx].byte_start;
+
+    for m in url_regex().find_iter(&logical.text) {
+        if m.start() > target_byte {
+            break;
+        }
+        let candidate = trim_url_candidate(m.as_str());
+        let end_byte = m.start() + candidate.len();
+        if target_byte < m.start() || target_byte >= end_byte {
+            continue;
+        }
+        // Avoid matching `www.` in the middle of an identifier like `mywww.foo.com`.
+        if candidate.to_ascii_lowercase().starts_with("www.") && m.start() > 0 {
+            if let Some(prev) = logical.text[..m.start()].chars().next_back() {
+                if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' || prev == '.' {
+                    continue;
+                }
+            }
+        }
+        let Some(safe_url) = sanitize_external_url(candidate) else {
+            continue;
+        };
+        let first_char = logical.chars.iter().find(|c| c.byte_start >= m.start())?;
+        let last_char = logical.chars.iter().rfind(|c| c.byte_end <= end_byte)?;
+        return Some((
+            safe_url,
+            CellCoord {
+                line: first_char.line,
+                col: first_char.start_col,
+            },
+            CellCoord {
+                line: last_char.line,
+                col: last_char.end_col,
+            },
+        ));
+    }
+
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    AsciiWord,
+    UnicodeWord,
+    Symbol,
+}
+
+fn word_char_class(ch: char) -> WordClass {
+    if ch.is_whitespace() || ch == '\0' {
+        WordClass::Whitespace
+    } else if ch.is_ascii_alphanumeric()
+        || matches!(ch, '_' | '-' | '.' | '/' | '~' | '@' | '+' | '%' | '$' | '#')
+    {
+        WordClass::AsciiWord
+    } else if !ch.is_ascii() && ch.is_alphanumeric() {
+        WordClass::UnicodeWord
+    } else {
+        WordClass::Symbol
+    }
+}
+
+fn same_word_class(candidate: char, anchor: char, anchor_class: WordClass) -> bool {
+    let class = word_char_class(candidate);
+    if class != anchor_class {
+        return false;
+    }
+    if anchor_class == WordClass::Symbol {
+        candidate == anchor
+    } else {
+        true
     }
 }
 
@@ -1315,5 +1795,61 @@ mod tests {
         vt.advance(b"\x1b]7;file://prod-web/srv/releases/%E4%B8%AD");
         vt.advance(b"%E6%96%87\x07\r\nubuntu@prod-web:~/other$ ");
         assert_eq!(vt.current_working_dir().as_deref(), Some("/srv/releases/中文"));
+    }
+
+    #[test]
+    fn word_and_line_selection_handle_wrapped_lines_urls_and_cjk() {
+        let vt = HeadlessTerminal::new(24, 8, TerminalAppearance::from_theme("orbit-vivid"), None);
+        vt.advance("See (https://example.com/path_(1)), 你好世界! done\r\nnext line\r\n".as_bytes());
+
+        // Double-clicking inside a wrapped URL selects the entire URL across wrap rows.
+        assert!(vt.select_word_at(0, 10).is_some());
+        assert_eq!(
+            vt.extract_selection_text(),
+            "https://example.com/path_(1)"
+        );
+
+        // Double-clicking a CJK word selects contiguous CJK characters without trailing punctuation.
+        assert!(vt.select_word_at(1, 13).is_some());
+        assert_eq!(vt.extract_selection_text(), "你好世界");
+
+        // Triple-clicking selects the entire soft-wrapped logical line.
+        vt.select_line_at(1);
+        assert_eq!(
+            vt.extract_selection_text(),
+            "See (https://example.com/path_(1)), 你好世界! done"
+        );
+    }
+
+    #[test]
+    fn link_at_detects_wrapped_plain_urls_and_osc8_hyperlinks() {
+        let vt = HeadlessTerminal::new(20, 8, TerminalAppearance::from_theme("orbit-vivid"), None);
+        vt.advance(b"go https://orbit.dev/docs/v1/guide?a=1&b=2.\r\n");
+        vt.advance(b"\x1b]8;;https://docs.rs/alacritty_terminal\x07API Docs\x1b]8;;\x07 ok\r\n");
+        vt.advance(b"\x1b]8;;javascript:alert(1)\x07Unsafe\x1b]8;;\x07\r\n");
+
+        // Wrapped plain-text URL spans rows 0..=2 and strips trailing period.
+        let hit = vt.link_at(1, 3).expect("wrapped URL should be detected");
+        assert_eq!(hit.url, "https://orbit.dev/docs/v1/guide?a=1&b=2");
+        assert!(hit.spans.len() >= 2);
+
+        // Snapshot encodes FLAG_WRAPLINE on wrapped row ends and FLAG_HYPERLINK on OSC 8 cells.
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let row0_last_off = SNAPSHOT_HEADER_BYTES + 19 * SNAPSHOT_CELL_BYTES;
+        let row0_last_flags = u16::from_le_bytes(snap[row0_last_off + 12..row0_last_off + 14].try_into().unwrap());
+        assert_ne!(row0_last_flags & FLAG_WRAPLINE, 0);
+
+        // OSC 8 hyperlink returns target URI even though visible text is "API Docs".
+        let osc_row = 3;
+        let osc_hit = vt.link_at(osc_row, 2).expect("OSC 8 link expected");
+        assert_eq!(osc_hit.url, "https://docs.rs/alacritty_terminal");
+        assert_eq!(osc_hit.spans, vec![TerminalLinkSpan { row: osc_row, start_col: 0, end_col: 7 }]);
+
+        let osc_cell_off = SNAPSHOT_HEADER_BYTES + (osc_row as usize * 20 + 2) * SNAPSHOT_CELL_BYTES;
+        let osc_flags = u16::from_le_bytes(snap[osc_cell_off + 12..osc_cell_off + 14].try_into().unwrap());
+        assert_ne!(osc_flags & FLAG_HYPERLINK, 0);
+
+        // Dangerous schemes like javascript: are rejected even in OSC 8 hyperlinks.
+        assert_eq!(vt.link_at(osc_row + 1, 1), None);
     }
 }

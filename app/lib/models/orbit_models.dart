@@ -130,6 +130,14 @@ class TrayPreferencesModel {
       );
 }
 
+enum TerminalCopyMode {
+  /// Drag/double-click/triple-click highlights text; copy via Ctrl+Shift+C or context menu.
+  manual,
+
+  /// Drag/double-click/triple-click copies selected text to clipboard automatically on release.
+  selectToCopy,
+}
+
 class AppPreferencesModel {
   const AppPreferencesModel({
     this.locale = 'zh-CN',
@@ -143,6 +151,7 @@ class AppPreferencesModel {
     this.terminalTypography = const TerminalTypography(),
     this.panelTypography = const PanelTypography(),
     this.copyOnSelect = false,
+    this.terminalLinkSniffing = true,
     this.sftpShowHidden = false,
     this.sftpSpeedLimitBps = 0,
     this.sftpConcurrency = 4,
@@ -163,6 +172,7 @@ class AppPreferencesModel {
   final TerminalTypography terminalTypography;
   final PanelTypography panelTypography;
   final bool copyOnSelect;
+  final bool terminalLinkSniffing;
   final bool sftpShowHidden;
   final int sftpSpeedLimitBps;
   final int sftpConcurrency;
@@ -170,6 +180,9 @@ class AppPreferencesModel {
   final bool sftpDualPane;
   final Map<String, List<String>> sftpBookmarks;
   final TrayPreferencesModel tray;
+
+  TerminalCopyMode get terminalCopyMode =>
+      copyOnSelect ? TerminalCopyMode.selectToCopy : TerminalCopyMode.manual;
 
   factory AppPreferencesModel.fromJson(Map<String, dynamic>? j) {
     final rawBookmarks = j?['sftpBookmarks'];
@@ -195,6 +208,7 @@ class AppPreferencesModel {
       terminalTypography: TerminalTypography.fromJson(j?['terminalTypography'] as Map<String, dynamic>?),
       panelTypography: PanelTypography.fromJson(j?['panelTypography'] as Map<String, dynamic>?),
       copyOnSelect: j?['copyOnSelect'] as bool? ?? false,
+      terminalLinkSniffing: j?['terminalLinkSniffing'] as bool? ?? true,
       sftpShowHidden: j?['sftpShowHidden'] as bool? ?? false,
       sftpSpeedLimitBps: (j?['sftpSpeedLimitBps'] as num?)?.toInt() ?? 0,
       sftpConcurrency: ((j?['sftpConcurrency'] as num?)?.toInt() ?? 4).clamp(1, 16),
@@ -217,6 +231,7 @@ class AppPreferencesModel {
         'terminalTypography': terminalTypography.toJson(),
         'panelTypography': panelTypography.toJson(),
         'copyOnSelect': copyOnSelect,
+        'terminalLinkSniffing': terminalLinkSniffing,
         'sftpShowHidden': sftpShowHidden,
         'sftpSpeedLimitBps': sftpSpeedLimitBps,
         'sftpConcurrency': sftpConcurrency,
@@ -238,6 +253,8 @@ class AppPreferencesModel {
     TerminalTypography? terminalTypography,
     PanelTypography? panelTypography,
     bool? copyOnSelect,
+    TerminalCopyMode? terminalCopyMode,
+    bool? terminalLinkSniffing,
     bool? sftpShowHidden,
     int? sftpSpeedLimitBps,
     int? sftpConcurrency,
@@ -257,7 +274,10 @@ class AppPreferencesModel {
         terminalGpuRendering: terminalGpuRendering ?? this.terminalGpuRendering,
         terminalTypography: terminalTypography ?? this.terminalTypography,
         panelTypography: panelTypography ?? this.panelTypography,
-        copyOnSelect: copyOnSelect ?? this.copyOnSelect,
+        copyOnSelect: terminalCopyMode != null
+            ? terminalCopyMode == TerminalCopyMode.selectToCopy
+            : (copyOnSelect ?? this.copyOnSelect),
+        terminalLinkSniffing: terminalLinkSniffing ?? this.terminalLinkSniffing,
         sftpShowHidden: sftpShowHidden ?? this.sftpShowHidden,
         sftpSpeedLimitBps: sftpSpeedLimitBps ?? this.sftpSpeedLimitBps,
         sftpConcurrency: sftpConcurrency ?? this.sftpConcurrency,
@@ -618,6 +638,8 @@ class ViewportSnapshot {
   static const int flagSelected = 1 << 8;
   static const int flagSearchMatch = 1 << 9;
   static const int flagSearchActive = 1 << 10;
+  static const int flagWrapLine = 1 << 11;
+  static const int flagHyperlink = 1 << 12;
 
   final Uint8List bytes;
   final ByteData _data;

@@ -1,9 +1,13 @@
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+import 'terminal_link_detector.dart';
 
 bool get isDesktopPlatform =>
     Platform.isWindows || Platform.isLinux || Platform.isMacOS;
@@ -146,6 +150,75 @@ Future<bool> openWithSystemDefaultApp(String filePath) async {
     } else if (Platform.isLinux) {
       await Process.start('xdg-open', [filePath], mode: ProcessStartMode.detached);
       return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+const _androidSystemChannel = MethodChannel('com.graphite.orbit/android_system');
+
+typedef _ShellExecuteWNative = IntPtr Function(
+  IntPtr hwnd,
+  Pointer<Utf16> lpOperation,
+  Pointer<Utf16> lpFile,
+  Pointer<Utf16> lpParameters,
+  Pointer<Utf16> lpDirectory,
+  Int32 nShowCmd,
+);
+typedef _ShellExecuteWDart = int Function(
+  int hwnd,
+  Pointer<Utf16> lpOperation,
+  Pointer<Utf16> lpFile,
+  Pointer<Utf16> lpParameters,
+  Pointer<Utf16> lpDirectory,
+  int nShowCmd,
+);
+
+_ShellExecuteWDart? _shellExecuteWFn;
+
+bool _openUrlWindowsNative(String safeUrl) {
+  final fn = _shellExecuteWFn ??= DynamicLibrary.open('shell32.dll')
+      .lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>('ShellExecuteW');
+  final opPtr = 'open'.toNativeUtf16();
+  final urlPtr = safeUrl.toNativeUtf16();
+  try {
+    // SW_SHOWNORMAL = 1; return value > 32 indicates success per Win32 docs.
+    return fn(0, opPtr, urlPtr, nullptr, nullptr, 1) > 32;
+  } finally {
+    calloc.free(opPtr);
+    calloc.free(urlPtr);
+  }
+}
+
+/// Safely opens an external HTTP/HTTPS/FTP/MAILTO URL in the system browser/handler.
+Future<bool> openExternalUrl(String rawUrl) async {
+  final safeUrl = sanitizeExternalUrl(rawUrl);
+  if (safeUrl == null) return false;
+  try {
+    if (Platform.isWindows) {
+      try {
+        if (_openUrlWindowsNative(safeUrl)) return true;
+      } catch (_) {
+        // Fall back to rundll32 if ShellExecuteW lookup fails.
+      }
+      await Process.start(
+        'rundll32.exe',
+        ['url.dll,FileProtocolHandler', safeUrl],
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } else if (Platform.isMacOS) {
+      await Process.start('open', [safeUrl], mode: ProcessStartMode.detached);
+      return true;
+    } else if (Platform.isLinux) {
+      await Process.start('xdg-open', [safeUrl], mode: ProcessStartMode.detached);
+      return true;
+    } else if (Platform.isAndroid) {
+      final ok = await _androidSystemChannel.invokeMethod<bool>(
+        'openUrl',
+        {'url': safeUrl},
+      );
+      return ok == true;
     }
   } catch (_) {}
   return false;

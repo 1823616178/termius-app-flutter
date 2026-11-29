@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
@@ -38,6 +39,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   late final _searchCtrl = TextEditingController(text: widget.pane.searchPattern);
   bool _virtualCtrl = false;
   bool _virtualAlt = false;
+  bool _touchSelectMode = false;
 
   void _consumeVirtualModifiers() {
     if (!_virtualCtrl && !_virtualAlt) return;
@@ -115,11 +117,18 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   Future<void> _openContextMenu(TapDownDetails details) async {
     final s = widget.controller.strings;
     final pos = details.globalPosition;
+    final link = await _viewportKey.currentState?.resolveLinkAtLocalPosition(details.localPosition);
+    if (!mounted) return;
     final choice = await showMenu<String>(
       context: context,
       popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
       position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
       items: [
+        if (link != null) ...[
+          PopupMenuItem(value: 'openLink', child: Text(s.t('terminal.openLink'))),
+          PopupMenuItem(value: 'copyLink', child: Text(s.t('terminal.copyLink'))),
+          const PopupMenuDivider(),
+        ],
         PopupMenuItem(value: 'copy', child: Text(s.t('terminal.copy'))),
         PopupMenuItem(value: 'paste', child: Text(s.t('terminal.paste'))),
         PopupMenuItem(value: 'selectAll', child: Text(s.t('terminal.selectAll'))),
@@ -131,12 +140,19 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
     );
     if (!mounted || choice == null) return;
     switch (choice) {
-      case 'copy':
-        final txt = await widget.controller.extractSelection(widget.pane.sessionId);
-        if (txt.isNotEmpty) {
-          await Clipboard.setData(ClipboardData(text: txt));
-          widget.controller.showNotice('已复制 ${txt.length} 个字符');
+      case 'openLink':
+        if (link != null) {
+          await widget.controller.openExternalLink(link.url);
         }
+        break;
+      case 'copyLink':
+        if (link != null) {
+          await Clipboard.setData(ClipboardData(text: link.url));
+          widget.controller.showNotice(s.t('terminal.linkCopied'));
+        }
+        break;
+      case 'copy':
+        await _viewportKey.currentState?.copySelection();
         break;
       case 'paste':
         await _viewportKey.currentState?.pasteFromClipboard();
@@ -356,6 +372,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         focused: widget.focused,
                         virtualCtrl: _virtualCtrl,
                         virtualAlt: _virtualAlt,
+                        touchSelectMode: showMobileKeyBar && _touchSelectMode,
                         onConsumeVirtualModifiers: _consumeVirtualModifiers,
                         onRequestFocus: () => widget.controller.focusPane(widget.tab, pane.paneId),
                         onSecondaryTapDown: _openContextMenu,
@@ -569,13 +586,76 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                   ],
                 ),
               ),
+              if (showMobileKeyBar && _touchSelectMode)
+                Container(
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: c.accentPrimarySoft,
+                    border: Border(top: BorderSide(color: c.accentPrimaryRing)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(LucideIcons.textCursorInput, size: 13, color: c.accentPrimary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          widget.controller.preferences.terminalCopyMode ==
+                                  TerminalCopyMode.selectToCopy
+                              ? s.t('terminal.touchSelectAutoHint')
+                              : s.t('terminal.touchSelectManualHint'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: c.textPrimary,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => _viewportKey.currentState?.copySelection(),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 24),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          s.t('terminal.copy'),
+                          style: TextStyle(
+                            color: c.accentPrimaryHover,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => _touchSelectMode = false),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 24),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          s.t('terminal.exitTouchSelect'),
+                          style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (showMobileKeyBar)
                 _MobileExtraKeysBar(
                   ctrlActive: _virtualCtrl,
                   altActive: _virtualAlt,
+                  touchSelectActive: _touchSelectMode,
+                  touchSelectLabel: s.t('terminal.touchSelectMode'),
+                  copyLabel: s.t('terminal.copy'),
+                  pasteLabel: s.t('terminal.paste'),
                   keyboardOpen: _isSoftKeyboardVisible(context),
                   onToggleCtrl: () => setState(() => _virtualCtrl = !_virtualCtrl),
                   onToggleAlt: () => setState(() => _virtualAlt = !_virtualAlt),
+                  onToggleTouchSelect: () => setState(() => _touchSelectMode = !_touchSelectMode),
                   onSend: _sendExtraKey,
                   onArrow: (dir) {
                     final app = _viewportKey.currentState?.isAppCursorMode ?? false;
@@ -588,6 +668,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     };
                     _sendExtraKey(seq);
                   },
+                  onCopy: () => _viewportKey.currentState?.copySelection(),
                   onPaste: () => _viewportKey.currentState?.pasteFromClipboard(),
                   onKeyboardToggle: () {
                     _viewportKey.currentState?.toggleKeyboard();
@@ -614,22 +695,34 @@ class _MobileExtraKeysBar extends StatelessWidget {
   const _MobileExtraKeysBar({
     required this.ctrlActive,
     required this.altActive,
+    required this.touchSelectActive,
+    required this.touchSelectLabel,
+    required this.copyLabel,
+    required this.pasteLabel,
     required this.keyboardOpen,
     required this.onToggleCtrl,
     required this.onToggleAlt,
+    required this.onToggleTouchSelect,
     required this.onSend,
     required this.onArrow,
+    required this.onCopy,
     required this.onPaste,
     required this.onKeyboardToggle,
   });
 
   final bool ctrlActive;
   final bool altActive;
+  final bool touchSelectActive;
+  final String touchSelectLabel;
+  final String copyLabel;
+  final String pasteLabel;
   final bool keyboardOpen;
   final VoidCallback onToggleCtrl;
   final VoidCallback onToggleAlt;
+  final VoidCallback onToggleTouchSelect;
   final ValueChanged<String> onSend;
   final ValueChanged<String> onArrow;
+  final VoidCallback onCopy;
   final VoidCallback onPaste;
   final VoidCallback onKeyboardToggle;
 
@@ -666,20 +759,34 @@ class _MobileExtraKeysBar extends StatelessWidget {
                 _ExtraKeyChip(label: '/', onTap: () => onSend('/')),
                 _ExtraKeyChip(label: '~', onTap: () => onSend('~')),
                 _ExtraKeyChip(label: '-', onTap: () => onSend('-')),
-                _ExtraKeyChip(label: '粘贴', onTap: onPaste),
+                _ExtraKeyChip(label: copyLabel, onTap: onCopy),
+                _ExtraKeyChip(label: pasteLabel, onTap: onPaste),
               ],
             ),
           ),
           Container(width: 1, height: 22, color: c.border),
           Padding(
             padding: const EdgeInsets.only(left: 5, top: 4, bottom: 4),
-            child: Tooltip(
-              message: keyboardOpen ? '收起虚拟键盘' : '打开虚拟键盘',
-              child: _ExtraKeyChip(
-                icon: LucideIcons.keyboard,
-                active: keyboardOpen,
-                onTap: onKeyboardToggle,
-              ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Tooltip(
+                  message: touchSelectLabel,
+                  child: _ExtraKeyChip(
+                    label: touchSelectLabel,
+                    active: touchSelectActive,
+                    onTap: onToggleTouchSelect,
+                  ),
+                ),
+                Tooltip(
+                  message: keyboardOpen ? '收起虚拟键盘' : '打开虚拟键盘',
+                  child: _ExtraKeyChip(
+                    icon: LucideIcons.keyboard,
+                    active: keyboardOpen,
+                    onTap: onKeyboardToggle,
+                  ),
+                ),
+              ],
             ),
           ),
         ],

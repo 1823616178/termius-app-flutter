@@ -1,5 +1,7 @@
 package com.graphite.orbit.graphite_orbit
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -19,6 +21,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val VAULT_CHANNEL = "com.graphite.orbit/android_vault"
         private const val DISPLAY_CHANNEL = "com.graphite.orbit/android_display"
+        private const val SYSTEM_CHANNEL = "com.graphite.orbit/android_system"
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEK_ALIAS = "graphite_orbit_vault_kek_v1"
         private const val WRAPPED_KEY_FILE = "orbit_vault_master.key.enc"
@@ -49,6 +52,40 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SYSTEM_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openUrl" -> {
+                        val url = call.argument<String>("url")
+                        result.success(openExternalUrl(url))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun openExternalUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim() ?: return false
+        if (trimmed.isEmpty() || trimmed.length > 4096) return false
+        val uri = try {
+            Uri.parse(trimmed)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme !in setOf("http", "https", "ftp", "ftps", "mailto")) {
+            return false
+        }
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun getRoundedCornerInsetsDp(): Map<String, Double>? {

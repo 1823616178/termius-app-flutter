@@ -181,6 +181,8 @@ pub struct AppPreferences {
     pub panel_typography: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub terminal_link_sniffing: bool,
     #[serde(default)]
     pub sftp_show_hidden: bool,
     #[serde(default)]
@@ -256,6 +258,7 @@ impl Default for AppPreferences {
             terminal_typography: TerminalTypography::default(),
             panel_typography: Default::default(),
             copy_on_select: false,
+            terminal_link_sniffing: true,
             sftp_show_hidden: false,
             sftp_speed_limit_bps: 0,
             sftp_concurrency: default_sftp_concurrency(),

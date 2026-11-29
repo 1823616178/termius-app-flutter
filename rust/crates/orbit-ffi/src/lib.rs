@@ -1055,6 +1055,48 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             }
             Ok(json!({ "ok": true }))
         }
+        "selectTerminalWord" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let col = payload.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let sess = get_session(core, &sid)?;
+            let mut selected = false;
+            if let Some(vt) = &sess.vt {
+                if let Some(gen) = vt.select_word_at(row, col) {
+                    selected = true;
+                    if vt.is_visible() {
+                        events(CoreEvent::FrameDirty {
+                            session_id: sid,
+                            generation: gen,
+                        });
+                    }
+                }
+            }
+            Ok(json!({ "selected": selected }))
+        }
+        "selectTerminalLine" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let sess = get_session(core, &sid)?;
+            if let Some(vt) = &sess.vt {
+                let gen = vt.select_line_at(row);
+                if vt.is_visible() {
+                    events(CoreEvent::FrameDirty {
+                        session_id: sid,
+                        generation: gen,
+                    });
+                }
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "getTerminalLinkAt" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let col = payload.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let sess = get_session(core, &sid)?;
+            let link = sess.vt.as_ref().and_then(|vt| vt.link_at(row, col));
+            Ok(json!({ "link": link }))
+        }
         "extractSelection" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;

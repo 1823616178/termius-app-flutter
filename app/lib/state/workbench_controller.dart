@@ -11,6 +11,7 @@ import '../bridge/orbit_bridge.dart';
 import '../l10n/strings.dart';
 import '../models/orbit_models.dart';
 import '../utils/platform_file_io.dart';
+import '../utils/terminal_link_detector.dart';
 
 enum OrbitPage { workspace, hosts, sftp, identities, sync, settings }
 
@@ -275,6 +276,12 @@ class WorkbenchController extends ChangeNotifier {
   final Map<String, Timer> _uploadRefreshTimers = {}; // sftpSessionId -> debounce timer
   final Map<String, Completer<SftpTransferModel>> _downloadWaiters = {};
   final List<_ExternalEditWatch> _externalEditWatches = [];
+  final Map<String, Future<void>> _selectionChains = {};
+  final Map<String, (int, int, int, int)> _pendingDragSelections = {};
+  final Set<String> _drainingDragSelections = {};
+
+  /// Optional override for opening external URLs (used in tests).
+  Future<bool> Function(String url)? externalUrlOpener;
   int _sftpSwitchSeq = 0;
   int _sftpRefreshSeq = 0;
 
@@ -1228,6 +1235,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> closePane(WorkspaceTabState tab, TerminalPaneState pane) async {
     final sid = pane.sessionId;
+    _selectionChains.remove(sid);
+    _pendingDragSelections.remove(sid);
+    _drainingDragSelections.remove(sid);
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
     pane.frameTick.dispose();
     _removeTrust(sid);
@@ -1264,6 +1274,9 @@ class WorkbenchController extends ChangeNotifier {
     }
     final sessionIds = tab.panes.map((p) => p.sessionId).toList();
     for (final p in tab.panes) {
+      _selectionChains.remove(p.sessionId);
+      _pendingDragSelections.remove(p.sessionId);
+      _drainingDragSelections.remove(p.sessionId);
       p.frameTick.dispose();
       _removeTrust(p.sessionId);
       if (activeSftpSshSessionId == p.sessionId) {
@@ -1355,8 +1368,39 @@ class WorkbenchController extends ChangeNotifier {
     await bridge.invoke('clearTerminal', {'sessionId': sessionId}).catchError((_) {});
   }
 
-  Future<void> selectAllTerminal(String sessionId) async {
-    await bridge.invoke('selectAllTerminal', {'sessionId': sessionId}).catchError((_) {});
+  Future<void> _enqueueSelectionOp(String sessionId, Future<void> Function() action) {
+    final prev = _selectionChains[sessionId] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then((_) => action());
+    _selectionChains[sessionId] = next;
+    return next;
+  }
+
+  Future<void> selectAllTerminal(String sessionId) {
+    _pendingDragSelections.remove(sessionId);
+    return _enqueueSelectionOp(sessionId, () async {
+      await bridge.invoke('selectAllTerminal', {'sessionId': sessionId}).catchError((_) {});
+    });
+  }
+
+  Future<void> selectTerminalWord(String sessionId, int row, int col) {
+    _pendingDragSelections.remove(sessionId);
+    return _enqueueSelectionOp(sessionId, () async {
+      await bridge.invoke('selectTerminalWord', {
+        'sessionId': sessionId,
+        'row': row,
+        'col': col,
+      }).catchError((_) {});
+    });
+  }
+
+  Future<void> selectTerminalLine(String sessionId, int row) {
+    _pendingDragSelections.remove(sessionId);
+    return _enqueueSelectionOp(sessionId, () async {
+      await bridge.invoke('selectTerminalLine', {
+        'sessionId': sessionId,
+        'row': row,
+      }).catchError((_) {});
+    });
   }
 
   Future<void> setSelection(
@@ -1365,23 +1409,45 @@ class WorkbenchController extends ChangeNotifier {
     int startCol,
     int endRow,
     int endCol,
-  ) async {
-    await bridge.invoke('setTerminalSelection', {
-      'sessionId': sessionId,
-      'startRow': startRow,
-      'startCol': startCol,
-      'endRow': endRow,
-      'endCol': endCol,
-    }).catchError((_) {});
+  ) {
+    _pendingDragSelections[sessionId] = (startRow, startCol, endRow, endCol);
+    if (_drainingDragSelections.contains(sessionId)) {
+      return _selectionChains[sessionId] ?? Future<void>.value();
+    }
+    _drainingDragSelections.add(sessionId);
+    return _enqueueSelectionOp(sessionId, () async {
+      try {
+        while (true) {
+          final next = _pendingDragSelections.remove(sessionId);
+          if (next == null) break;
+          await bridge.invoke('setTerminalSelection', {
+            'sessionId': sessionId,
+            'startRow': next.$1,
+            'startCol': next.$2,
+            'endRow': next.$3,
+            'endCol': next.$4,
+          }).catchError((_) {});
+        }
+      } finally {
+        _drainingDragSelections.remove(sessionId);
+      }
+    });
   }
 
-  Future<void> clearSelection(String sessionId) async {
-    await bridge.invoke('clearTerminalSelection', {'sessionId': sessionId}).catchError((_) {});
+  Future<void> clearSelection(String sessionId) {
+    _pendingDragSelections.remove(sessionId);
+    return _enqueueSelectionOp(sessionId, () async {
+      await bridge.invoke('clearTerminalSelection', {'sessionId': sessionId}).catchError((_) {});
+    });
   }
 
   Future<String> extractSelection(String sessionId) async {
     final pane = _findPaneBySessionId(sessionId);
     if (pane != null && pane.state != 'running' && pane.state != 'exited') return '';
+    final pending = _selectionChains[sessionId];
+    if (pending != null) {
+      await pending.catchError((_) {});
+    }
     try {
       final raw =
           await bridge.invoke('extractSelection', {'sessionId': sessionId}) as Map<String, dynamic>;
@@ -1389,6 +1455,49 @@ class WorkbenchController extends ChangeNotifier {
     } catch (_) {
       return '';
     }
+  }
+
+  Future<TerminalLinkMatch?> getTerminalLinkAt(String sessionId, int row, int col) async {
+    try {
+      final raw = await bridge.invoke('getTerminalLinkAt', {
+        'sessionId': sessionId,
+        'row': row,
+        'col': col,
+      });
+      if (raw is! Map<String, dynamic>) return null;
+      final link = raw['link'];
+      if (link is! Map<String, dynamic>) return null;
+      final url = sanitizeExternalUrl(link['url'] as String? ?? '');
+      if (url == null) return null;
+      final rawSpans = link['spans'] as List<dynamic>? ?? const [];
+      final spans = <TerminalLinkSpan>[
+        for (final item in rawSpans)
+          if (item is Map<String, dynamic>)
+            TerminalLinkSpan(
+              row: (item['row'] as num).toInt(),
+              startCol: (item['startCol'] as num).toInt(),
+              endCol: (item['endCol'] as num).toInt(),
+            ),
+      ];
+      if (spans.isEmpty) return null;
+      return TerminalLinkMatch(url: url, spans: spans, isExplicitHyperlink: true);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> openExternalLink(String rawUrl) async {
+    final safeUrl = sanitizeExternalUrl(rawUrl);
+    if (safeUrl == null) {
+      showNotice(strings.t('terminal.linkOpenFailed'));
+      return false;
+    }
+    final opener = externalUrlOpener ?? openExternalUrl;
+    final ok = await opener(safeUrl);
+    if (!ok) {
+      showNotice(strings.t('terminal.linkOpenFailed'));
+    }
+    return ok;
   }
 
   void setPaneSearchOpen(TerminalPaneState pane, bool open) {

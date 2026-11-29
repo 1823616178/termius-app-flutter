@@ -1,6 +1,7 @@
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/orbit_models.dart';
 import '../models/typography_preferences.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_fonts.dart';
@@ -109,11 +110,38 @@ class SettingsPage extends StatelessWidget {
                         ),
                       ),
                       _RowSetting(
-                        label: '选中终端文字自动复制到剪贴板',
+                        label: s.t('settings.terminalCopyMode'),
+                        description: p.terminalCopyMode == TerminalCopyMode.selectToCopy
+                            ? s.t('settings.terminalCopyModeHint.selectToCopy')
+                            : s.t('settings.terminalCopyModeHint.manual'),
+                        trailing: OrbitDropdown<TerminalCopyMode>(
+                          value: p.terminalCopyMode,
+                          items: [
+                            DropdownMenuItem(
+                              value: TerminalCopyMode.manual,
+                              child: Text(s.t('settings.terminalCopyMode.manual')),
+                            ),
+                            DropdownMenuItem(
+                              value: TerminalCopyMode.selectToCopy,
+                              child: Text(s.t('settings.terminalCopyMode.selectToCopy')),
+                            ),
+                          ],
+                          onChanged: (mode) {
+                            if (mode != null) {
+                              controller.updatePreferences(
+                                controller.preferences.copyWith(terminalCopyMode: mode),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                      _RowSetting(
+                        label: s.t('settings.terminalLinkSniffing'),
+                        description: s.t('settings.terminalLinkSniffingHint'),
                         trailing: Switch(
-                          value: p.copyOnSelect,
+                          value: p.terminalLinkSniffing,
                           onChanged: (v) => controller.updatePreferences(
-                            p.copyWith(copyOnSelect: v),
+                            controller.preferences.copyWith(terminalLinkSniffing: v),
                           ),
                         ),
                       ),

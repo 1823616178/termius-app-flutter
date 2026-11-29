@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data' show Float32List, Int32List, Uint16List;
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
 import '../models/orbit_models.dart';
@@ -13,6 +15,7 @@ import '../state/workbench_controller.dart';
 import '../theme/orbit_fonts.dart' show typographyColor;
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
+import '../utils/terminal_link_detector.dart';
 import 'dialogs.dart';
 import 'orbit_ui.dart';
 import 'terminal_glyph_atlas.dart';
@@ -30,6 +33,7 @@ class TerminalViewport extends StatefulWidget {
     this.onSecondaryTapDown,
     this.virtualCtrl = false,
     this.virtualAlt = false,
+    this.touchSelectMode = false,
     this.onConsumeVirtualModifiers,
   });
 
@@ -40,6 +44,7 @@ class TerminalViewport extends StatefulWidget {
   final GestureTapDownCallback? onSecondaryTapDown;
   final bool virtualCtrl;
   final bool virtualAlt;
+  final bool touchSelectMode;
   final VoidCallback? onConsumeVirtualModifiers;
 
   @override
@@ -48,6 +53,10 @@ class TerminalViewport extends StatefulWidget {
 
 class TerminalViewportState extends State<TerminalViewport> with TextInputClient {
   static const String _imeSentinel = '\u200B';
+  static const TextEditingValue _desktopIdleImeValue = TextEditingValue(
+    text: '',
+    selection: TextSelection.collapsed(offset: 0),
+  );
   static const TextEditingValue _mobileIdleImeValue = TextEditingValue(
     text: _imeSentinel,
     selection: TextSelection.collapsed(offset: 1),
@@ -78,10 +87,32 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   double _cellHeight = 18.0;
   Timer? _resizeDebounce;
 
-  // Drag selection coordinates in viewport space (desktop mouse).
+  // Drag selection coordinates in viewport space (desktop mouse & mobile touch-select).
   int? _selStartRow;
   int? _selStartCol;
+  int? _selLastRow;
+  int? _selLastCol;
   bool _draggingSelection = false;
+  bool _dragSelectionUpdated = false;
+  bool _draggingTouchSelection = false;
+  (int, int)? _pointerDownCell;
+
+  // Multi-click (double-click word / triple-click line) tracking without delaying single clicks.
+  static const int _multiClickWindowMicros = 380000;
+  int _clickCount = 0;
+  int _lastClickMicros = 0;
+  (int, int)? _lastClickCell;
+  bool _multiClickSelectionPending = false;
+  bool _pendingLinkClick = false;
+
+  // Link sniffing & hover preview state.
+  TerminalLinkMatch? _hoveredLink;
+  int _hoveredLinkGen = -1;
+  (int, int)? _hoveredCell;
+  int _linkResolveSeq = 0;
+  bool _linkModifierPressed = false;
+  List<TerminalLinkMatch> _visibleLinks = const [];
+  Timer? _visibleLinksTimer;
 
   // Touch vertical scrollback accumulator (mobile touch).
   bool _touchScrolling = false;
@@ -125,6 +156,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _configureRendering(_resolveDevicePixelRatio());
     widget.pane.frameTick.addListener(_onFrameTick);
     _focusNode.addListener(_onFocusChanged);
+    HardwareKeyboard.instance.addHandler(_onHardwareModifierKey);
     _pullSnapshot();
     if (widget.focused) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -144,7 +176,22 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       widget.pane.frameTick.addListener(_onFrameTick);
       _lastGeneration = 0;
       _keyboardDismissed = false;
+      if (_composingText.isNotEmpty) {
+        _composingText = '';
+      }
+      if (_imeConnection?.attached == true) {
+        _imeConnection!.setEditingState(_idleImeValue);
+      }
+      _clearHoverLinkState();
+      _visibleLinks = const [];
+      _clickCount = 0;
       _pullSnapshot();
+    }
+    if (!widget.controller.preferences.terminalLinkSniffing &&
+        (_hoveredLink != null || _visibleLinks.isNotEmpty)) {
+      _clearHoverLinkState();
+      _visibleLinks = const [];
+      _overlayTick.value++;
     }
     final focusBecameTrue = !oldWidget.focused && widget.focused;
     if ((focusBecameTrue || (paneChanged && widget.focused)) &&
@@ -161,7 +208,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   @override
   void dispose() {
     _resizeDebounce?.cancel();
+    _visibleLinksTimer?.cancel();
     if (_scheduledFrame case final id?) WidgetsBinding.instance.cancelFrameCallbackWithId(id);
+    HardwareKeyboard.instance.removeHandler(_onHardwareModifierKey);
     widget.pane.frameTick.removeListener(_onFrameTick);
     _focusNode.removeListener(_onFocusChanged);
     _closeIme();
@@ -224,6 +273,12 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _lastGeneration = snap.generation;
       _syncImeCaretRect();
       if (!mounted) return;
+      if (_hoveredCell != null && _hoveredLink != null) {
+        _refreshHoverLink(_hoveredCell!.$1, _hoveredCell!.$2);
+      }
+      if (isMobilePlatform && widget.controller.preferences.terminalLinkSniffing) {
+        _scheduleVisibleLinksScan();
+      }
       _overlayTick.value++;
       if (snap.damageBase == 0 || snap.damageBase != previousGeneration || snap.firstChangedRow != snap.endChangedRow) {
         _paintTick.value++;
@@ -249,7 +304,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   bool get _useSentinelIme => isMobilePlatform;
 
   TextEditingValue get _idleImeValue =>
-      _useSentinelIme ? _mobileIdleImeValue : const TextEditingValue();
+      _useSentinelIme ? _mobileIdleImeValue : _desktopIdleImeValue;
 
   bool get _isSoftKeyboardVisible {
     if (!mounted) return false;
@@ -406,6 +461,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     widget.onConsumeVirtualModifiers?.call();
 
     if (ctrl && input.length == 1) {
+      if (input == ' ') return alt ? '\x1b\x00' : '\x00';
       final unit = input.toUpperCase().codeUnitAt(0);
       if (unit >= 65 && unit <= 90) {
         final ctrlByte = String.fromCharCode(unit - 64);
@@ -423,11 +479,16 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   // ---- TextInputClient implementation (IME for Chinese / CJK / mobile keyboards) ----
 
   @override
-  TextEditingValue? get currentTextEditingValue => _composingText.isEmpty
-      ? _idleImeValue
-      : TextEditingValue(
-          text: _useSentinelIme ? '$_imeSentinel$_composingText' : _composingText,
-        );
+  TextEditingValue? get currentTextEditingValue {
+    if (_composingText.isEmpty) return _idleImeValue;
+    final text = _useSentinelIme ? '$_imeSentinel$_composingText' : _composingText;
+    final composingStart = _useSentinelIme ? _imeSentinel.length : 0;
+    return TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+      composing: TextRange(start: composingStart, end: text.length),
+    );
+  }
 
   @override
   AutofillScope? get currentAutofillScope => null;
@@ -474,15 +535,19 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return;
     }
 
-    // Desktop IME committed text.
+    // Desktop IME committed text (including space / punctuation via WM_CHAR or CJK IME).
     final committed = raw;
     if (committed.isNotEmpty) {
+      _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
       if (widget.pane.state == 'running') {
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, committed));
+        final normalized = committed.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
+        unawaited(
+          widget.controller.sendInput(widget.pane.sessionId, normalized, clearSelection: true),
+        );
       }
-      if (_imeConnection?.attached == true) {
-        _imeConnection!.setEditingState(const TextEditingValue());
-      }
+    }
+    if (_imeConnection?.attached == true && (committed.isNotEmpty || value != _desktopIdleImeValue)) {
+      _imeConnection!.setEditingState(_desktopIdleImeValue);
     }
   }
 
@@ -522,6 +587,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _lastImeSize = null;
     _lastImeTransform = null;
     _lastImeCaretRect = null;
+    if (_composingText.isNotEmpty) {
+      _composingText = '';
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -561,11 +630,141 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     await widget.controller.sendInput(sessionId, payload);
   }
 
+  Future<void> copySelection() => _handleCopy();
+
   Future<void> _handleCopy() async {
     final text = await widget.controller.extractSelection(widget.pane.sessionId);
     if (text.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: text));
     widget.controller.showNotice('已复制 ${text.length} 个字符');
+  }
+
+  bool _isLinkOpenModifierPressed() {
+    final hw = HardwareKeyboard.instance;
+    return Platform.isMacOS ? hw.isMetaPressed : hw.isControlPressed;
+  }
+
+  bool _onHardwareModifierKey(KeyEvent event) {
+    final pressed = _isLinkOpenModifierPressed();
+    if (pressed != _linkModifierPressed) {
+      _linkModifierPressed = pressed;
+      if (_hoveredLink != null && mounted) {
+        _overlayTick.value++;
+        setState(() {});
+      }
+    }
+    return false;
+  }
+
+  void _clearHoverLinkState() {
+    _linkResolveSeq++;
+    _hoveredCell = null;
+    _hoveredLinkGen = -1;
+    if (_hoveredLink != null) {
+      _hoveredLink = null;
+      _overlayTick.value++;
+    }
+  }
+
+  void _scheduleVisibleLinksScan() {
+    _visibleLinksTimer?.cancel();
+    _visibleLinksTimer = Timer(const Duration(milliseconds: 140), () {
+      if (!mounted || !widget.controller.preferences.terminalLinkSniffing) return;
+      final snap = _snapshot;
+      if (snap == null) return;
+      final next = detectVisibleLinks(snap);
+      if (next.length != _visibleLinks.length ||
+          (next.isNotEmpty && next.first != _visibleLinks.first)) {
+        _visibleLinks = next;
+        _overlayTick.value++;
+      }
+    });
+  }
+
+  void _refreshHoverLink(int row, int col) {
+    if (!widget.controller.preferences.terminalLinkSniffing) {
+      if (_hoveredLink != null) {
+        _clearHoverLinkState();
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+    final snap = _snapshot;
+    if (snap == null) {
+      if (_hoveredLink != null) {
+        _clearHoverLinkState();
+        if (mounted) setState(() {});
+      }
+      return;
+    }
+    if (_hoveredCell == (row, col) && _hoveredLinkGen == snap.generation) return;
+    _hoveredCell = (row, col);
+    _hoveredLinkGen = snap.generation;
+
+    final modifierNow = _isLinkOpenModifierPressed();
+    if (modifierNow != _linkModifierPressed) {
+      _linkModifierPressed = modifierNow;
+    }
+
+    if (hasExplicitHyperlinkAt(snap, row, col)) {
+      final seq = ++_linkResolveSeq;
+      final sid = widget.pane.sessionId;
+      unawaited(
+        widget.controller.getTerminalLinkAt(sid, row, col).then((resolved) {
+          if (!mounted || seq != _linkResolveSeq) return;
+          if (_hoveredLink != resolved) {
+            _hoveredLink = resolved;
+            _overlayTick.value++;
+            setState(() {});
+          }
+        }),
+      );
+      return;
+    }
+
+    _linkResolveSeq++;
+    final next = detectLinkAt(snap, row, col);
+    if (next != _hoveredLink) {
+      _hoveredLink = next;
+      _overlayTick.value++;
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// Resolves a sniffed plain-text URL or OSC 8 hyperlink at [localPosition].
+  Future<TerminalLinkMatch?> resolveLinkAtLocalPosition(Offset localPosition) async {
+    if (!widget.controller.preferences.terminalLinkSniffing) return null;
+    final snap = _snapshot;
+    if (snap == null) return null;
+    final (row, col) = _posToCell(localPosition);
+    final explicit = hasExplicitHyperlinkAt(snap, row, col);
+    final syncMatch = detectLinkAt(snap, row, col);
+    final touchesEdge = row == 0 || row == snap.rows - 1;
+    if (explicit || (syncMatch != null && touchesEdge)) {
+      final nativeHit = await widget.controller.getTerminalLinkAt(widget.pane.sessionId, row, col);
+      if (nativeHit != null) return nativeHit;
+    }
+    return syncMatch;
+  }
+
+  Future<void> _openLinkAt(Offset localPosition) async {
+    final link = await resolveLinkAtLocalPosition(localPosition);
+    if (link == null || !mounted) return;
+    await widget.controller.openExternalLink(link.url);
+  }
+
+  int _advanceClickCount(int row, int col) {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    final prev = _lastClickCell;
+    final sameSpot = prev != null && prev.$1 == row && (prev.$2 - col).abs() <= 1;
+    if (sameSpot && (now - _lastClickMicros) <= _multiClickWindowMicros) {
+      _clickCount = (_clickCount % 3) + 1;
+    } else {
+      _clickCount = 1;
+    }
+    _lastClickMicros = now;
+    _lastClickCell = (row, col);
+    return _clickCount;
   }
 
   KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
@@ -581,6 +780,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final ctrl = HardwareKeyboard.instance.isControlPressed || widget.virtualCtrl;
     final shift = HardwareKeyboard.instance.isShiftPressed;
     final alt = HardwareKeyboard.instance.isAltPressed || widget.virtualAlt;
+    final meta = HardwareKeyboard.instance.isMetaPressed;
     final key = event.logicalKey;
 
     // Terminal shortcuts
@@ -595,6 +795,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (ctrl && shift && key == LogicalKeyboardKey.keyF) {
       widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
       return KeyEventResult.handled;
+    }
+
+    // Never swallow OS Meta/Win/Cmd chords (e.g. Win+Space IME switch, Cmd+Space Spotlight).
+    if (meta) {
+      return KeyEventResult.ignored;
     }
 
     // Do not send keystrokes to a session that is still connecting or already closed.
@@ -673,6 +878,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     required bool appCursor,
   }) {
     final prefix = alt ? '\x1b' : '';
+    if (key == LogicalKeyboardKey.space) {
+      return ctrl ? '$prefix\x00' : '$prefix ';
+    }
     if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
       return '$prefix\r';
     }
@@ -743,13 +951,28 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final cursor = typography.colorsEnabled
         ? typographyColor(typography.colors['cursor'] ?? TerminalTypography.defaultColors['cursor']!)
         : c.accentPrimary;
+    final linkColor = c.accentPrimary;
+    final showClickableCursor =
+        widget.controller.preferences.terminalLinkSniffing &&
+        _hoveredLink != null &&
+        _linkModifierPressed;
     final viewport = LayoutBuilder(
       builder: (context, constraints) {
         _scheduleResize(constraints.biggest);
-        return Focus(
-          focusNode: _focusNode,
-          onKeyEvent: _onKeyEvent,
-          child: Listener(
+        return Actions(
+          actions: <Type, Action<Intent>>{
+            DoNothingAndStopPropagationTextIntent: DoNothingAction(consumesKey: false),
+          },
+          child: Focus(
+            focusNode: _focusNode,
+            onKeyEvent: _onKeyEvent,
+            child: Listener(
+            onPointerDown: (event) {
+              if (event.kind == PointerDeviceKind.touch ||
+                  (event.buttons & kPrimaryButton) != 0) {
+                _pointerDownCell = _posToCell(event.localPosition);
+              }
+            },
             onPointerSignal: (signal) {
               if (signal is PointerScrollEvent) {
                 final lines = signal.scrollDelta.dy > 0 ? -3 : 3;
@@ -758,24 +981,101 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
             },
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTapDown: isMobilePlatform
-                  ? null
-                  : (_) {
-                      _keyboardDismissed = false;
-                      widget.onRequestFocus();
-                      if (_focusNode.hasFocus) {
-                        _openIme(forceShow: true);
+              onTapDown: (details) {
+                final isTouch = isMobilePlatform || details.kind == PointerDeviceKind.touch;
+                if (isTouch) return;
+                _keyboardDismissed = false;
+                widget.onRequestFocus();
+                if (_focusNode.hasFocus) {
+                  _openIme(forceShow: true);
+                } else {
+                  _focusNode.requestFocus();
+                }
+                final (row, col) = _posToCell(details.localPosition);
+                if (widget.controller.preferences.terminalLinkSniffing &&
+                    _isLinkOpenModifierPressed()) {
+                  final snap = _snapshot;
+                  final hasLink = snap != null &&
+                      (hasExplicitHyperlinkAt(snap, row, col) ||
+                          detectLinkAt(snap, row, col) != null);
+                  if (hasLink) {
+                    _pendingLinkClick = true;
+                    _multiClickSelectionPending = false;
+                    _clickCount = 0;
+                    return;
+                  }
+                }
+                _pendingLinkClick = false;
+                final count = _advanceClickCount(row, col);
+                if (count == 1) {
+                  _multiClickSelectionPending = false;
+                  unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                } else if (count == 2) {
+                  _multiClickSelectionPending = true;
+                  unawaited(widget.controller.selectTerminalWord(widget.pane.sessionId, row, col));
+                } else {
+                  _multiClickSelectionPending = true;
+                  unawaited(widget.controller.selectTerminalLine(widget.pane.sessionId, row));
+                }
+              },
+              onTapUp: (details) {
+                final isTouch = isMobilePlatform || details.kind == PointerDeviceKind.touch;
+                final (row, col) = _posToCell(details.localPosition);
+                if (isTouch) {
+                  if (widget.touchSelectMode) {
+                    final count = _advanceClickCount(row, col);
+                    if (count == 1) {
+                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                    } else {
+                      if (count == 2) {
+                        unawaited(
+                          widget.controller.selectTerminalWord(widget.pane.sessionId, row, col),
+                        );
                       } else {
-                        _focusNode.requestFocus();
+                        unawaited(widget.controller.selectTerminalLine(widget.pane.sessionId, row));
                       }
-                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
-                    },
-              onTap: isMobilePlatform
-                  ? () {
-                      showKeyboard();
-                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                      if (widget.controller.preferences.terminalCopyMode ==
+                          TerminalCopyMode.selectToCopy) {
+                        OrbitMotion.triggerHaptic(OrbitHaptic.light);
+                        unawaited(_handleCopy());
+                      }
                     }
-                  : null,
+                    return;
+                  }
+                  if (widget.controller.preferences.terminalLinkSniffing) {
+                    final snap = _snapshot;
+                    final hasLink = snap != null &&
+                        (hasExplicitHyperlinkAt(snap, row, col) ||
+                            detectLinkAt(snap, row, col) != null);
+                    if (hasLink) {
+                      OrbitMotion.triggerHaptic(OrbitHaptic.selection);
+                      unawaited(_openLinkAt(details.localPosition));
+                      return;
+                    }
+                  }
+                  if (isMobilePlatform) {
+                    showKeyboard();
+                  }
+                  unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                  return;
+                }
+                if (_pendingLinkClick) {
+                  _pendingLinkClick = false;
+                  unawaited(_openLinkAt(details.localPosition));
+                  return;
+                }
+                if (_multiClickSelectionPending) {
+                  _multiClickSelectionPending = false;
+                  if (widget.controller.preferences.terminalCopyMode ==
+                      TerminalCopyMode.selectToCopy) {
+                    unawaited(_handleCopy());
+                  }
+                }
+              },
+              onTapCancel: () {
+                _pendingLinkClick = false;
+                _multiClickSelectionPending = false;
+              },
               onSecondaryTapDown: widget.onSecondaryTapDown,
               onLongPressStart: widget.onSecondaryTapDown == null
                   ? null
@@ -786,19 +1086,40 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                         ),
                       ),
               onPanStart: (details) {
-                if (details.kind == PointerDeviceKind.touch) {
+                _pendingLinkClick = false;
+                _multiClickSelectionPending = false;
+                final isTouch = details.kind == PointerDeviceKind.touch;
+                if (isTouch && !widget.touchSelectMode) {
                   _touchScrolling = true;
                   _touchScrollAccum = 0.0;
                   _draggingSelection = false;
+                  _dragSelectionUpdated = false;
+                  _draggingTouchSelection = false;
                   return;
                 }
                 widget.onRequestFocus();
-                _focusNode.requestFocus();
-                final (r, col) = _posToCell(details.localPosition);
-                _selStartRow = r;
-                _selStartCol = col;
+                if (!isTouch) {
+                  _focusNode.requestFocus();
+                }
+                final (startR, startC) = _pointerDownCell ?? _posToCell(details.localPosition);
+                final (curR, curC) = _posToCell(details.localPosition);
+                _selStartRow = startR;
+                _selStartCol = startC;
+                _selLastRow = curR;
+                _selLastCol = curC;
                 _draggingSelection = true;
+                _dragSelectionUpdated = true;
+                _draggingTouchSelection = isTouch;
                 _touchScrolling = false;
+                unawaited(
+                  widget.controller.setSelection(
+                    widget.pane.sessionId,
+                    startR,
+                    startC,
+                    curR,
+                    curC,
+                  ),
+                );
               },
               onPanUpdate: (details) {
                 if (_touchScrolling) {
@@ -812,6 +1133,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 }
                 if (!_draggingSelection || _selStartRow == null || _selStartCol == null) return;
                 final (r, col) = _posToCell(details.localPosition);
+                if (r == _selLastRow && col == _selLastCol) return;
+                _selLastRow = r;
+                _selLastCol = col;
+                _dragSelectionUpdated = true;
                 unawaited(
                   widget.controller.setSelection(
                     widget.pane.sessionId,
@@ -828,10 +1153,24 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                   _touchScrollAccum = 0.0;
                   return;
                 }
-                if (_draggingSelection && widget.controller.preferences.copyOnSelect) {
+                final shouldCopy = _draggingSelection &&
+                    _dragSelectionUpdated &&
+                    widget.controller.preferences.terminalCopyMode == TerminalCopyMode.selectToCopy;
+                final wasTouch = _draggingTouchSelection;
+                _draggingSelection = false;
+                _dragSelectionUpdated = false;
+                _draggingTouchSelection = false;
+                if (shouldCopy) {
+                  if (wasTouch) OrbitMotion.triggerHaptic(OrbitHaptic.light);
                   unawaited(_handleCopy());
                 }
+              },
+              onPanCancel: () {
+                _touchScrolling = false;
+                _touchScrollAccum = 0.0;
                 _draggingSelection = false;
+                _dragSelectionUpdated = false;
+                _draggingTouchSelection = false;
               },
               child: Container(
                 color: background,
@@ -858,16 +1197,94 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                     ),
                     Positioned.fill(
                       child: RepaintBoundary(
-                        child: CustomPaint(painter: _TerminalOverlayPainter(
-                          repaint: _overlayTick,
-                          getSnapshot: () => _snapshot,
-                          cellWidth: _cellWidth,
-                          cellHeight: _cellHeight,
-                          focused: _focusNode.hasFocus,
-                          cursorColor: cursor,
-                        )),
+                        child: CustomPaint(
+                          painter: _TerminalOverlayPainter(
+                            repaint: _overlayTick,
+                            getSnapshot: () => _snapshot,
+                            getHoveredLink: () => _hoveredLink,
+                            getVisibleLinks: () => _visibleLinks,
+                            isLinkModifierActive: () => _linkModifierPressed,
+                            cellWidth: _cellWidth,
+                            cellHeight: _cellHeight,
+                            focused: _focusNode.hasFocus,
+                            cursorColor: cursor,
+                            linkColor: linkColor,
+                          ),
+                        ),
                       ),
                     ),
+                    // Desktop hover preview pill for sniffed terminal links.
+                    if (_hoveredLink != null && widget.controller.preferences.terminalLinkSniffing)
+                      Positioned(
+                        left: 10,
+                        top: (_snapshot != null &&
+                                _hoveredLink!.spans.any((s) => s.row >= _snapshot!.rows - 2))
+                            ? 8
+                            : null,
+                        bottom: (_snapshot != null &&
+                                _hoveredLink!.spans.any((s) => s.row >= _snapshot!.rows - 2))
+                            ? null
+                            : 8,
+                        child: IgnorePointer(
+                          child: Container(
+                            constraints: BoxConstraints(
+                              maxWidth: (constraints.maxWidth - 20).clamp(160.0, 480.0),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: c.surface1.withValues(alpha: 0.96),
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(
+                                color: _linkModifierPressed ? c.accentPrimary : c.borderControl,
+                              ),
+                              boxShadow: const [
+                                BoxShadow(
+                                  color: Colors.black54,
+                                  blurRadius: 10,
+                                  offset: Offset(0, 3),
+                                ),
+                              ],
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  LucideIcons.externalLink,
+                                  size: 12,
+                                  color: _linkModifierPressed ? c.accentPrimary : c.textSecondary,
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    _hoveredLink!.url,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: c.textPrimary,
+                                      fontSize: 11.5,
+                                      fontFamily: 'JetBrains Mono',
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  widget.controller.strings.t(
+                                    Platform.isMacOS
+                                        ? 'terminal.linkHintMac'
+                                        : 'terminal.linkHintDesktop',
+                                  ),
+                                  style: TextStyle(
+                                    color: _linkModifierPressed ? c.accentPrimary : c.textMuted,
+                                    fontSize: 10.5,
+                                    fontWeight:
+                                        _linkModifierPressed ? FontWeight.w600 : FontWeight.w400,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
                     // Inline IME composing preview anchored right on the terminal cursor.
                     if (_composingText.isNotEmpty && _snapshot != null)
                       Positioned(
@@ -895,10 +1312,27 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
               ),
             ),
           ),
+        ),
         );
       },
     );
-    return MouseRegion(cursor: SystemMouseCursors.text, child: viewport);
+    return SelectionContainer.disabled(
+      child: MouseRegion(
+        cursor: showClickableCursor ? SystemMouseCursors.click : SystemMouseCursors.text,
+        onHover: (event) {
+          if (!widget.controller.preferences.terminalLinkSniffing) return;
+          final (row, col) = _posToCell(event.localPosition);
+          _refreshHoverLink(row, col);
+        },
+        onExit: (_) {
+          if (_hoveredLink != null || _hoveredCell != null) {
+            _clearHoverLinkState();
+            if (mounted) setState(() {});
+          }
+        },
+        child: viewport,
+      ),
+    );
   }
 }
 
@@ -1356,15 +1790,28 @@ class _TerminalCanvasPainter extends CustomPainter {
 }
 
 class _TerminalOverlayPainter extends CustomPainter {
-  _TerminalOverlayPainter({required Listenable repaint, required this.getSnapshot,
-    required this.cellWidth, required this.cellHeight, required this.focused, required this.cursorColor})
-      : super(repaint: repaint);
+  _TerminalOverlayPainter({
+    required Listenable repaint,
+    required this.getSnapshot,
+    required this.getHoveredLink,
+    required this.getVisibleLinks,
+    required this.isLinkModifierActive,
+    required this.cellWidth,
+    required this.cellHeight,
+    required this.focused,
+    required this.cursorColor,
+    required this.linkColor,
+  }) : super(repaint: repaint);
 
   final ViewportSnapshot? Function() getSnapshot;
+  final TerminalLinkMatch? Function() getHoveredLink;
+  final List<TerminalLinkMatch> Function() getVisibleLinks;
+  final bool Function() isLinkModifierActive;
   final double cellWidth;
   final double cellHeight;
   final bool focused;
   final Color cursorColor;
+  final Color linkColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1374,6 +1821,44 @@ class _TerminalOverlayPainter extends CustomPainter {
     final cols = snap.cols;
     const padX = _TerminalCanvasPainter._padX;
     const padY = _TerminalCanvasPainter._padY;
+
+    // Pass 2.5: Subtle underlines for visible links on mobile + active hover link highlight on desktop.
+    final visibleLinks = getVisibleLinks();
+    if (visibleLinks.isNotEmpty) {
+      final subtleLine = Paint()
+        ..color = linkColor.withValues(alpha: 0.42)
+        ..strokeWidth = 1.0;
+      for (final link in visibleLinks) {
+        for (final span in link.spans) {
+          if (span.row < 0 || span.row >= rows) continue;
+          final x0 = padX + span.startCol * cellWidth;
+          final x1 = padX + (span.endCol + 1) * cellWidth;
+          final y = padY + (span.row + 1) * cellHeight - 1.5;
+          canvas.drawLine(Offset(x0, y), Offset(x1, y), subtleLine);
+        }
+      }
+    }
+
+    final hoveredLink = getHoveredLink();
+    if (hoveredLink != null) {
+      final armed = isLinkModifierActive();
+      final underlinePaint = Paint()
+        ..color = linkColor.withValues(alpha: armed ? 0.98 : 0.72)
+        ..strokeWidth = armed ? 1.6 : 1.2;
+      final fillPaint = armed ? (Paint()..color = linkColor.withValues(alpha: 0.14)) : null;
+      for (final span in hoveredLink.spans) {
+        if (span.row < 0 || span.row >= rows) continue;
+        final x0 = padX + span.startCol * cellWidth;
+        final x1 = padX + (span.endCol + 1) * cellWidth;
+        final top = padY + span.row * cellHeight;
+        if (fillPaint != null) {
+          canvas.drawRect(Rect.fromLTRB(x0, top, x1, top + cellHeight), fillPaint);
+        }
+        final y = top + cellHeight - 1.5;
+        canvas.drawLine(Offset(x0, y), Offset(x1, y), underlinePaint);
+      }
+    }
+
     // Pass 3: Cursor rendering (solid block/beam/underline when focused, hollow outline when unfocused).
     if (snap.cursorVisible &&
         snap.cursorRow >= 0 &&
@@ -1420,6 +1905,9 @@ class _TerminalOverlayPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _TerminalOverlayPainter oldDelegate) =>
-      oldDelegate.cellWidth != cellWidth || oldDelegate.cellHeight != cellHeight ||
-      oldDelegate.focused != focused || oldDelegate.cursorColor != cursorColor;
+      oldDelegate.cellWidth != cellWidth ||
+      oldDelegate.cellHeight != cellHeight ||
+      oldDelegate.focused != focused ||
+      oldDelegate.cursorColor != cursorColor ||
+      oldDelegate.linkColor != linkColor;
 }
