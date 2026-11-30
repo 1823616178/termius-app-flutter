@@ -314,4 +314,499 @@ void main() {
     await tester.pump();
     expect(env.bridge.sentInputs, [' ']);
   });
+
+  testWidgets('Windows Pinyin IME composition does not leak or duplicate uncommitted English letters', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    final vpKey = GlobalKey<TerminalViewportState>();
+
+    // Faithful mirror of Flutter Windows engine's TextInputModel + TextInputPlugin
+    // (shell/platform/common/text_input_model.cc & shell/platform/windows/text_input_plugin.cc).
+    final winIme = _FakeWindowsTextInputPlugin();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.textInput,
+      winIme.handleMethodCall,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.textInput,
+        null,
+      );
+      tester.testTextInput.register();
+      env.ctrl.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: SizedBox(
+            width: 500,
+            height: 260,
+            child: TerminalViewport(
+              key: vpKey,
+              controller: env.ctrl,
+              pane: env.pane,
+              focused: true,
+              onRequestFocus: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byType(TerminalViewport), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+
+    final setEditingCountBeforeCompose = winIme.setEditingStateCalls;
+
+    // 1. WM_IME_STARTCOMPOSITION -> ComposeBeginHook sends collapsed composing (0..0).
+    // Previously, TerminalViewport called setEditingState(_desktopIdleImeValue) here,
+    // flipping TextInputModel.composing_ back to false so every subsequent keystroke
+    // sent doubled raw Pinyin ("nn", "nini", "ni'hni'h", ...) before confirmation.
+    winIme.composeBegin(vpKey.currentState!);
+    await tester.pump();
+    expect(winIme.composing, isTrue);
+    expect(winIme.setEditingStateCalls, setEditingCountBeforeCompose);
+    expect(env.bridge.sentInputs, isEmpty);
+
+    // 2. Typing "nihao" before pressing Space/Enter to confirm.
+    for (final preedit in ['n', 'ni', "ni'h", "ni'ha", "ni'hao"]) {
+      winIme.composeChange(vpKey.currentState!, preedit, preedit.length);
+      await tester.pump();
+      expect(winIme.composing, isTrue);
+      expect(env.bridge.sentInputs, isEmpty, reason: 'Preedit "$preedit" must not be sent');
+    }
+    expect(find.text("ni'hao"), findsOneWidget);
+
+    // Clicking the terminal or receiving Enter action mid-composition must not break or leak input.
+    await tester.tap(find.byType(TerminalViewport), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(winIme.composing, isTrue);
+    vpKey.currentState!.performAction(TextInputAction.newline);
+    await tester.pump();
+    expect(env.bridge.sentInputs, isEmpty);
+
+    // 3. User confirms candidate "你好" -> GCS_RESULTSTR + WM_IME_ENDCOMPOSITION.
+    winIme.composeChange(vpKey.currentState!, '你好', 2);
+    winIme.composeCommit();
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好']);
+    expect(find.text("ni'hao"), findsNothing);
+
+    // 4. Immediately start typing a second word "世界" without waiting for idle reset.
+    winIme.composeBegin(vpKey.currentState!);
+    await tester.pump();
+    for (final preedit in ['s', 'sh', 'shi', "shi'j", "shi'ji", "shi'jie"]) {
+      winIme.composeChange(vpKey.currentState!, preedit, preedit.length);
+      await tester.pump();
+      expect(env.bridge.sentInputs, ['你好'], reason: 'Second preedit "$preedit" must not leak');
+    }
+    // Inline preview must show only the active composing segment, not previously committed text.
+    expect(find.text("shi'jie"), findsOneWidget);
+    expect(find.text("你好shi'jie"), findsNothing);
+
+    winIme.composeChange(vpKey.currentState!, '世界', 2);
+    winIme.composeCommit();
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界']);
+
+    // 5. Partial selection (GCS_RESULTSTR + GCS_COMPSTR), then Esc cancels remaining preedit.
+    winIme.composeBegin(vpKey.currentState!);
+    winIme.composeChange(vpKey.currentState!, "ni'hao'shi'jie", 14);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界']);
+
+    // Select first segment "你好" while "shi'jie" remains composing.
+    winIme.composeChange(vpKey.currentState!, '你好', 2);
+    winIme.composeCommit();
+    winIme.composeChange(vpKey.currentState!, "shi'jie", 7);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界', '你好']);
+    expect(find.text("shi'jie"), findsOneWidget);
+
+    // Press Esc to cancel "shi'jie".
+    winIme.composeChange(vpKey.currentState!, '', 0);
+    winIme.composeCommit();
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界', '你好']);
+    expect(find.text("shi'jie"), findsNothing);
+
+    // 6. Direct non-composing IME text (e.g. Chinese punctuation via WM_CHAR) & Space still work.
+    winIme.textHook(vpKey.currentState!, '，');
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界', '你好', '，']);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界', '你好', '，', ' ']);
+
+    // 7. Canceling on the very first Pinyin letter via Backspace -> empty compose -> end.
+    winIme.composeBegin(vpKey.currentState!);
+    winIme.composeChange(vpKey.currentState!, 'n', 1);
+    await tester.pump();
+    winIme.composeChange(vpKey.currentState!, '', 0);
+    await tester.pump();
+    expect(winIme.composing, isTrue);
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['你好', '世界', '你好', '，', ' ']);
+
+    // 8. Long sessions (>= 256 chars) compact the platform buffer only after idle,
+    // and subsequent Pinyin composition still works cleanly.
+    final longChunk = '测试' * 130; // 260 chars
+    winIme.composeBegin(vpKey.currentState!);
+    winIme.composeChange(vpKey.currentState!, longChunk, longChunk.length);
+    winIme.composeCommit();
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs.last, longChunk);
+    final resetCallsBeforeIdle = winIme.setEditingStateCalls;
+
+    await tester.pump(const Duration(seconds: 2, milliseconds: 100));
+    expect(winIme.setEditingStateCalls, resetCallsBeforeIdle + 1);
+    expect(winIme.composing, isFalse);
+
+    winIme.composeBegin(vpKey.currentState!);
+    winIme.composeChange(vpKey.currentState!, 'ke', 2);
+    winIme.composeChange(vpKey.currentState!, 'ke\'yi', 5);
+    await tester.pump();
+    expect(env.bridge.sentInputs.last, longChunk);
+
+    winIme.composeChange(vpKey.currentState!, '可以', 2);
+    winIme.composeCommit();
+    winIme.composeEnd(vpKey.currentState!);
+    await tester.pump();
+    expect(env.bridge.sentInputs.last, '可以');
+  });
+
+  testWidgets('TerminalViewport encodes modified special keys, Ctrl/Alt/AltGr, and lets global shortcuts bubble', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    var sftpToggleCount = 0;
+    var tabCycleCount = 0;
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyE, control: true, shift: true): () {
+              sftpToggleCount++;
+            },
+            const SingleActivator(LogicalKeyboardKey.tab, control: true): () {
+              tabCycleCount++;
+            },
+          },
+          child: Scaffold(
+            body: SizedBox(
+              width: 500,
+              height: 260,
+              child: TerminalViewport(
+                controller: env.ctrl,
+                pane: env.pane,
+                focused: true,
+                onRequestFocus: () {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byType(TerminalViewport));
+    await tester.pump();
+
+    // 1. Modified arrows, Backspace, Delete, Home, End, F-keys (xterm CSI modifier format).
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.backspace);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.backspace);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.delete);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.delete);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.home);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.home);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.f5);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.f5);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.backspace);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.backspace);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.f1);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.f1);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+
+    expect(env.bridge.sentInputs, [
+      '\x1b[1;5D',
+      '\x1b[1;5C',
+      '\x08',
+      '\x1b[3;5~',
+      '\x1b[1;5H',
+      '\x1b[15;5~',
+      '\x1b[1;3D',
+      '\x1b\x7f',
+      '\x1b[1;2A',
+      '\x1b[1;2P',
+    ]);
+    env.bridge.sentInputs.clear();
+
+    // 2. Extended Ctrl bytes (Ctrl+2/6/-//), Ctrl+Alt+A, AltGr printable char, Alt+B fallback.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.digit2);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.digit2);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.digit6);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.digit6);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.minus);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.minus);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    // Simulate Windows AltGr+Q (CtrlLeft + AltRight) producing '@'.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altRight);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyQ, character: '@');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyQ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altRight);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+
+    // Alt+B when platform omits event.character (e.g. Linux GTK / Windows WM_SYSKEYDOWN).
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyB);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyB);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.pump();
+
+    expect(env.bridge.sentInputs, [
+      '\x00',
+      '\x1e',
+      '\x1f',
+      '\x1f',
+      '\x1b\x01',
+      '@',
+      '\x1bb',
+    ]);
+    env.bridge.sentInputs.clear();
+
+    // 3. Global shortcuts Ctrl+Shift+E and Ctrl+Tab must bubble instead of being sent to PTY.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyE);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyE);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+
+    expect(sftpToggleCount, 1);
+    expect(tabCycleCount, 1);
+    expect(env.bridge.sentInputs, isEmpty);
+  });
+
+  testWidgets('TerminalViewport normalizes CRLF and sanitizes bracketed paste markers on paste', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    // Enable bracketed paste mode in snapshot header (offset 26, bit 1).
+    final bytes = Uint8List(ViewportSnapshot.headerBytes + 48 * 10 * ViewportSnapshot.cellBytes);
+    final bd = ByteData.sublistView(bytes);
+    bd.setUint64(0, 2, Endian.little);
+    bd.setUint16(8, 48, Endian.little);
+    bd.setUint16(10, 10, Endian.little);
+    bd.setUint32(12, 0, Endian.little);
+    bd.setUint32(16, 10, Endian.little);
+    bd.setUint8(25, 1);
+    bd.setUint16(26, ViewportSnapshot.modeBracketedPaste, Endian.little);
+    bd.setUint32(28, 48 * 10, Endian.little);
+    env.bridge.snapshot = ViewportSnapshot(bytes);
+
+    final vpKey = GlobalKey<TerminalViewportState>();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.getData') {
+          return <String, dynamic>{
+            'text': 'echo hello\r\n\x1b[201~evil\nworld',
+          };
+        }
+        return null;
+      },
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+      env.ctrl.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: SizedBox(
+            width: 500,
+            height: 260,
+            child: TerminalViewport(
+              key: vpKey,
+              controller: env.ctrl,
+              pane: env.pane,
+              focused: true,
+              onRequestFocus: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final pasteFuture = vpKey.currentState!.pasteFromClipboard();
+    await tester.pumpAndSettle();
+    // Confirm the MultilinePasteDialog.
+    await tester.tap(find.text('确认粘贴'));
+    await tester.pumpAndSettle();
+    await pasteFuture;
+
+    expect(env.bridge.sentInputs, ['\x1b[200~echo hello\revil\rworld\x1b[201~']);
+  });
+}
+
+/// Mirrors Flutter Windows engine's `TextInputModel` + `TextInputPlugin` state machine
+/// so tests catch any `setEditingState` call that resets `composing_ = false` mid-IME.
+class _FakeWindowsTextInputPlugin {
+  String _text = '';
+  int _selStart = 0;
+  int _selEnd = 0;
+  int _compStart = 0;
+  int _compEnd = 0;
+  bool composing = false;
+  int setEditingStateCalls = 0;
+
+  Future<dynamic> handleMethodCall(MethodCall call) async {
+    if (call.method == 'TextInput.setEditingState') {
+      setEditingStateCalls++;
+      final args = Map<String, dynamic>.from(call.arguments as Map);
+      final text = args['text'] as String;
+      var selBase = args['selectionBase'] as int;
+      var selExtent = args['selectionExtent'] as int;
+      if (selBase == -1 && selExtent == -1) {
+        selBase = selExtent = 0;
+      }
+      var compBase = args['composingBase'] as int;
+      var compExtent = args['composingExtent'] as int;
+      if (compBase == -1 && compExtent == -1) {
+        compBase = compExtent = 0;
+      }
+      // Mirrors TextInputModel::SetText (text_input_model.cc:33-48).
+      _text = text;
+      _selStart = selBase <= selExtent ? selBase : selExtent;
+      _selEnd = selBase <= selExtent ? selExtent : selBase;
+      _compStart = compBase <= compExtent ? compBase : compExtent;
+      _compEnd = compBase <= compExtent ? compExtent : compBase;
+      composing = _compStart != _compEnd;
+    } else if (call.method == 'TextInput.setClient') {
+      _text = '';
+      _selStart = _selEnd = 0;
+      _compStart = _compEnd = 0;
+      composing = false;
+    }
+    return null;
+  }
+
+  TextEditingValue _snapshotValue() {
+    return TextEditingValue(
+      text: _text,
+      selection: TextSelection(baseOffset: _selStart, extentOffset: _selEnd),
+      composing: composing ? TextRange(start: _compStart, end: _compEnd) : TextRange.empty,
+    );
+  }
+
+  void _addText(String text) {
+    if (_selStart != _selEnd) {
+      _text = _text.replaceRange(_selStart, _selEnd, '');
+      _selEnd = _selStart;
+      if (composing) {
+        _compStart = _selStart;
+        _compEnd = _selStart;
+      }
+    }
+    if (composing) {
+      _text = _text.replaceRange(_compStart, _compEnd, '');
+      _selStart = _selEnd = _compStart;
+      _compEnd = _compStart + text.length;
+    }
+    final pos = _selStart;
+    _text = _text.replaceRange(pos, pos, text);
+    _selStart = _selEnd = pos + text.length;
+  }
+
+  void _updateComposingText(String text, int cursorPos) {
+    _selStart = _selStart.clamp(0, _text.length);
+    _selEnd = _selEnd.clamp(0, _text.length);
+    _compStart = _compStart.clamp(0, _text.length);
+    _compEnd = _compEnd.clamp(0, _text.length);
+    if (text.isEmpty && _compStart == _compEnd) return;
+    final delStart = _compStart == _compEnd ? _selStart : _compStart;
+    final delEnd = _compStart == _compEnd ? _selEnd : _compEnd;
+    _text = _text.replaceRange(delStart, delEnd, text);
+    _compEnd = _compStart + text.length;
+    final clampedCursor = cursorPos.clamp(0, text.length);
+    _selStart = _selEnd = _compStart + clampedCursor;
+  }
+
+  void composeBegin(TerminalViewportState client) {
+    composing = true;
+    _compStart = _compEnd = _selStart;
+    client.updateEditingValue(_snapshotValue());
+  }
+
+  void composeChange(TerminalViewportState client, String text, int cursorPos) {
+    _addText(text);
+    _updateComposingText(text, cursorPos);
+    client.updateEditingValue(_snapshotValue());
+  }
+
+  void composeCommit() {
+    if (_compStart == _compEnd) return;
+    _compStart = _compEnd;
+    _selStart = _selEnd = _compEnd;
+  }
+
+  void composeEnd(TerminalViewportState client) {
+    composeCommit();
+    composing = false;
+    _compStart = _compEnd = 0;
+    client.updateEditingValue(_snapshotValue());
+  }
+
+  void textHook(TerminalViewportState client, String text) {
+    _addText(text);
+    client.updateEditingValue(_snapshotValue());
+  }
 }

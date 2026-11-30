@@ -61,10 +61,15 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     text: _imeSentinel,
     selection: TextSelection.collapsed(offset: 1),
   );
+  static const Duration _desktopImeResetDelay = Duration(milliseconds: 2000);
+  static const int _desktopImeResetThreshold = 256;
 
   final FocusNode _focusNode = FocusNode();
   TextInputConnection? _imeConnection;
   String _composingText = '';
+  String _desktopImeBuffer = '';
+  bool _imeComposing = false;
+  Timer? _desktopImeResetTimer;
   bool _keyboardDismissed = false;
 
   ViewportSnapshot? _snapshot;
@@ -176,6 +181,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       widget.pane.frameTick.addListener(_onFrameTick);
       _lastGeneration = 0;
       _keyboardDismissed = false;
+      _desktopImeResetTimer?.cancel();
+      _desktopImeResetTimer = null;
+      _imeComposing = false;
+      _desktopImeBuffer = '';
       if (_composingText.isNotEmpty) {
         _composingText = '';
       }
@@ -209,6 +218,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   void dispose() {
     _resizeDebounce?.cancel();
     _visibleLinksTimer?.cancel();
+    _desktopImeResetTimer?.cancel();
     if (_scheduledFrame case final id?) WidgetsBinding.instance.cancelFrameCallbackWithId(id);
     HardwareKeyboard.instance.removeHandler(_onHardwareModifierKey);
     widget.pane.frameTick.removeListener(_onFrameTick);
@@ -348,8 +358,14 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   void sendDirectInput(String raw) {
     if (widget.pane.state != 'running' || raw.isEmpty) return;
     _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
-    if (_composingText.isNotEmpty) {
-      setState(() => _composingText = '');
+    if (_imeComposing || _composingText.isNotEmpty) {
+      _desktopImeResetTimer?.cancel();
+      _desktopImeResetTimer = null;
+      _imeComposing = false;
+      _desktopImeBuffer = '';
+      if (_composingText.isNotEmpty) {
+        setState(() => _composingText = '');
+      }
       if (_imeConnection?.attached == true) {
         _imeConnection!.setEditingState(_idleImeValue);
       }
@@ -368,7 +384,12 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
           _imeConnection!.close();
           _imeConnection = null;
         } else {
-          _imeConnection!.setEditingState(currentTextEditingValue ?? _idleImeValue);
+          // On desktop, avoid calling setEditingState on an already-attached
+          // connection: doing so during or around Windows IME composition can
+          // clear TextInputModel::composing_ and cause preedit duplication.
+          if (_useSentinelIme) {
+            _imeConnection!.setEditingState(currentTextEditingValue ?? _idleImeValue);
+          }
           _syncImeCaretRect();
           _imeConnection!.show();
           return;
@@ -379,6 +400,13 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     }
     final viewId = View.maybeOf(context)?.viewId;
     if (viewId == null) return;
+    _desktopImeResetTimer?.cancel();
+    _desktopImeResetTimer = null;
+    _imeComposing = false;
+    _desktopImeBuffer = '';
+    if (_composingText.isNotEmpty) {
+      _composingText = '';
+    }
     _imeConnection = TextInput.attach(
       this,
       TextInputConfiguration(
@@ -399,6 +427,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   void _closeIme({bool hidePlatformKeyboard = false}) {
+    _desktopImeResetTimer?.cancel();
+    _desktopImeResetTimer = null;
     final conn = _imeConnection;
     _imeConnection = null;
     _lastImeSize = null;
@@ -410,6 +440,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (hidePlatformKeyboard) {
       unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide').catchError((_) {}));
     }
+    _imeComposing = false;
+    _desktopImeBuffer = '';
     if (_composingText.isNotEmpty) {
       _composingText = '';
     }
@@ -431,7 +463,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     // While remote output floods the screen and the user is neither composing nor typing,
     // throttle Win32/Android IME caret IPC to ~15Hz instead of 120Hz.
     final nowMicros = DateTime.now().microsecondsSinceEpoch;
-    final activelyTyping = _composingText.isNotEmpty || (nowMicros - _lastUserInputMicros) < 250000;
+    final activelyTyping =
+        _imeComposing || _composingText.isNotEmpty || (nowMicros - _lastUserInputMicros) < 250000;
     if (!forceTransform && !activelyTyping && _lastImeCaretRect != null && (nowMicros - _lastImeSyncMicros) < 66000) {
       return;
     }
@@ -447,6 +480,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
     }
     if (caretRect != _lastImeCaretRect) {
+      conn.setComposingRect(caretRect);
       conn.setCaretRect(caretRect);
       _lastImeCaretRect = caretRect;
       _lastImeSyncMicros = nowMicros;
@@ -478,15 +512,84 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   // ---- TextInputClient implementation (IME for Chinese / CJK / mobile keyboards) ----
 
+  String _consumeDesktopCommittedText(String currentCommitted) {
+    final prev = _desktopImeBuffer;
+    if (currentCommitted.isEmpty) {
+      _desktopImeBuffer = '';
+      return '';
+    }
+    if (currentCommitted == prev) {
+      return '';
+    }
+    if (currentCommitted.startsWith(prev)) {
+      final delta = currentCommitted.substring(prev.length);
+      _desktopImeBuffer = currentCommitted;
+      return delta;
+    }
+    if (prev.startsWith(currentCommitted)) {
+      _desktopImeBuffer = currentCommitted;
+      return '';
+    }
+    var common = 0;
+    final minLen = prev.length < currentCommitted.length ? prev.length : currentCommitted.length;
+    while (common < minLen && prev.codeUnitAt(common) == currentCommitted.codeUnitAt(common)) {
+      common++;
+    }
+    final delta = currentCommitted.substring(common);
+    _desktopImeBuffer = currentCommitted;
+    return delta;
+  }
+
+  void _sendDesktopCommittedText(String committed) {
+    if (committed.isEmpty) return;
+    _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
+    if (widget.pane.state == 'running') {
+      final normalized = committed.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
+      final payload = _applyVirtualModifiers(normalized);
+      unawaited(
+        widget.controller.sendInput(widget.pane.sessionId, payload, clearSelection: true),
+      );
+    }
+  }
+
+  void _scheduleDesktopImeResetIfNeeded() {
+    if (_useSentinelIme || _imeComposing || _composingText.isNotEmpty) return;
+    if (_desktopImeBuffer.length < _desktopImeResetThreshold) return;
+    _desktopImeResetTimer?.cancel();
+    _desktopImeResetTimer = Timer(_desktopImeResetDelay, () {
+      _desktopImeResetTimer = null;
+      if (!mounted ||
+          _useSentinelIme ||
+          _imeComposing ||
+          _composingText.isNotEmpty ||
+          _desktopImeBuffer.isEmpty ||
+          _imeConnection?.attached != true) {
+        return;
+      }
+      _desktopImeBuffer = '';
+      _imeConnection!.setEditingState(_desktopIdleImeValue);
+    });
+  }
+
   @override
   TextEditingValue? get currentTextEditingValue {
-    if (_composingText.isEmpty) return _idleImeValue;
-    final text = _useSentinelIme ? '$_imeSentinel$_composingText' : _composingText;
-    final composingStart = _useSentinelIme ? _imeSentinel.length : 0;
+    if (_useSentinelIme) {
+      if (_composingText.isEmpty) return _mobileIdleImeValue;
+      final text = '$_imeSentinel$_composingText';
+      return TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+        composing: TextRange(start: _imeSentinel.length, end: text.length),
+      );
+    }
+    final text = '$_desktopImeBuffer$_composingText';
+    final composing = _imeComposing
+        ? TextRange(start: _desktopImeBuffer.length, end: text.length)
+        : TextRange.empty;
     return TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
-      composing: TextRange(start: composingStart, end: text.length),
+      composing: composing,
     );
   }
 
@@ -496,20 +599,30 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   @override
   void updateEditingValue(TextEditingValue value) {
     final raw = value.text;
-    if (value.composing.isValid && !value.composing.isCollapsed) {
-      final preview = _useSentinelIme ? raw.replaceAll(_imeSentinel, '') : raw;
-      if (_composingText != preview) {
-        setState(() => _composingText = preview);
-      }
-      return;
-    }
-
-    final hadComposing = _composingText.isNotEmpty;
-    if (hadComposing) {
-      setState(() => _composingText = '');
-    }
 
     if (_useSentinelIme) {
+      if (value.composing.isValid && !value.composing.isCollapsed) {
+        _imeComposing = true;
+        final preview = raw.replaceAll(_imeSentinel, '');
+        if (_composingText != preview) {
+          setState(() => _composingText = preview);
+        }
+        return;
+      }
+      if (value.composing.isValid && value.composing.isCollapsed && raw == _imeSentinel) {
+        _imeComposing = true;
+        if (_composingText.isNotEmpty) {
+          setState(() => _composingText = '');
+        }
+        return;
+      }
+
+      final hadComposing = _composingText.isNotEmpty || _imeComposing;
+      _imeComposing = false;
+      if (_composingText.isNotEmpty) {
+        setState(() => _composingText = '');
+      }
+
       if (raw.isEmpty) {
         // Mobile soft keyboard Backspace deleted the sentinel character.
         if (!hadComposing) {
@@ -535,19 +648,53 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return;
     }
 
-    // Desktop IME committed text (including space / punctuation via WM_CHAR or CJK IME).
-    final committed = raw;
-    if (committed.isNotEmpty) {
-      _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
-      if (widget.pane.state == 'running') {
-        final normalized = committed.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
-        unawaited(
-          widget.controller.sendInput(widget.pane.sessionId, normalized, clearSelection: true),
-        );
+    // Desktop IME (Windows / macOS / Linux):
+    // Keep the platform's TextInputModel composing session intact whenever
+    // `value.composing.isValid` — including collapsed composing ranges such as
+    // Windows `WM_IME_STARTCOMPOSITION` (`ComposeBeginHook` -> `TextRange(n, n)`).
+    // Calling `setEditingState(_desktopIdleImeValue)` here (or immediately after a
+    // commit while the next composition starts) resets `TextInputModel::composing_`
+    // to `false` in Flutter's desktop embedder, causing `ComposeChangeHook` to
+    // duplicate uncommitted Pinyin and emit it with an invalid composing range.
+    _desktopImeResetTimer?.cancel();
+    _desktopImeResetTimer = null;
+
+    if (value.composing.isValid) {
+      final rawStart = value.composing.start.clamp(0, raw.length);
+      final rawEnd = value.composing.end.clamp(0, raw.length);
+      final compStart = rawStart <= rawEnd ? rawStart : rawEnd;
+      final compEnd = rawStart <= rawEnd ? rawEnd : rawStart;
+      final committedPrefix = raw.substring(0, compStart);
+      final preview = raw.substring(compStart, compEnd);
+
+      final prefixDelta = _consumeDesktopCommittedText(committedPrefix);
+      if (prefixDelta.isNotEmpty) {
+        _sendDesktopCommittedText(prefixDelta);
       }
+
+      _imeComposing = true;
+      if (_composingText != preview) {
+        setState(() => _composingText = preview);
+      }
+      return;
     }
-    if (_imeConnection?.attached == true && (committed.isNotEmpty || value != _desktopIdleImeValue)) {
+
+    _imeComposing = false;
+    if (_composingText.isNotEmpty) {
+      setState(() => _composingText = '');
+    }
+
+    // Desktop IME committed text (including space / punctuation via WM_CHAR or CJK IME).
+    final committed = _consumeDesktopCommittedText(raw);
+    if (committed.isNotEmpty) {
+      _sendDesktopCommittedText(committed);
+    }
+
+    if (_imeConnection?.attached == true && !value.selection.isValid && raw.isEmpty) {
+      _desktopImeBuffer = '';
       _imeConnection!.setEditingState(_desktopIdleImeValue);
+    } else {
+      _scheduleDesktopImeResetIfNeeded();
     }
   }
 
@@ -560,6 +707,14 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         action == TextInputAction.next ||
         action == TextInputAction.search ||
         action == TextInputAction.unspecified) {
+      if (!_useSentinelIme && (_imeComposing || _composingText.isNotEmpty)) {
+        // On desktop, Enter during active IME composition commits the IME
+        // preedit rather than submitting a raw CR to the terminal.
+        return;
+      }
+      _desktopImeResetTimer?.cancel();
+      _desktopImeResetTimer = null;
+      _imeComposing = false;
       final pending = _composingText;
       if (pending.isNotEmpty) {
         setState(() => _composingText = '');
@@ -569,8 +724,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         unawaited(widget.controller.clearSelection(widget.pane.sessionId));
         unawaited(widget.controller.sendInput(widget.pane.sessionId, payload));
       }
-      if (_imeConnection?.attached == true) {
-        _imeConnection!.setEditingState(_idleImeValue);
+      if (_useSentinelIme && _imeConnection?.attached == true) {
+        _imeConnection!.setEditingState(_mobileIdleImeValue);
+      } else if (!_useSentinelIme && _desktopImeBuffer.isNotEmpty) {
+        _scheduleDesktopImeResetIfNeeded();
       }
     }
   }
@@ -583,10 +740,14 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   @override
   void connectionClosed() {
+    _desktopImeResetTimer?.cancel();
+    _desktopImeResetTimer = null;
     _imeConnection = null;
     _lastImeSize = null;
     _lastImeTransform = null;
     _lastImeCaretRect = null;
+    _imeComposing = false;
+    _desktopImeBuffer = '';
     if (_composingText.isNotEmpty) {
       _composingText = '';
       if (mounted) setState(() {});
@@ -626,8 +787,13 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
           false;
     }
     if (!approved || !mounted || widget.pane.sessionId != sessionId) return;
-    final payload = (_snapshot?.bracketedPaste ?? false) ? '\x1b[200~$text\x1b[201~' : text;
-    await widget.controller.sendInput(sessionId, payload);
+    final normalized = text.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
+    final bracketed = _snapshot?.bracketedPaste ?? false;
+    final sanitized = bracketed
+        ? normalized.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '')
+        : normalized;
+    final payload = bracketed ? '\x1b[200~$sanitized\x1b[201~' : sanitized;
+    await widget.controller.sendInput(sessionId, payload, clearSelection: true);
   }
 
   Future<void> copySelection() => _handleCopy();
@@ -772,29 +938,56 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return KeyEventResult.ignored;
     }
     _lastUserInputMicros = DateTime.now().microsecondsSinceEpoch;
+    if (_desktopImeResetTimer != null) {
+      _scheduleDesktopImeResetIfNeeded();
+    }
     // Let IME finish composing characters before intercepting raw keys.
-    if (_composingText.isNotEmpty) {
+    if (_imeComposing || _composingText.isNotEmpty) {
       return KeyEventResult.ignored;
     }
 
-    final ctrl = HardwareKeyboard.instance.isControlPressed || widget.virtualCtrl;
+    final hwCtrl = HardwareKeyboard.instance.isControlPressed;
+    final ctrl = hwCtrl || widget.virtualCtrl;
     final shift = HardwareKeyboard.instance.isShiftPressed;
     final alt = HardwareKeyboard.instance.isAltPressed || widget.virtualAlt;
     final meta = HardwareKeyboard.instance.isMetaPressed;
     final key = event.logicalKey;
 
     // Terminal shortcuts
-    if (ctrl && shift && key == LogicalKeyboardKey.keyC) {
+    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyC) {
       unawaited(_handleCopy());
       return KeyEventResult.handled;
     }
-    if (ctrl && shift && key == LogicalKeyboardKey.keyV) {
+    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyV) {
       unawaited(_handlePaste());
       return KeyEventResult.handled;
     }
-    if (ctrl && shift && key == LogicalKeyboardKey.keyF) {
+    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyF) {
       widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
       return KeyEventResult.handled;
+    }
+    if (Platform.isMacOS && meta && !hwCtrl && !alt && !shift) {
+      if (key == LogicalKeyboardKey.keyC) {
+        unawaited(_handleCopy());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyV) {
+        unawaited(_handlePaste());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyF) {
+        widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
+        return KeyEventResult.handled;
+      }
+    }
+
+    // Let workbench-level shortcuts bubble to CallbackShortcuts in main.dart
+    // (Ctrl+Shift+E SFTP drawer, Ctrl+Tab cycle tab).
+    if (hwCtrl && !alt && !meta && shift && key == LogicalKeyboardKey.keyE) {
+      return KeyEventResult.ignored;
+    }
+    if (hwCtrl && !alt && !meta && !shift && key == LogicalKeyboardKey.tab) {
+      return KeyEventResult.ignored;
     }
 
     // Never swallow OS Meta/Win/Cmd chords (e.g. Win+Space IME switch, Cmd+Space Spotlight).
@@ -817,57 +1010,93 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return KeyEventResult.handled;
     }
 
-    // Ctrl + A..Z control bytes (0x01..0x1A)
-    if (ctrl && !alt) {
-      final char = key.keyLabel;
-      if (char.length == 1) {
-        final upper = char.toUpperCase().codeUnitAt(0);
-        if (upper >= 65 && upper <= 90) {
-          if (widget.virtualCtrl || widget.virtualAlt) {
-            widget.onConsumeVirtualModifiers?.call();
-          }
-          final byte = String.fromCharCode(upper - 64);
-          unawaited(widget.controller.sendInput(widget.pane.sessionId, byte));
-          return KeyEventResult.handled;
-        }
-      }
-      if (key == LogicalKeyboardKey.bracketLeft) {
+    final ch = event.character;
+    final hasPrintableChar =
+        ch != null && ch.isNotEmpty && ch.codeUnitAt(0) >= 0x20 && ch.codeUnitAt(0) != 0x7F;
+
+    // On Windows/Linux international keyboard layouts, AltGr synthesizes CtrlLeft + AltRight
+    // while translating the key into a third-level printable character (@, €, {, }, [, ], \, ~, |).
+    final pressedKeys = HardwareKeyboard.instance.logicalKeysPressed;
+    final isAltGr = hwCtrl &&
+        pressedKeys.contains(LogicalKeyboardKey.altRight) &&
+        !pressedKeys.contains(LogicalKeyboardKey.altLeft);
+    if (isAltGr && hasPrintableChar && ch.toLowerCase() != key.keyLabel.toLowerCase()) {
+      unawaited(widget.controller.sendInput(widget.pane.sessionId, ch, clearSelection: true));
+      return KeyEventResult.handled;
+    }
+
+    // Ctrl / Ctrl+Alt control bytes (0x00..0x1F)
+    if (ctrl) {
+      final ctrlByte = _encodeCtrlKey(key);
+      if (ctrlByte != null) {
         if (widget.virtualCtrl || widget.virtualAlt) {
           widget.onConsumeVirtualModifiers?.call();
         }
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1b'));
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.backslash) {
-        if (widget.virtualCtrl || widget.virtualAlt) {
-          widget.onConsumeVirtualModifiers?.call();
-        }
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1c'));
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.bracketRight) {
-        if (widget.virtualCtrl || widget.virtualAlt) {
-          widget.onConsumeVirtualModifiers?.call();
-        }
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, '\x1d'));
+        final out = alt ? '\x1b$ctrlByte' : ctrlByte;
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
         return KeyEventResult.handled;
       }
     }
 
     // Direct printable characters (when IME isn't active or English keyboard)
-    final ch = event.character;
-    if (ch != null && ch.isNotEmpty && !ctrl) {
-      final code = ch.codeUnitAt(0);
-      if (code >= 0x20 && code != 0x7F) {
-        final out = alt ? '\x1b$ch' : ch;
+    if (!ctrl && hasPrintableChar) {
+      final out = alt ? '\x1b$ch' : ch;
+      if (widget.virtualAlt) {
+        widget.onConsumeVirtualModifiers?.call();
+      }
+      unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
+      return KeyEventResult.handled;
+    }
+
+    // Fallback for Alt + ASCII key when the OS/embedder omits event.character
+    // (e.g. Linux GTK Alt+B/Alt+F or Windows WM_SYSKEYDOWN without WM_SYSCHAR).
+    if (alt && !ctrl) {
+      final fallback = _encodeAltAsciiFallback(key, shift: shift);
+      if (fallback != null) {
         if (widget.virtualAlt) {
           widget.onConsumeVirtualModifiers?.call();
         }
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
+        unawaited(
+          widget.controller.sendInput(widget.pane.sessionId, '\x1b$fallback', clearSelection: true),
+        );
         return KeyEventResult.handled;
       }
     }
     return KeyEventResult.ignored;
+  }
+
+  String? _encodeCtrlKey(LogicalKeyboardKey key) {
+    final label = key.keyLabel;
+    if (label.length == 1) {
+      final upper = label.toUpperCase().codeUnitAt(0);
+      if (upper >= 65 && upper <= 90) {
+        return String.fromCharCode(upper - 64);
+      }
+    }
+    if (key == LogicalKeyboardKey.digit2 || key == LogicalKeyboardKey.at) return '\x00';
+    if (key == LogicalKeyboardKey.bracketLeft) return '\x1b';
+    if (key == LogicalKeyboardKey.backslash) return '\x1c';
+    if (key == LogicalKeyboardKey.bracketRight) return '\x1d';
+    if (key == LogicalKeyboardKey.digit6 || key == LogicalKeyboardKey.caret) return '\x1e';
+    if (key == LogicalKeyboardKey.minus ||
+        key == LogicalKeyboardKey.underscore ||
+        key == LogicalKeyboardKey.slash) {
+      return '\x1f';
+    }
+    return null;
+  }
+
+  String? _encodeAltAsciiFallback(LogicalKeyboardKey key, {required bool shift}) {
+    final label = key.keyLabel;
+    if (label.length != 1) return null;
+    final code = label.codeUnitAt(0);
+    if (code >= 65 && code <= 90) {
+      return shift ? label : label.toLowerCase();
+    }
+    if (code >= 0x21 && code <= 0x7E) {
+      return label;
+    }
+    return null;
   }
 
   String? _encodeSpecialKey(
@@ -884,31 +1113,45 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
       return '$prefix\r';
     }
-    if (key == LogicalKeyboardKey.backspace) return '$prefix\x7f';
-    if (key == LogicalKeyboardKey.tab) return shift ? '\x1b[Z' : '$prefix\t';
-    if (key == LogicalKeyboardKey.escape) return '\x1b';
-    if (key == LogicalKeyboardKey.arrowUp) return appCursor ? '\x1bOA' : '\x1b[A';
-    if (key == LogicalKeyboardKey.arrowDown) return appCursor ? '\x1bOB' : '\x1b[B';
-    if (key == LogicalKeyboardKey.arrowRight) return appCursor ? '\x1bOC' : '\x1b[C';
-    if (key == LogicalKeyboardKey.arrowLeft) return appCursor ? '\x1bOD' : '\x1b[D';
-    if (key == LogicalKeyboardKey.home) return '\x1b[H';
-    if (key == LogicalKeyboardKey.end) return '\x1b[F';
-    if (key == LogicalKeyboardKey.insert) return '\x1b[2~';
-    if (key == LogicalKeyboardKey.delete) return '\x1b[3~';
-    if (key == LogicalKeyboardKey.pageUp) return '\x1b[5~';
-    if (key == LogicalKeyboardKey.pageDown) return '\x1b[6~';
-    if (key == LogicalKeyboardKey.f1) return '\x1bOP';
-    if (key == LogicalKeyboardKey.f2) return '\x1bOQ';
-    if (key == LogicalKeyboardKey.f3) return '\x1bOR';
-    if (key == LogicalKeyboardKey.f4) return '\x1bOS';
-    if (key == LogicalKeyboardKey.f5) return '\x1b[15~';
-    if (key == LogicalKeyboardKey.f6) return '\x1b[17~';
-    if (key == LogicalKeyboardKey.f7) return '\x1b[18~';
-    if (key == LogicalKeyboardKey.f8) return '\x1b[19~';
-    if (key == LogicalKeyboardKey.f9) return '\x1b[20~';
-    if (key == LogicalKeyboardKey.f10) return '\x1b[21~';
-    if (key == LogicalKeyboardKey.f11) return '\x1b[23~';
-    if (key == LogicalKeyboardKey.f12) return '\x1b[24~';
+    if (key == LogicalKeyboardKey.backspace) {
+      return ctrl ? '$prefix\x08' : '$prefix\x7f';
+    }
+    if (key == LogicalKeyboardKey.tab) {
+      return shift ? '$prefix\x1b[Z' : '$prefix\t';
+    }
+    if (key == LogicalKeyboardKey.escape) return '$prefix\x1b';
+
+    final mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    String csiLetter(String code, {bool allowAppCursor = false}) {
+      if (mod > 1) return '\x1b[1;$mod$code';
+      return allowAppCursor && appCursor ? '\x1bO$code' : '\x1b[$code';
+    }
+
+    String csiTilde(int num) => mod > 1 ? '\x1b[$num;$mod~' : '\x1b[$num~';
+    String ss3Func(String code) => mod > 1 ? '\x1b[1;$mod$code' : '\x1bO$code';
+
+    if (key == LogicalKeyboardKey.arrowUp) return csiLetter('A', allowAppCursor: true);
+    if (key == LogicalKeyboardKey.arrowDown) return csiLetter('B', allowAppCursor: true);
+    if (key == LogicalKeyboardKey.arrowRight) return csiLetter('C', allowAppCursor: true);
+    if (key == LogicalKeyboardKey.arrowLeft) return csiLetter('D', allowAppCursor: true);
+    if (key == LogicalKeyboardKey.home) return csiLetter('H');
+    if (key == LogicalKeyboardKey.end) return csiLetter('F');
+    if (key == LogicalKeyboardKey.insert) return csiTilde(2);
+    if (key == LogicalKeyboardKey.delete) return csiTilde(3);
+    if (key == LogicalKeyboardKey.pageUp) return csiTilde(5);
+    if (key == LogicalKeyboardKey.pageDown) return csiTilde(6);
+    if (key == LogicalKeyboardKey.f1) return ss3Func('P');
+    if (key == LogicalKeyboardKey.f2) return ss3Func('Q');
+    if (key == LogicalKeyboardKey.f3) return ss3Func('R');
+    if (key == LogicalKeyboardKey.f4) return ss3Func('S');
+    if (key == LogicalKeyboardKey.f5) return csiTilde(15);
+    if (key == LogicalKeyboardKey.f6) return csiTilde(17);
+    if (key == LogicalKeyboardKey.f7) return csiTilde(18);
+    if (key == LogicalKeyboardKey.f8) return csiTilde(19);
+    if (key == LogicalKeyboardKey.f9) return csiTilde(20);
+    if (key == LogicalKeyboardKey.f10) return csiTilde(21);
+    if (key == LogicalKeyboardKey.f11) return csiTilde(23);
+    if (key == LogicalKeyboardKey.f12) return csiTilde(24);
     return null;
   }
 
@@ -1285,28 +1528,52 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                           ),
                         ),
                       ),
-                    // Inline IME composing preview anchored right on the terminal cursor.
+                    // Inline IME composing preview anchored on the terminal cursor and clamped to viewport bounds.
                     if (_composingText.isNotEmpty && _snapshot != null)
-                      Positioned(
-                        left: (_snapshot!.cursorCol.clamp(0, _snapshot!.cols) * _cellWidth) + 8.0,
-                        top: (_snapshot!.cursorRow.clamp(0, _snapshot!.rows) * _cellHeight) + 6.0,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: c.surface2,
-                            border: Border(bottom: BorderSide(color: c.accentPrimary, width: 1.5)),
-                          ),
-                          child: Text(
-                            _composingText,
-                            style: TextStyle(
-                              color: c.textPrimary,
-                              fontSize: widget.controller.preferences.terminalFontSize,
-                              fontFamily: glyphLayout.fontFamily,
-                              fontFamilyFallback: glyphLayout.fontFallback,
+                      ...() {
+                        final snap = _snapshot!;
+                        final maxRow = snap.rows > 0 ? snap.rows - 1 : 0;
+                        final maxLeft = (constraints.maxWidth - 48.0).clamp(8.0, double.infinity);
+                        final maxTop =
+                            (constraints.maxHeight - _cellHeight - 6.0).clamp(6.0, double.infinity);
+                        final previewLeft =
+                            ((snap.cursorCol.clamp(0, snap.cols) * _cellWidth) + 8.0)
+                                .clamp(8.0, maxLeft);
+                        final previewTop =
+                            ((snap.cursorRow.clamp(0, maxRow) * _cellHeight) + 6.0)
+                                .clamp(6.0, maxTop);
+                        final previewMaxWidth =
+                            (constraints.maxWidth - previewLeft - 8.0).clamp(40.0, double.infinity);
+                        return [
+                          Positioned(
+                            left: previewLeft,
+                            top: previewTop,
+                            child: IgnorePointer(
+                              child: Container(
+                                constraints: BoxConstraints(maxWidth: previewMaxWidth),
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: c.surface2,
+                                  border: Border(
+                                    bottom: BorderSide(color: c.accentPrimary, width: 1.5),
+                                  ),
+                                ),
+                                child: Text(
+                                  _composingText,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: c.textPrimary,
+                                    fontSize: widget.controller.preferences.terminalFontSize,
+                                    fontFamily: glyphLayout.fontFamily,
+                                    fontFamilyFallback: glyphLayout.fontFallback,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
-                      ),
+                        ];
+                      }(),
                   ],
                 ),
               ),
