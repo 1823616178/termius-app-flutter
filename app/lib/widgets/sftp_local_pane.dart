@@ -152,6 +152,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
   final _windowsDrives = windowsDriveRoots();
   Completer<void>? _queuedRefresh;
   bool _loading = true;
+  bool _showLoadingIndicator = true;
   int _refreshSequence = 0;
   int _pathDirection = 1;
   String? _error;
@@ -199,6 +200,24 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
     return _loadDirectory(path ?? _currentPath, recordHistory: recordHistory);
   }
 
+  Future<LocalFsEntry?> _readLocalEntry(FileSystemEntity entity) async {
+    try {
+      final stat = await entity.stat();
+      final name = p.basename(entity.path);
+      if (name.isEmpty || stat.type == FileSystemEntityType.notFound) return null;
+      final isDir = stat.type == FileSystemEntityType.directory;
+      return LocalFsEntry(
+        name: name,
+        path: entity.path,
+        isDir: isDir,
+        size: isDir ? 0 : stat.size,
+        mtimeSec: stat.modified.millisecondsSinceEpoch ~/ 1000,
+      );
+    } on FileSystemException {
+      return null;
+    }
+  }
+
   Future<void> _loadDirectory(
     String path, {
     bool recordHistory = true,
@@ -211,6 +230,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
     _tapTracker.reset();
     setState(() {
       _loading = true;
+      _showLoadingIndicator = true;
       _error = null;
     });
 
@@ -222,61 +242,69 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
       if (!mounted || request != _refreshSequence) return;
       final resolved = dir.path;
       final list = <LocalFsEntry>[];
+      var firstPage = true;
+      final sinceUpdate = Stopwatch()..start();
+      void publish({required bool finished}) {
+        final notifyDirectory = firstPage;
+        setState(() {
+          if (_currentPath != resolved) {
+            switch (historyMove) {
+              case _LocalHistoryMove.back:
+                _backStack.removeLast();
+                _forwardStack.add(_currentPath);
+              case _LocalHistoryMove.forward:
+                _forwardStack.removeLast();
+                _backStack.add(_currentPath);
+              case null:
+                if (recordHistory && _currentPath.isNotEmpty) {
+                  if (_backStack.lastOrNull != _currentPath) {
+                    _backStack.add(_currentPath);
+                  }
+                  _forwardStack.clear();
+                }
+            }
+            _pathDirection = sftpDirectoryDirection(
+              _currentPath,
+              resolved,
+              pathContext: p.context,
+            );
+            _selected.clear();
+            _lastSelected = '';
+          }
+          _currentPath = resolved;
+          _entries = list;
+          _loading = !finished;
+          _showLoadingIndicator = false;
+          if (firstPage) _editingPath = false;
+        });
+        firstPage = false;
+        sinceUpdate.reset();
+        if (notifyDirectory) widget.onDirectoryChanged(resolved);
+      }
+
+      final pending = <Future<LocalFsEntry?>>[];
       await for (final entity in dir.list(followLinks: false)) {
         if (!mounted || request != _refreshSequence) return;
-        try {
-          final stat = await entity.stat();
-          final name = p.basename(entity.path);
-          if (name.isEmpty) continue;
-          final isDir = stat.type == FileSystemEntityType.directory;
-          list.add(
-            LocalFsEntry(
-              name: name,
-              path: entity.path,
-              isDir: isDir,
-              size: isDir ? 0 : stat.size,
-              mtimeSec: stat.modified.millisecondsSinceEpoch ~/ 1000,
-            ),
-          );
-        } catch (_) {}
-      }
-      if (!mounted || request != _refreshSequence) return;
-      setState(() {
-        if (_currentPath != resolved) {
-          switch (historyMove) {
-            case _LocalHistoryMove.back:
-              _backStack.removeLast();
-              _forwardStack.add(_currentPath);
-            case _LocalHistoryMove.forward:
-              _forwardStack.removeLast();
-              _backStack.add(_currentPath);
-            case null:
-              if (recordHistory && _currentPath.isNotEmpty) {
-                if (_backStack.lastOrNull != _currentPath) {
-                  _backStack.add(_currentPath);
-                }
-                _forwardStack.clear();
-              }
-          }
-          _pathDirection = sftpDirectoryDirection(
-            _currentPath,
-            resolved,
-            pathContext: p.context,
-          );
-          _selected.clear();
-          _lastSelected = '';
+        pending.add(_readLocalEntry(entity));
+        if (pending.length < 16) continue;
+        final entries = await Future.wait(pending);
+        if (!mounted || request != _refreshSequence) return;
+        list.addAll(entries.whereType<LocalFsEntry>());
+        pending.clear();
+        if (firstPage || sinceUpdate.elapsedMilliseconds >= 150) {
+          publish(finished: false);
         }
-        _currentPath = resolved;
-        _entries = list;
-        _loading = false;
-        _editingPath = false;
-      });
-      widget.onDirectoryChanged(resolved);
+      }
+      final remaining = await Future.wait(pending);
+      if (!mounted || request != _refreshSequence) return;
+      list.addAll(remaining.whereType<LocalFsEntry>());
+      publish(finished: true);
     } catch (e) {
       if (!mounted || request != _refreshSequence) return;
       setState(() {
         _error = e.toString().replaceFirst('Exception: ', '');
         _loading = false;
+        _showLoadingIndicator = false;
       });
     }
     if (!mounted || request != _refreshSequence) return;
@@ -666,7 +694,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                   direction: _pathDirection,
                   axis: Axis.vertical,
                   distance: 6.0,
-                  child: _loading
+                  child: _showLoadingIndicator
                       ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
                       : visible.isEmpty
                           ? Center(

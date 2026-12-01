@@ -387,7 +387,7 @@ class _SftpPreviewEditorDialogState extends State<SftpPreviewEditorDialog> {
           content: content,
           mime: p.mime,
         );
-        _dirty = false;
+        _dirty = _textCtrl.text != content;
         _saving = false;
       });
       widget.controller.showNotice(widget.controller.strings.t('sftp.editor.saved'));

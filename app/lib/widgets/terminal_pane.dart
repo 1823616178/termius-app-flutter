@@ -310,9 +310,20 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     ),
                     _HeaderBtn(
                       icon: LucideIcons.folderOpen,
-                      tooltip: s.t('terminal.sftp'),
+                      tooltip: !widget.controller.sftpDrawerOpen &&
+                              widget.controller.activeSftpSshSessionId == pane.sessionId &&
+                              widget.controller.hasConflictsForSession(
+                                widget.controller.activeSftpSessionId,
+                              )
+                          ? '${s.t('terminal.sftp')}（有文件冲突待确认）'
+                          : s.t('terminal.sftp'),
                       active: widget.controller.sftpDrawerOpen &&
                           widget.controller.activeSftpSshSessionId == pane.sessionId,
+                      badge: !widget.controller.sftpDrawerOpen &&
+                          widget.controller.activeSftpSshSessionId == pane.sessionId &&
+                          widget.controller.hasConflictsForSession(
+                            widget.controller.activeSftpSessionId,
+                          ),
                       onTap: () => widget.controller.toggleSftpDrawer(pane: pane),
                     ),
                     _HeaderBtn(
@@ -869,6 +880,7 @@ class _HeaderBtn extends StatelessWidget {
     required this.onTap,
     this.active = false,
     this.danger = false,
+    this.badge = false,
   });
 
   final IconData icon;
@@ -876,16 +888,40 @@ class _HeaderBtn extends StatelessWidget {
   final VoidCallback onTap;
   final bool active;
   final bool danger;
+  final bool badge;
 
   @override
   Widget build(BuildContext context) {
-    return OrbitIconAction(
+    final action = OrbitIconAction(
       icon: icon,
       tooltip: tooltip,
       active: active,
       danger: danger,
       padding: 4.5,
       onTap: onTap,
+    );
+    if (!badge) return action;
+    final c = context.orbit;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        action,
+        Positioned(
+          top: 2,
+          right: 2,
+          child: IgnorePointer(
+            child: Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: c.warning,
+                shape: BoxShape.circle,
+                border: Border.all(color: c.surfaceChrome, width: 1),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

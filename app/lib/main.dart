@@ -602,18 +602,6 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
             key: ValueKey('pwd-${ctrl.pendingPassword!.title}'),
           ),
         ),
-      if (ctrl.pendingConflict != null)
-        Positioned.fill(
-          child: _buildModalScrim(
-            context,
-            SftpConflictDialog(
-              prompt: ctrl.pendingConflict!,
-              queuedCount: ctrl.pendingConflictCount,
-              onResolve: ctrl.resolveSftpConflict,
-            ),
-            key: ValueKey('conflict-${ctrl.pendingConflict!.promptId}'),
-          ),
-        ),
       Positioned(
         bottom: 38,
         left: 16,

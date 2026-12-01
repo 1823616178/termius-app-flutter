@@ -578,6 +578,9 @@ class _SftpPageState extends State<SftpPage> {
     if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     if (activeTab == null || activeTab.state != 'running') return KeyEventResult.ignored;
+    if (widget.controller.hasConflictsForSession(activeTab.sftpSessionId)) {
+      return KeyEventResult.ignored;
+    }
 
     final hw = HardwareKeyboard.instance;
     final ctrl = hw.isControlPressed || hw.isMetaPressed;
@@ -1145,6 +1148,17 @@ class _SftpPageState extends State<SftpPage> {
                                     ),
                                   ),
                                 ),
+                                if (ctrl.hasConflictsForSession(tab.sftpSessionId)) ...[
+                                  const SizedBox(width: 5),
+                                  Tooltip(
+                                    message: '有文件冲突待确认',
+                                    child: Icon(
+                                      LucideIcons.fileWarning,
+                                      size: 12,
+                                      color: c.warning,
+                                    ),
+                                  ),
+                                ],
                                 const SizedBox(width: 6),
                                 OrbitPressable(
                                   pressScale: 0.85,
@@ -1899,120 +1913,127 @@ class _SftpPageState extends State<SftpPage> {
                                     ),
                                     // Virtualized Table Body
                                     Expanded(
-                                      child: OrbitDirectionalEntrance(
-                                        contentKey: _lastContextKey,
-                                        direction: _motionDir,
-                                        axis: _motionAxis,
-                                        distance: _motionAxis == Axis.horizontal
-                                            ? 10.0
-                                            : 7.0,
-                                        child: activeTab.loading && visibleEntries.isEmpty
-                                            ? const Center(
-                                                child: CircularProgressIndicator(strokeWidth: 2),
-                                              )
-                                            : visibleEntries.isEmpty
-                                                ? Center(
-                                                    child: Text(
-                                                      ctrl.sftpPageFilter.trim().isNotEmpty
-                                                          ? s.t('filesPage.emptyFilter')
-                                                          : s.t('filesPage.emptyDir'),
-                                                      style: TextStyle(
-                                                        color: c.textMuted,
-                                                        fontSize: 12.5,
+                                      child: SftpConflictOverlay(
+                                        controller: ctrl,
+                                        sessionId: activeTab.sftpSessionId,
+                                        borderRadius: const BorderRadius.vertical(
+                                          bottom: Radius.circular(5),
+                                        ),
+                                        child: OrbitDirectionalEntrance(
+                                          contentKey: _lastContextKey,
+                                          direction: _motionDir,
+                                          axis: _motionAxis,
+                                          distance: _motionAxis == Axis.horizontal
+                                              ? 10.0
+                                              : 7.0,
+                                          child: activeTab.loading && visibleEntries.isEmpty
+                                              ? const Center(
+                                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                                )
+                                              : visibleEntries.isEmpty
+                                                  ? Center(
+                                                      child: Text(
+                                                        ctrl.sftpPageFilter.trim().isNotEmpty
+                                                            ? s.t('filesPage.emptyFilter')
+                                                            : s.t('filesPage.emptyDir'),
+                                                        style: TextStyle(
+                                                          color: c.textMuted,
+                                                          fontSize: 12.5,
+                                                        ),
                                                       ),
-                                                    ),
-                                                  )
-                                                : CustomScrollView(
-                                                  key: ValueKey(_lastContextKey),
-                                                  slivers: [
-                                                    SliverFixedExtentList(
-                                                      itemExtent: compact ? 54 : 40,
-                                                      delegate: SliverChildBuilderDelegate(
-                                                        (context, index) {
-                                                          final entry = visibleEntries[index];
-                                                          final selected =
-                                                              _selectedPaths.contains(entry.path);
-                                                          if (compact) {
+                                                    )
+                                                  : CustomScrollView(
+                                                    key: ValueKey(_lastContextKey),
+                                                    slivers: [
+                                                      SliverFixedExtentList(
+                                                        itemExtent: compact ? 54 : 40,
+                                                        delegate: SliverChildBuilderDelegate(
+                                                          (context, index) {
+                                                            final entry = visibleEntries[index];
+                                                            final selected =
+                                                                _selectedPaths.contains(entry.path);
+                                                            if (compact) {
+                                                              return OrbitStaggeredItem(
+                                                                key: ValueKey('m-sftp-${entry.path}'),
+                                                                index: index,
+                                                                staggerKey: _lastContextKey,
+                                                                maxIndex: 10,
+                                                                offset: const Offset(0, 5),
+                                                                child: _MobileFileRow(
+                                                                  entry: entry,
+                                                                  selected: selected,
+                                                                  strings: s,
+                                                                  onTap: () => _tapEntry(
+                                                                    activeTab,
+                                                                    entry,
+                                                                    visibleEntries,
+                                                                  ),
+                                                                  onToggleCheck: () =>
+                                                                      _toggleRowCheckbox(entry),
+                                                                  onDownload: () =>
+                                                                      _downloadEntries([entry]),
+                                                                  onMenu: (pos) => _openRowContextMenu(
+                                                                    TapDownDetails(globalPosition: pos),
+                                                                    activeTab,
+                                                                    entry,
+                                                                    visibleEntries,
+                                                                  ),
+                                                                ),
+                                                              );
+                                                            }
+
+                                                            final dragList =
+                                                                selected && selectedEntries.isNotEmpty
+                                                                    ? selectedEntries
+                                                                    : [entry];
+
                                                             return OrbitStaggeredItem(
-                                                              key: ValueKey('m-sftp-${entry.path}'),
+                                                              key: ValueKey('d-sftp-${entry.path}'),
                                                               index: index,
                                                               staggerKey: _lastContextKey,
                                                               maxIndex: 10,
                                                               offset: const Offset(0, 5),
-                                                              child: _MobileFileRow(
+                                                              child: _FileTableRow(
                                                                 entry: entry,
                                                                 selected: selected,
-                                                                strings: s,
+                                                                dualPane: dualPane,
+                                                                dragEntries: dragList,
                                                                 onTap: () => _tapEntry(
+                                                                  activeTab,
+                                                                  entry,
+                                                                  visibleEntries,
+                                                                ),
+                                                                onSecondaryTapDown: (d) =>
+                                                                    _openRowContextMenu(
+                                                                  d,
                                                                   activeTab,
                                                                   entry,
                                                                   visibleEntries,
                                                                 ),
                                                                 onToggleCheck: () =>
                                                                     _toggleRowCheckbox(entry),
+                                                                onPreview: () =>
+                                                                    _openPreview(activeTab, entry),
                                                                 onDownload: () =>
                                                                     _downloadEntries([entry]),
-                                                                onMenu: (pos) => _openRowContextMenu(
-                                                                  TapDownDetails(globalPosition: pos),
-                                                                  activeTab,
-                                                                  entry,
-                                                                  visibleEntries,
-                                                                ),
+                                                                onRename: () => _promptRename(entry),
+                                                                onChmod: () => _promptChmod(entry),
+                                                                onDelete: () => _promptDelete([entry]),
+                                                                onDropLocalIntoFolder: entry.isDirLike
+                                                                    ? (localPaths) => _uploadLocalPaths(
+                                                                          localPaths,
+                                                                          targetDir: entry.path,
+                                                                        )
+                                                                    : null,
                                                               ),
                                                             );
-                                                          }
-
-                                                          final dragList =
-                                                              selected && selectedEntries.isNotEmpty
-                                                                  ? selectedEntries
-                                                                  : [entry];
-
-                                                          return OrbitStaggeredItem(
-                                                            key: ValueKey('d-sftp-${entry.path}'),
-                                                            index: index,
-                                                            staggerKey: _lastContextKey,
-                                                            maxIndex: 10,
-                                                            offset: const Offset(0, 5),
-                                                            child: _FileTableRow(
-                                                              entry: entry,
-                                                              selected: selected,
-                                                              dualPane: dualPane,
-                                                              dragEntries: dragList,
-                                                              onTap: () => _tapEntry(
-                                                                activeTab,
-                                                                entry,
-                                                                visibleEntries,
-                                                              ),
-                                                              onSecondaryTapDown: (d) =>
-                                                                  _openRowContextMenu(
-                                                                d,
-                                                                activeTab,
-                                                                entry,
-                                                                visibleEntries,
-                                                              ),
-                                                              onToggleCheck: () =>
-                                                                  _toggleRowCheckbox(entry),
-                                                              onPreview: () =>
-                                                                  _openPreview(activeTab, entry),
-                                                              onDownload: () =>
-                                                                  _downloadEntries([entry]),
-                                                              onRename: () => _promptRename(entry),
-                                                              onChmod: () => _promptChmod(entry),
-                                                              onDelete: () => _promptDelete([entry]),
-                                                              onDropLocalIntoFolder: entry.isDirLike
-                                                                  ? (localPaths) => _uploadLocalPaths(
-                                                                        localPaths,
-                                                                        targetDir: entry.path,
-                                                                      )
-                                                                  : null,
-                                                            ),
-                                                          );
-                                                        },
-                                                        childCount: visibleEntries.length,
+                                                          },
+                                                          childCount: visibleEntries.length,
+                                                        ),
                                                       ),
-                                                    ),
-                                                  ],
-                                                ),
+                                                    ],
+                                                  ),
+                                        ),
                                       ),
                                     ),
                                   ],

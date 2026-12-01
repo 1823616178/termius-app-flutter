@@ -1,11 +1,15 @@
 pub mod preview;
 pub mod rate_limiter;
+mod transfer_slots;
+
+use transfer_slots::TransferSlots;
+pub use transfer_slots::MAX_CONCURRENT_FILES;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use orbit_core::models::{
@@ -21,11 +25,10 @@ use parking_lot::Mutex;
 pub use rate_limiter::{AsyncRateLimiter, SpeedEstimator};
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -129,7 +132,13 @@ pub struct EnqueueSummary {
     pub skipped_symlinks: usize,
 }
 
+struct QueuedTransfer {
+    record: TransferRecord,
+    cancel: CancellationToken,
+}
+
 struct ActiveTransferSlot {
+    queued: Option<(TransferRecord, EventSink)>,
     emit_session_id: String,
     token: CancellationToken,
 }
@@ -139,7 +148,8 @@ pub struct LiveSftpSession {
     pub ssh_session_id: String,
     pub sftp: Arc<SftpSession>,
     session_cancel: CancellationToken,
-    file_semaphore: Arc<Semaphore>,
+    leases: Mutex<HashMap<String, CancellationToken>>,
+    file_slots: TransferSlots,
     active_transfers: Arc<Mutex<HashMap<String, ActiveTransferSlot>>>,
     records: Arc<Mutex<HashMap<String, TransferRecord>>>,
     record_order: Arc<Mutex<VecDeque<String>>>,
@@ -164,16 +174,21 @@ impl LiveSftpSession {
             .await
             .map_err(|e| SftpError::Protocol(format!("初始化 SFTP 会话失败: {e}")))?;
 
-        Ok(Arc::new(Self {
+        Ok(Self::from_session(sftp, ssh.info.id.clone()))
+    }
+
+    fn from_session(sftp: SftpSession, ssh_session_id: String) -> Arc<Self> {
+        Arc::new(Self {
             id: Uuid::new_v4().to_string(),
-            ssh_session_id: ssh.info.id.clone(),
+            ssh_session_id,
             sftp: Arc::new(sftp),
             session_cancel: CancellationToken::new(),
-            file_semaphore: Arc::new(Semaphore::new(16)),
+            leases: Mutex::new(HashMap::new()),
+            file_slots: TransferSlots::new(orbit_core::models::default_sftp_concurrency().into()),
             active_transfers: Arc::new(Mutex::new(HashMap::new())),
             records: Arc::new(Mutex::new(HashMap::new())),
             record_order: Arc::new(Mutex::new(VecDeque::new())),
-        }))
+        })
     }
 
     pub async fn resolve_home(&self) -> Result<String, SftpError> {
@@ -490,35 +505,84 @@ impl LiveSftpSession {
         Ok(())
     }
 
-    pub fn cancel_transfer(&self, transfer_id: &str) -> bool {
-        let cancelled = if let Some(slot) = self.active_transfers.lock().get(transfer_id) {
-            slot.token.cancel();
-            true
-        } else {
-            false
-        };
-        if let Some(rec) = self.records.lock().get(transfer_id).cloned() {
-            if rec.direction == SftpTransferDirection::Download {
-                let part = build_resumable_local_part_path(&rec.local_path, &rec.remote_path);
-                tokio::spawn(async move {
-                    let _ = fs::remove_file(part).await;
-                });
-            }
+    pub fn set_file_concurrency(&self, limit: usize) {
+        self.file_slots.set_limit(limit);
+    }
+
+    pub fn register_lease(&self, lease_id: &str) {
+        self.leases
+            .lock()
+            .insert(lease_id.to_owned(), self.session_cancel.child_token());
+    }
+
+    fn lease_token(&self, lease_id: &str) -> Result<CancellationToken, SftpError> {
+        if lease_id == self.id {
+            return Ok(self.session_cancel.clone());
         }
-        cancelled
+        self.leases
+            .lock()
+            .get(lease_id)
+            .cloned()
+            .ok_or(SftpError::Cancelled)
+    }
+
+    fn queue_transfer(
+        &self,
+        record: TransferRecord,
+        lease: &CancellationToken,
+        events: &EventSink,
+    ) -> Option<QueuedTransfer> {
+        let mut active = self.active_transfers.lock();
+        if lease.is_cancelled() || active.contains_key(&record.transfer_id) {
+            return None;
+        }
+        let cancel = lease.child_token();
+        active.insert(
+            record.transfer_id.clone(),
+            ActiveTransferSlot {
+                emit_session_id: record.emit_session_id.clone(),
+                token: cancel.clone(),
+                queued: Some((record.clone(), Arc::clone(events))),
+            },
+        );
+        self.store_record(record.clone());
+        emit_record_status(events, &record, SftpTransferStatus::Queued, None);
+        Some(QueuedTransfer { record, cancel })
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: &str) -> bool {
+        let mut active = self.active_transfers.lock();
+        let Some(slot) = active.get_mut(transfer_id) else {
+            return false;
+        };
+        slot.token.cancel();
+        if let Some((record, events)) = slot.queued.take() {
+            active.remove(transfer_id);
+            emit_record_status(&events, &record, SftpTransferStatus::Cancelled, None);
+        }
+        true
     }
 
     pub fn cancel_transfers_for_lease(&self, emit_session_id: &str) {
-        for slot in self.active_transfers.lock().values() {
-            if slot.emit_session_id == emit_session_id {
-                slot.token.cancel();
-            }
+        if let Some(lease) = self.leases.lock().remove(emit_session_id) {
+            lease.cancel();
+        }
+        let ids: Vec<_> = self
+            .active_transfers
+            .lock()
+            .iter()
+            .filter(|(_, slot)| slot.emit_session_id == emit_session_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.cancel_transfer(&id);
         }
     }
 
     pub fn cancel_all_transfers(&self) {
-        for slot in self.active_transfers.lock().values() {
-            slot.token.cancel();
+        let ids: Vec<_> = self.active_transfers.lock().keys().cloned().collect();
+        for id in ids {
+            self.cancel_transfer(&id);
         }
     }
 
@@ -556,50 +620,81 @@ impl LiveSftpSession {
         let Some(record) = self.records.lock().get(transfer_id).cloned() else {
             return Ok(false);
         };
-        if self.active_transfers.lock().contains_key(transfer_id) {
-            return Ok(true);
-        }
-
+        let Ok(lease) = self.lease_token(&record.emit_session_id) else {
+            return Ok(false);
+        };
+        let Some(task) = self.queue_transfer(record, &lease, &events) else {
+            return Ok(!lease.is_cancelled());
+        };
         let session = Arc::clone(self);
-        let sticky_decision = Arc::new(Mutex::new(if resume {
-            Some(SftpConflictDecision::Resume)
+        let decision = if resume {
+            SftpConflictDecision::Resume
         } else {
-            Some(SftpConflictDecision::Overwrite)
-        }));
-
+            SftpConflictDecision::Overwrite
+        };
         tokio::spawn(async move {
-            let _permit = match session.file_semaphore.acquire().await {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-            match record.direction {
-                SftpTransferDirection::Upload => {
-                    run_upload_record(
-                        &session,
-                        record,
-                        resume,
-                        &limiter,
-                        &conflicts,
-                        &sticky_decision,
-                        &events,
-                    )
-                    .await;
-                }
-                SftpTransferDirection::Download => {
-                    run_download_record(
-                        &session,
-                        record,
-                        resume,
-                        &limiter,
-                        &conflicts,
-                        &sticky_decision,
-                        &events,
-                    )
-                    .await;
-                }
-            }
+            session
+                .run_queued(
+                    task,
+                    resume,
+                    &limiter,
+                    &conflicts,
+                    &Arc::new(Mutex::new(Some(decision))),
+                    &events,
+                )
+                .await;
         });
         Ok(true)
+    }
+
+    async fn run_queued(
+        self: &Arc<Self>,
+        task: QueuedTransfer,
+        resume: bool,
+        limiter: &Arc<AsyncRateLimiter>,
+        conflicts: &Arc<ConflictBroker>,
+        sticky: &Arc<Mutex<Option<SftpConflictDecision>>>,
+        events: &EventSink,
+    ) {
+        let QueuedTransfer { record, cancel } = task;
+        let mut destination = None;
+        if record.direction == SftpTransferDirection::Download {
+            destination = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                guard = lock_download_target(&record.local_path) => Some(guard),
+            };
+        }
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            permit = self.file_slots.acquire() => permit,
+        };
+        {
+            let mut active = self.active_transfers.lock();
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(slot) = active.get_mut(&record.transfer_id) else {
+                return;
+            };
+            slot.queued = None;
+        }
+        match record.direction {
+            SftpTransferDirection::Upload => {
+                run_upload_record(
+                    self, record, resume, limiter, conflicts, sticky, events, cancel,
+                )
+                .await
+            }
+            SftpTransferDirection::Download => {
+                run_download_record(
+                    self, record, resume, limiter, conflicts, sticky, events, cancel,
+                )
+                .await
+            }
+        }
+        drop(destination);
     }
 
     pub async fn upload_paths(
@@ -612,8 +707,9 @@ impl LiveSftpSession {
     ) -> Result<EnqueueSummary, SftpError> {
         let base_remote =
             normalize_remote_posix_path(&remote_dir).map_err(|e| SftpError::Path(e.to_string()))?;
+        let lease = self.lease_token(&opts.emit_session_id)?;
         let batch_id = Uuid::new_v4().to_string();
-        let worker_count = opts.concurrency.clamp(1, 16);
+        let worker_count = opts.concurrency.clamp(1, MAX_CONCURRENT_FILES);
 
         let mut initial_ids = Vec::new();
         let mut immediate_records = Vec::new();
@@ -648,8 +744,6 @@ impl LiveSftpSession {
                     source_mtime: mtime,
                     preserve_mtime: opts.preserve_mtime,
                 };
-                self.store_record(rec.clone());
-                emit_queued_record(&events, &rec);
                 initial_ids.push(id);
                 immediate_records.push(rec);
             } else if meta.is_dir() {
@@ -659,10 +753,14 @@ impl LiveSftpSession {
             }
         }
 
+        let immediate_tasks: Vec<_> = immediate_records
+            .into_iter()
+            .filter_map(|rec| self.queue_transfer(rec, &lease, &events))
+            .collect();
         let session = Arc::clone(self);
         let batch_id_cl = batch_id.clone();
         tokio::spawn(async move {
-            let (tx, rx) = mpsc::channel::<TransferRecord>(256);
+            let (tx, rx) = mpsc::channel::<QueuedTransfer>(256);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
             let sticky_decision: Arc<Mutex<Option<SftpConflictDecision>>> =
                 Arc::new(Mutex::new(opts.default_conflict));
@@ -683,35 +781,22 @@ impl LiveSftpSession {
                             guard.recv().await
                         };
                         let Some(record) = next else { break };
-                        if sess_cl.session_cancel.is_cancelled() {
-                            break;
-                        }
-                        let Ok(_permit) = sess_cl.file_semaphore.acquire().await else {
-                            break;
-                        };
-                        run_upload_record(
-                            &sess_cl,
-                            record,
-                            false,
-                            &lim_cl,
-                            &conf_cl,
-                            &sticky_cl,
-                            &ev_cl,
-                        )
-                        .await;
+                        sess_cl
+                            .run_queued(record, false, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
+                            .await;
                     }
                 });
             }
 
             // Enqueue top-level files immediately so workers start transferring right away.
-            for rec in immediate_records {
+            for rec in immediate_tasks {
                 if tx.send(rec).await.is_err() {
                     break;
                 }
             }
 
             // Walk directory trees asynchronously, creating remote directories concurrently by depth.
-            if !dir_roots.is_empty() && !session.session_cancel.is_cancelled() {
+            if !dir_roots.is_empty() && !lease.is_cancelled() {
                 let mut dirs_by_depth: BTreeMap<usize, Vec<String>> = BTreeMap::new();
                 let mut discovered_files: Vec<TransferRecord> = Vec::new();
                 let mut seen = 0usize;
@@ -727,7 +812,7 @@ impl LiveSftpSession {
                 }
 
                 'walk: while let Some((cur_local, cur_remote, depth)) = stack.pop() {
-                    if session.session_cancel.is_cancelled() {
+                    if lease.is_cancelled() {
                         break;
                     }
                     let mut rd = match fs::read_dir(&cur_local).await {
@@ -737,7 +822,18 @@ impl LiveSftpSession {
                             break;
                         }
                     };
-                    while let Ok(Some(entry)) = rd.next_entry().await {
+                    loop {
+                        if lease.is_cancelled() {
+                            break 'walk;
+                        }
+                        let entry = match rd.next_entry().await {
+                            Ok(Some(entry)) => entry,
+                            Ok(None) => break,
+                            Err(err) => {
+                                walk_err = Some(format!("{}: {err}", cur_local.display()));
+                                break 'walk;
+                            }
+                        };
                         seen += 1;
                         if seen > MAX_TREE_ENTRIES {
                             walk_err = Some(format!(
@@ -778,8 +874,6 @@ impl LiveSftpSession {
                                 source_mtime: mtime,
                                 preserve_mtime: opts.preserve_mtime,
                             };
-                            session.store_record(rec.clone());
-                            emit_queued_record(&events, &rec);
                             discovered_files.push(rec);
                         }
                     }
@@ -807,7 +901,7 @@ impl LiveSftpSession {
                     // Create remote directories level-by-level with 16-way concurrency.
                     let mkdir_sem = Arc::new(Semaphore::new(MKDIR_LEVEL_CONCURRENCY));
                     for (_, level_dirs) in dirs_by_depth {
-                        if session.session_cancel.is_cancelled() {
+                        if lease.is_cancelled() {
                             break;
                         }
                         let mut mkdir_set = JoinSet::new();
@@ -824,7 +918,10 @@ impl LiveSftpSession {
                     }
 
                     for rec in discovered_files {
-                        if session.session_cancel.is_cancelled() || tx.send(rec).await.is_err() {
+                        let Some(task) = session.queue_transfer(rec, &lease, &events) else {
+                            break;
+                        };
+                        if tx.send(task).await.is_err() {
                             break;
                         }
                     }
@@ -852,8 +949,9 @@ impl LiveSftpSession {
     ) -> Result<EnqueueSummary, SftpError> {
         let local_root = PathBuf::from(&local_dir);
         fs::create_dir_all(&local_root).await?;
+        let lease = self.lease_token(&opts.emit_session_id)?;
         let batch_id = Uuid::new_v4().to_string();
-        let worker_count = opts.concurrency.clamp(1, 16);
+        let worker_count = opts.concurrency.clamp(1, MAX_CONCURRENT_FILES);
 
         let mut initial_ids = Vec::new();
         let mut immediate_records = Vec::new();
@@ -889,8 +987,6 @@ impl LiveSftpSession {
                     source_mtime: meta.mtime.map(i64::from),
                     preserve_mtime: opts.preserve_mtime,
                 };
-                self.store_record(rec.clone());
-                emit_queued_record(&events, &rec);
                 initial_ids.push(id);
                 immediate_records.push(rec);
             } else {
@@ -900,11 +996,15 @@ impl LiveSftpSession {
             }
         }
 
+        let immediate_tasks: Vec<_> = immediate_records
+            .into_iter()
+            .filter_map(|rec| self.queue_transfer(rec, &lease, &events))
+            .collect();
         let session = Arc::clone(self);
         let batch_id_cl = batch_id.clone();
         let skipped_counter = Arc::new(AtomicUsize::new(skipped_symlinks));
         tokio::spawn(async move {
-            let (tx, rx) = mpsc::channel::<TransferRecord>(256);
+            let (tx, rx) = mpsc::channel::<QueuedTransfer>(256);
             let rx = Arc::new(tokio::sync::Mutex::new(rx));
             let sticky_decision: Arc<Mutex<Option<SftpConflictDecision>>> =
                 Arc::new(Mutex::new(opts.default_conflict));
@@ -924,38 +1024,25 @@ impl LiveSftpSession {
                             guard.recv().await
                         };
                         let Some(record) = next else { break };
-                        if sess_cl.session_cancel.is_cancelled() {
-                            break;
-                        }
-                        let Ok(_permit) = sess_cl.file_semaphore.acquire().await else {
-                            break;
-                        };
-                        run_download_record(
-                            &sess_cl,
-                            record,
-                            false,
-                            &lim_cl,
-                            &conf_cl,
-                            &sticky_cl,
-                            &ev_cl,
-                        )
-                        .await;
+                        sess_cl
+                            .run_queued(record, false, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
+                            .await;
                     }
                 });
             }
 
-            for rec in immediate_records {
+            for rec in immediate_tasks {
                 if tx.send(rec).await.is_err() {
                     break;
                 }
             }
 
             // Stream remote directory trees concurrently without silent 5,000-item truncation!
-            if !dir_roots.is_empty() && !session.session_cancel.is_cancelled() {
+            if !dir_roots.is_empty() && !lease.is_cancelled() {
                 let mut stack = dir_roots;
                 let mut seen = 0usize;
                 'walk: while let Some((rdir, ldir)) = stack.pop() {
-                    if session.session_cancel.is_cancelled() {
+                    if lease.is_cancelled() {
                         break;
                     }
                     let entries = match session.sftp.read_dir(rdir.as_str()).await {
@@ -1051,9 +1138,10 @@ impl LiveSftpSession {
                                 source_mtime: meta.mtime.map(i64::from),
                                 preserve_mtime: opts.preserve_mtime,
                             };
-                            session.store_record(rec.clone());
-                            emit_queued_record(&events, &rec);
-                            if tx.send(rec).await.is_err() {
+                            let Some(task) = session.queue_transfer(rec, &lease, &events) else {
+                                break 'walk;
+                            };
+                            if tx.send(task).await.is_err() {
                                 break 'walk;
                             }
                         }
@@ -1087,16 +1175,9 @@ async fn run_upload_record(
     conflicts: &Arc<ConflictBroker>,
     sticky_decision: &Arc<Mutex<Option<SftpConflictDecision>>>,
     events: &EventSink,
+    cancel: CancellationToken,
 ) {
     let mut name = remote_base_name(&record.remote_path).unwrap_or_default();
-    let cancel = session.session_cancel.child_token();
-    session.active_transfers.lock().insert(
-        record.transfer_id.clone(),
-        ActiveTransferSlot {
-            emit_session_id: record.emit_session_id.clone(),
-            token: cancel.clone(),
-        },
-    );
 
     emit_progress(
         events,
@@ -1129,9 +1210,8 @@ async fn run_upload_record(
             resume_offset = target_size;
         } else {
             force_resume = false;
-            let cached = *sticky_decision.lock();
+            let cached = applicable_decision(*sticky_decision.lock(), can_resume);
             let decision = match cached {
-                Some(SftpConflictDecision::Resume) if !can_resume => SftpConflictDecision::Overwrite,
                 Some(d) => d,
                 None => {
                     let Some(res) = prompt_conflict(
@@ -1181,7 +1261,9 @@ async fn run_upload_record(
                 }
             };
 
-            match decision {
+            match applicable_decision(Some(decision), can_resume)
+                .unwrap_or(SftpConflictDecision::Skip)
+            {
                 SftpConflictDecision::Skip => {
                     session.active_transfers.lock().remove(&record.transfer_id);
                     emit_progress(
@@ -1234,11 +1316,11 @@ async fn run_upload_record(
                         }
                     }
                 }
-                SftpConflictDecision::Resume if can_resume => {
+                SftpConflictDecision::Resume => {
                     resume_offset = target_size;
                     force_resume = true;
                 }
-                SftpConflictDecision::Resume | SftpConflictDecision::Overwrite => {}
+                SftpConflictDecision::Overwrite => {}
             }
         }
     }
@@ -1313,6 +1395,7 @@ async fn run_download_record(
     conflicts: &Arc<ConflictBroker>,
     sticky_decision: &Arc<Mutex<Option<SftpConflictDecision>>>,
     events: &EventSink,
+    cancel: CancellationToken,
 ) {
     let mut name = record
         .local_path
@@ -1320,16 +1403,20 @@ async fn run_download_record(
         .and_then(|n| n.to_str())
         .unwrap_or("file")
         .to_string();
-    let cancel = session.session_cancel.child_token();
-    session.active_transfers.lock().insert(
-        record.transfer_id.clone(),
-        ActiveTransferSlot {
-            emit_session_id: record.emit_session_id.clone(),
-            token: cancel.clone(),
-        },
-    );
 
-    let resumable_part = build_resumable_local_part_path(&record.local_path, &record.remote_path);
+    let resumable_part = build_local_part_path(&record.local_path, &record.transfer_id);
+    if force_resume {
+        if let Err(err) = refresh_download_checkpoint(session, &mut record, &resumable_part).await {
+            session.active_transfers.lock().remove(&record.transfer_id);
+            emit_record_status(
+                events,
+                &record,
+                SftpTransferStatus::Failed,
+                Some(err.to_string()),
+            );
+            return;
+        }
+    }
     let existing_part_len = fs::metadata(&resumable_part)
         .await
         .ok()
@@ -1355,41 +1442,111 @@ async fn run_download_record(
         None,
     );
 
-    let mut reserved_local_target = false;
-    if !use_resume {
-        if let Ok(local_meta) = fs::symlink_metadata(&record.local_path).await {
-            let target_size = local_meta.len();
-            let target_mtime = file_mtime_secs(&local_meta);
-            let can_resume_part = existing_part_len > 0 && existing_part_len < record.total_bytes;
-            let can_resume_target =
-                local_meta.is_file() && target_size > 0 && target_size < record.total_bytes;
-            let can_resume = can_resume_part || can_resume_target;
+    let mut renamed_target_guard = None;
+    if let Ok(local_meta) = fs::symlink_metadata(&record.local_path).await {
+        let target_size = local_meta.len();
+        let target_mtime = file_mtime_secs(&local_meta);
+        let can_resume_part = existing_part_len > 0 && existing_part_len < record.total_bytes;
+        let can_resume_target = !force_resume
+            && local_meta.is_file()
+            && target_size > 0
+            && target_size < record.total_bytes;
+        let can_resume = can_resume_part || can_resume_target;
 
-            let cached = *sticky_decision.lock();
-            let decision = match cached {
-                Some(SftpConflictDecision::Resume) if !can_resume => SftpConflictDecision::Overwrite,
-                Some(d) => d,
-                None => {
-                    let Some(res) = prompt_conflict(
-                        conflicts,
+        // A previous attempt may have failed before another transfer replaced the target.
+        let cached = if force_resume {
+            None
+        } else {
+            applicable_decision(*sticky_decision.lock(), can_resume)
+        };
+        use_resume = false;
+        let decision = match cached {
+            Some(d) => d,
+            None => {
+                let Some(res) = prompt_conflict(
+                    conflicts,
+                    events,
+                    &cancel,
+                    SftpConflictPrompt {
+                        prompt_id: Uuid::new_v4().to_string(),
+                        transfer_id: record.transfer_id.clone(),
+                        direction: SftpTransferDirection::Download,
+                        name: name.clone(),
+                        target_path: record.local_path.to_string_lossy().to_string(),
+                        batch_id: record.batch_id.clone(),
+                        source_size: Some(record.total_bytes),
+                        source_mtime: record.source_mtime,
+                        target_size: Some(target_size),
+                        target_mtime,
+                        can_resume,
+                    },
+                )
+                .await
+                else {
+                    session.active_transfers.lock().remove(&record.transfer_id);
+                    emit_progress(
                         events,
-                        &cancel,
-                        SftpConflictPrompt {
-                            prompt_id: Uuid::new_v4().to_string(),
-                            transfer_id: record.transfer_id.clone(),
-                            direction: SftpTransferDirection::Download,
-                            name: name.clone(),
-                            target_path: record.local_path.to_string_lossy().to_string(),
-                            batch_id: record.batch_id.clone(),
-                            source_size: Some(record.total_bytes),
-                            source_mtime: record.source_mtime,
-                            target_size: Some(target_size),
-                            target_mtime,
-                            can_resume,
-                        },
-                    )
-                    .await
-                    else {
+                        &record.transfer_id,
+                        &record.emit_session_id,
+                        SftpTransferDirection::Download,
+                        &name,
+                        &record.local_path.to_string_lossy(),
+                        &record.remote_path,
+                        record.total_bytes,
+                        0,
+                        0,
+                        None,
+                        record.batch_id.as_deref(),
+                        false,
+                        SftpTransferStatus::Cancelled,
+                        Some("已取消冲突等待".into()),
+                    );
+                    return;
+                };
+                if res.apply_all {
+                    *sticky_decision.lock() = Some(res.decision);
+                }
+                res.decision
+            }
+        };
+
+        match applicable_decision(Some(decision), can_resume).unwrap_or(SftpConflictDecision::Skip)
+        {
+            SftpConflictDecision::Skip => {
+                session.active_transfers.lock().remove(&record.transfer_id);
+                emit_progress(
+                    events,
+                    &record.transfer_id,
+                    &record.emit_session_id,
+                    SftpTransferDirection::Download,
+                    &name,
+                    &record.local_path.to_string_lossy(),
+                    &record.remote_path,
+                    record.total_bytes,
+                    record.total_bytes,
+                    0,
+                    Some(0),
+                    record.batch_id.as_deref(),
+                    false,
+                    SftpTransferStatus::Cancelled,
+                    Some("已跳过同名文件".into()),
+                );
+                return;
+            }
+            SftpConflictDecision::Rename => {
+                match reserve_unique_local_path(&record.local_path).await {
+                    Ok((claimed, guard)) => {
+                        renamed_target_guard = Some(guard);
+                        record.local_path = claimed;
+                        name = record
+                            .local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        session.store_record(record.clone());
+                    }
+                    Err(err) => {
                         session.active_transfers.lock().remove(&record.transfer_id);
                         emit_progress(
                             events,
@@ -1404,89 +1561,35 @@ async fn run_download_record(
                             0,
                             None,
                             record.batch_id.as_deref(),
-                            false,
-                            SftpTransferStatus::Cancelled,
-                            Some("已取消冲突等待".into()),
+                            true,
+                            SftpTransferStatus::Failed,
+                            Some(err.to_string()),
                         );
                         return;
-                    };
-                    if res.apply_all {
-                        *sticky_decision.lock() = Some(res.decision);
-                    }
-                    res.decision
-                }
-            };
-
-            match decision {
-                SftpConflictDecision::Skip => {
-                    session.active_transfers.lock().remove(&record.transfer_id);
-                    emit_progress(
-                        events,
-                        &record.transfer_id,
-                        &record.emit_session_id,
-                        SftpTransferDirection::Download,
-                        &name,
-                        &record.local_path.to_string_lossy(),
-                        &record.remote_path,
-                        record.total_bytes,
-                        record.total_bytes,
-                        0,
-                        Some(0),
-                        record.batch_id.as_deref(),
-                        false,
-                        SftpTransferStatus::Cancelled,
-                        Some("已跳过同名文件".into()),
-                    );
-                    return;
-                }
-                SftpConflictDecision::Rename => {
-                    match reserve_unique_local_path(&record.local_path).await {
-                        Ok(claimed) => {
-                            record.local_path = claimed;
-                            name = record
-                                .local_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("file")
-                                .to_string();
-                            reserved_local_target = true;
-                            session.store_record(record.clone());
-                        }
-                        Err(err) => {
-                            session.active_transfers.lock().remove(&record.transfer_id);
-                            emit_progress(
-                                events,
-                                &record.transfer_id,
-                                &record.emit_session_id,
-                                SftpTransferDirection::Download,
-                                &name,
-                                &record.local_path.to_string_lossy(),
-                                &record.remote_path,
-                                record.total_bytes,
-                                0,
-                                0,
-                                None,
-                                record.batch_id.as_deref(),
-                                true,
-                                SftpTransferStatus::Failed,
-                                Some(err.to_string()),
-                            );
-                            return;
-                        }
                     }
                 }
-                SftpConflictDecision::Resume if can_resume => {
-                    if !can_resume_part && can_resume_target {
-                        let _ = fs::copy(&record.local_path, &resumable_part).await;
-                    }
-                    use_resume = true;
-                }
-                SftpConflictDecision::Resume | SftpConflictDecision::Overwrite => {}
             }
+            SftpConflictDecision::Resume => {
+                if !can_resume_part && can_resume_target {
+                    if let Err(err) = fs::copy(&record.local_path, &resumable_part).await {
+                        let _ = fs::remove_file(&resumable_part).await;
+                        session.active_transfers.lock().remove(&record.transfer_id);
+                        emit_record_status(
+                            events,
+                            &record,
+                            SftpTransferStatus::Failed,
+                            Some(err.to_string()),
+                        );
+                        return;
+                    }
+                }
+                use_resume = true;
+            }
+            SftpConflictDecision::Overwrite => {}
         }
     }
 
-    let part_for_run = build_resumable_local_part_path(&record.local_path, &record.remote_path);
+    let part_for_run = build_local_part_path(&record.local_path, &record.transfer_id);
     let res = download_single_file_ext(
         &*session.sftp,
         &record.transfer_id,
@@ -1511,7 +1614,7 @@ async fn run_download_record(
 
     session.active_transfers.lock().remove(&record.transfer_id);
     if let Err(err) = res {
-        if reserved_local_target {
+        if renamed_target_guard.is_some() {
             let _ = fs::remove_file(&record.local_path).await;
         }
         let is_cancelled = matches!(err, SftpError::Cancelled);
@@ -1870,22 +1973,56 @@ fn build_local_part_path(local_path: &Path, transfer_id: &str) -> PathBuf {
     parent.join(format!(".{short_name}.{token}.orbit-part"))
 }
 
-fn build_resumable_local_part_path(local_path: &Path, remote_path: &str) -> PathBuf {
-    let parent = local_path.parent().unwrap_or_else(|| Path::new("."));
-    let raw_name = local_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-    let short_name = truncate_utf8_prefix(raw_name, MAX_TEMP_BASE_BYTES);
-    let mut hasher = Sha256::new();
-    hasher.update(remote_path.as_bytes());
-    let digest = hasher.finalize();
-    let mut hex_tag = String::with_capacity(12);
-    for &b in &digest[..6] {
-        use std::fmt::Write as _;
-        let _ = write!(hex_tag, "{b:02x}");
+// Shared by all SSH sessions. Hold the lock from conflict detection through the final rename.
+type DownloadLocks = HashMap<PathBuf, Weak<AsyncMutex<()>>>;
+static DOWNLOAD_LOCKS: LazyLock<Mutex<DownloadLocks>> = LazyLock::new(Mutex::default);
+
+async fn download_target_mutex(path: &Path) -> Arc<AsyncMutex<()>> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)
+        .await
+        .unwrap_or_else(|_| parent.to_owned());
+    let key = parent.join(path.file_name().unwrap_or_default());
+    // Case-fold conservatively on platforms with commonly case-insensitive volumes.
+    #[cfg(any(windows, target_vendor = "apple"))]
+    let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+    let mut locks = DOWNLOAD_LOCKS.lock();
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
     }
-    parent.join(format!(".{short_name}.{hex_tag}.orbit-part"))
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(AsyncMutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn lock_download_target(path: &Path) -> OwnedMutexGuard<()> {
+    download_target_mutex(path).await.lock_owned().await
+}
+
+async fn refresh_download_checkpoint(
+    session: &LiveSftpSession,
+    record: &mut TransferRecord,
+    part: &Path,
+) -> Result<(), SftpError> {
+    let meta = session
+        .sftp
+        .metadata(record.remote_path.as_str())
+        .await
+        .map_err(|err| SftpError::Protocol(err.to_string()))?;
+    let mtime = meta.mtime.map(i64::from);
+    if meta.size == Some(record.total_bytes) && mtime.is_some() && mtime == record.source_mtime {
+        return Ok(());
+    }
+    match fs::remove_file(part).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    record.total_bytes = meta.size.unwrap_or(0);
+    record.source_mtime = mtime;
+    session.store_record(record.clone());
+    Ok(())
 }
 
 pub(crate) async fn replace_remote_file<R: RemoteUploadOps>(
@@ -2302,7 +2439,9 @@ async fn reserve_unique_remote_path<R: RemoteUploadOps>(
     )))
 }
 
-async fn reserve_unique_local_path(original: &Path) -> Result<PathBuf, SftpError> {
+async fn reserve_unique_local_path(
+    original: &Path,
+) -> Result<(PathBuf, OwnedMutexGuard<()>), SftpError> {
     let parent = original.parent().unwrap_or_else(|| Path::new("."));
     let name = original
         .file_name()
@@ -2316,6 +2455,9 @@ async fn reserve_unique_local_path(original: &Path) -> Result<PathBuf, SftpError
             format!("{stem} ({idx}).{ext}")
         };
         let candidate = parent.join(candidate_name);
+        let Ok(guard) = download_target_mutex(&candidate).await.try_lock_owned() else {
+            continue;
+        };
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2324,7 +2466,7 @@ async fn reserve_unique_local_path(original: &Path) -> Result<PathBuf, SftpError
         {
             Ok(file) => {
                 drop(file);
-                return Ok(candidate);
+                return Ok((candidate, guard));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(SftpError::Io(err)),
@@ -2359,7 +2501,19 @@ pub(crate) fn map_file_type(ft: FileType) -> SftpEntryKind {
     }
 }
 
-fn emit_queued_record(events: &EventSink, rec: &TransferRecord) {
+fn applicable_decision(
+    decision: Option<SftpConflictDecision>,
+    can_resume: bool,
+) -> Option<SftpConflictDecision> {
+    decision.filter(|d| *d != SftpConflictDecision::Resume || can_resume)
+}
+
+fn emit_record_status(
+    events: &EventSink,
+    rec: &TransferRecord,
+    status: SftpTransferStatus,
+    error: Option<String>,
+) {
     let name = match rec.direction {
         SftpTransferDirection::Upload => remote_base_name(&rec.remote_path).unwrap_or_default(),
         SftpTransferDirection::Download => rec
@@ -2383,8 +2537,8 @@ fn emit_queued_record(events: &EventSink, rec: &TransferRecord) {
         None,
         rec.batch_id.as_deref(),
         false,
-        SftpTransferStatus::Queued,
-        None,
+        status,
+        error,
     );
 }
 
@@ -2423,6 +2577,9 @@ fn emit_progress(
         resumable,
     }));
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2739,7 +2896,7 @@ mod tests {
                 Err(SftpError::Protocol("network interrupted".into())),
             ],
         };
-        let resumable_part = build_resumable_local_part_path(&target, "/remote/report.txt");
+        let resumable_part = build_local_part_path(&target, "dl-fail-1");
         let err = download_single_file_ext(
             &failing_remote,
             "dl-fail-1",
@@ -2832,8 +2989,8 @@ mod tests {
             reserve_unique_local_path(&orig_local),
             reserve_unique_local_path(&orig_local)
         );
-        let l1 = l1.unwrap();
-        let l2 = l2.unwrap();
+        let (l1, _guard1) = l1.unwrap();
+        let (l2, _guard2) = l2.unwrap();
         assert_ne!(l1, l2);
         assert_ne!(l1, orig_local);
         assert_ne!(l2, orig_local);

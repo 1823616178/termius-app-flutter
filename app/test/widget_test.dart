@@ -17,6 +17,7 @@ import 'package:graphite_orbit/theme/orbit_theme.dart';
 import 'package:graphite_orbit/utils/display_corner_insets.dart';
 import 'package:graphite_orbit/utils/platform_file_io.dart';
 import 'package:graphite_orbit/utils/sftp_paths.dart';
+import 'package:graphite_orbit/widgets/dialogs.dart';
 import 'package:graphite_orbit/widgets/host_sidebar.dart';
 import 'package:graphite_orbit/widgets/hosts_page.dart';
 import 'package:graphite_orbit/widgets/orbit_ui.dart';
@@ -24,6 +25,7 @@ import 'package:graphite_orbit/widgets/settings_page.dart';
 import 'package:graphite_orbit/widgets/sftp_drawer.dart';
 import 'package:graphite_orbit/widgets/sftp_editor_dialog.dart';
 import 'package:graphite_orbit/widgets/sftp_local_pane.dart';
+import 'package:graphite_orbit/widgets/sftp_page.dart';
 import 'package:graphite_orbit/widgets/split_workspace.dart';
 import 'package:graphite_orbit/widgets/sync_page.dart';
 import 'package:graphite_orbit/widgets/terminal_pane.dart';
@@ -73,6 +75,34 @@ class _FakeOrbitBridge implements OrbitBridge {
   void dispose() {
     _events.close();
   }
+}
+
+class _TestListingDirectory extends Fake implements Directory {
+  _TestListingDirectory(this.path, this.entries);
+
+  @override
+  final String path;
+  final Stream<FileSystemEntity> entries;
+
+  @override
+  Directory get absolute => this;
+
+  @override
+  Future<bool> exists() async => true;
+
+  @override
+  Stream<FileSystemEntity> list({bool recursive = false, bool followLinks = true}) => entries;
+}
+
+class _TestListingFile extends Fake implements File {
+  _TestListingFile(this.path, this.readStat);
+
+  @override
+  final String path;
+  final Future<FileStat> Function() readStat;
+
+  @override
+  Future<FileStat> stat() => readStat();
 }
 
 void _mockSupportDirectory() {
@@ -1736,18 +1766,16 @@ void main() {
       expect(ctrl.pendingConflict?.promptId, 'p1');
       expect(ctrl.pendingConflictCount, 3);
 
-      await ctrl.resolveSftpConflict('resume', true);
+      await ctrl.resolveSftpConflict(ctrl.pendingConflict!, 'resume', true);
       await tester.pump();
 
       final resolveCalls = bridge.calls.where((c) => c.$1 == 'sftpResolveConflict').toList();
-      expect(resolveCalls, hasLength(2));
-      expect(resolveCalls[0].$2['promptId'], 'p1');
-      expect(resolveCalls[0].$2['decision'], 'resume');
-      // p2 had canResume == false, so cascading 'resume' safely maps to 'overwrite'
-      expect(resolveCalls[1].$2['promptId'], 'p2');
-      expect(resolveCalls[1].$2['decision'], 'overwrite');
-
-      // p3 belongs to batch-beta and is now at the head of the queue
+      expect(resolveCalls, hasLength(1));
+      expect(resolveCalls.single.$2['promptId'], 'p1');
+      expect(resolveCalls.single.$2['decision'], 'resume');
+      expect(ctrl.pendingConflict?.promptId, 'p2');
+      expect(ctrl.pendingConflictCount, 2);
+      await ctrl.resolveSftpConflict(ctrl.pendingConflict!, 'skip', false);
       expect(ctrl.pendingConflict?.promptId, 'p3');
       expect(ctrl.pendingConflictCount, 1);
 
@@ -1861,6 +1889,46 @@ void main() {
     expect(roots, contains('${Platform.environment['SystemDrive']}\\'));
   }, skip: !Platform.isWindows);
 
+  testWidgets('Local explorer shows a first page while later metadata is pending', (tester) async {
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    addTearDown(controller.dispose);
+    final pane = GlobalKey<SftpLocalExplorerPaneState>();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SftpLocalExplorerPane(
+        key: pane,
+        controller: controller,
+        initialPath: '',
+        remoteReady: true,
+        onUploadToRemote: (_) async {},
+        onDownloadFromRemoteDrop: (_, _) async {},
+        onDirectoryChanged: (_) {},
+      )),
+    ));
+    final metadata = File('pubspec.yaml').statSync();
+    final first = Completer<FileStat>();
+    final rest = Completer<FileStat>();
+    var started = 0;
+    final files = List.generate(24, (i) => _TestListingFile('folder/file-$i', () {
+      started++;
+      return i < 16 ? first.future : rest.future;
+    }));
+    final listing = IOOverrides.runZoned(
+      () => pane.currentState!.refresh(path: 'folder'),
+      createDirectory: (path) => _TestListingDirectory(path, Stream.fromIterable(files)),
+    );
+    await tester.pump();
+    expect(started, 16);
+    first.complete(metadata);
+    await tester.pump();
+    expect(started, 24);
+    expect(find.text('file-0'), findsOneWidget);
+    expect(find.text('file-16'), findsNothing);
+    rest.complete(metadata);
+    await listing;
+    await tester.pumpAndSettle();
+    expect(find.text('file-16'), findsOneWidget);
+  });
+
   testWidgets('Local explorer coalesces refreshes received during directory loading', (tester) async {
     final dir = Directory.systemTemp.createTempSync('orbit-local-refresh-');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -1908,6 +1976,7 @@ void main() {
       final localSubdir = Directory(p.join(localTempDir.path, 'empty'))..createSync();
       addTearDown(() => localTempDir.deleteSync(recursive: true));
 
+      final saveResponse = Completer<void>();
       final bridge = _FakeOrbitBridge();
       bridge.handler = (method, payload) async {
         if (method == 'openSshSession') {
@@ -1956,6 +2025,7 @@ void main() {
           };
         }
         if (method == 'sftpWriteFile') {
+          await saveResponse.future;
           return {
             'name': 'nginx.conf',
             'path': '/etc/nginx/nginx.conf',
@@ -2081,6 +2151,9 @@ void main() {
 
       final saveBtn = find.text(controller.strings.t('sftp.editor.save'));
       await tester.tap(saveBtn);
+      await tester.pump();
+      await tester.enterText(find.widgetWithText(TextField, 'worker_processes 4;'), 'worker_processes 8;');
+      saveResponse.complete();
       await tester.pump(const Duration(milliseconds: 350));
 
       final writeCalls = bridge.calls.where((c) => c.$1 == 'sftpWriteFile').toList();
@@ -2088,6 +2161,11 @@ void main() {
       expect(writeCalls.single.$2['path'], '/etc/nginx/nginx.conf');
       expect(writeCalls.single.$2['content'], 'worker_processes 4;');
       expect(writeCalls.single.$2['expectedMtime'], 1700000000);
+      await tester.tap(saveBtn);
+      await tester.pump();
+      final lastWrite = bridge.calls.lastWhere((c) => c.$1 == 'sftpWriteFile');
+      expect(lastWrite.$2['content'], 'worker_processes 8;');
+      expect(lastWrite.$2['expectedMtime'], 1700000050);
     },
   );
 
@@ -2493,6 +2571,313 @@ void main() {
       await tester.pump();
       expect(taps, 2);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'SFTP drawer conflict dialog stays scoped inside the SFTP file list without blocking the terminal',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = _FakeOrbitBridge()
+        ..handler = (method, payload) async => switch (method) {
+          'openSftp' => {'sftpSessionId': 'drawer-sftp-1', 'home': '/srv'},
+          'sftpList' => {
+            'path': '/srv',
+            'parentPath': '/',
+            'entries': [
+              {
+                'name': 'app.tar.gz',
+                'path': '/srv/app.tar.gz',
+                'kind': 'file',
+                'size': 2048,
+                'mode': 420,
+                'permissions': '-rw-r--r--',
+                'mtime': 1700000000,
+                'uid': 0,
+                'gid': 0,
+              },
+            ],
+          },
+          'listHosts' || 'listGroups' || 'listKnownHosts' => [],
+          _ => <String, dynamic>{},
+        };
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+      await _openTerminal(controller, 'drawer-conflict');
+      await tester.pumpAndSettle();
+      await controller.toggleSftpDrawer();
+      await tester.pumpAndSettle();
+
+      // Emit an upload transfer + conflict for the active drawer session, plus one for another session.
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-drawer-1',
+        'sessionId': 'drawer-sftp-1',
+        'direction': 'upload',
+        'name': 'app.tar.gz',
+        'localPath': 'C:\\tmp\\app.tar.gz',
+        'remotePath': '/srv/app.tar.gz',
+        'totalBytes': 4096,
+        'transferredBytes': 0,
+        'speedBps': 0,
+        'status': 'running',
+      });
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p-drawer-1',
+        'transferId': 'tx-drawer-1',
+        'batchId': 'batch-drawer',
+        'direction': 'upload',
+        'name': 'app.tar.gz',
+        'targetPath': '/srv/app.tar.gz',
+        'sourceSize': 4096,
+        'sourceMtime': 1700001000,
+        'targetSize': 2048,
+        'targetMtime': 1700000000,
+        'canResume': true,
+      });
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-other-1',
+        'sessionId': 'other-sftp-99',
+        'direction': 'upload',
+        'name': 'secret.env',
+        'localPath': 'C:\\tmp\\secret.env',
+        'remotePath': '/etc/secret.env',
+        'totalBytes': 128,
+        'transferredBytes': 0,
+        'speedBps': 0,
+        'status': 'running',
+      });
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p-other-1',
+        'transferId': 'tx-other-1',
+        'batchId': 'batch-drawer',
+        'direction': 'upload',
+        'name': 'secret.env',
+        'targetPath': '/etc/secret.env',
+        'sourceSize': 128,
+        'targetSize': 64,
+        'canResume': false,
+      });
+      await tester.pumpAndSettle();
+
+      // Conflict dialog is rendered ONLY inside the SftpDrawer's SftpConflictOverlay.
+      final overlayFinder = find.descendant(
+        of: find.byType(SftpDrawer),
+        matching: find.byType(SftpConflictOverlay),
+      );
+      final dialogFinder = find.byType(SftpConflictDialog);
+      final scrimFinder = find.byKey(const ValueKey('sftp-conflict-scrim'));
+      expect(overlayFinder, findsOneWidget);
+      expect(dialogFinder, findsOneWidget);
+      expect(
+        find.descendant(of: overlayFinder, matching: dialogFinder),
+        findsOneWidget,
+      );
+      expect(find.text('/srv/app.tar.gz'), findsOneWidget);
+      expect(find.text('/etc/secret.env'), findsNothing);
+      expect(find.textContaining('待处理'), findsNothing); // Only 1 conflict belongs to drawer-sftp-1
+
+      final overlayRect = tester.getRect(overlayFinder);
+      final scrimRect = tester.getRect(scrimFinder);
+      final dialogRect = tester.getRect(dialogFinder);
+      final terminalRect = tester.getRect(find.byType(TerminalViewport));
+      final headerRect = tester.getRect(find.textContaining('SFTP ·'));
+
+      expect(scrimRect, overlayRect);
+      expect(dialogRect.left, greaterThanOrEqualTo(overlayRect.left));
+      expect(dialogRect.right, lessThanOrEqualTo(overlayRect.right));
+      expect(dialogRect.top, greaterThanOrEqualTo(overlayRect.top));
+      expect(dialogRect.bottom, lessThanOrEqualTo(overlayRect.bottom));
+      expect(scrimRect.overlaps(terminalRect), isFalse);
+      expect(scrimRect.overlaps(headerRect), isFalse);
+      expect(tester.takeException(), isNull);
+
+      // Terminal pane remains directly interactive (not obscured by any global scrim).
+      await tester.tap(find.byType(TerminalViewport));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // Narrowing the SFTP drawer to minimum width (320px) stays inside bounds with zero overflow.
+      controller.setSftpDrawerWidth(320);
+      await tester.pumpAndSettle();
+      final narrowOverlayRect = tester.getRect(overlayFinder);
+      final narrowDialogRect = tester.getRect(dialogFinder);
+      expect(narrowDialogRect.left, greaterThanOrEqualTo(narrowOverlayRect.left));
+      expect(narrowDialogRect.right, lessThanOrEqualTo(narrowOverlayRect.right));
+      expect(tester.takeException(), isNull);
+
+      // Closing SFTP drawer does not show a global conflict popup; reopening via pane preserves session.
+      await controller.toggleSftpDrawer();
+      await tester.pumpAndSettle();
+      expect(find.byType(SftpConflictDialog), findsNothing);
+      expect(
+        find.byTooltip('${controller.strings.t('terminal.sftp')}（有文件冲突待确认）'),
+        findsOneWidget,
+      );
+
+      bridge.calls.clear();
+      await controller.toggleSftpDrawer(pane: controller.focusedPane);
+      await tester.pumpAndSettle();
+      expect(bridge.calls.where((c) => c.$1 == 'closeSftp'), isEmpty);
+      expect(find.byType(SftpConflictDialog), findsOneWidget);
+
+      // Resolving the conflict with applyAll only resolves drawer-sftp-1, leaving other-sftp-99 intact.
+      await tester.tap(find.text('对本次批量传输的后续冲突全部应用'));
+      await tester.pump();
+      await tester.tap(find.text('覆盖'));
+      await tester.pumpAndSettle();
+
+      final resolves = bridge.calls.where((c) => c.$1 == 'sftpResolveConflict').toList();
+      expect(resolves, hasLength(1));
+      expect(resolves.single.$2['promptId'], 'p-drawer-1');
+      expect(resolves.single.$2['decision'], 'overwrite');
+      expect(resolves.single.$2['applyAll'], isTrue);
+      expect(find.byType(SftpConflictDialog), findsNothing);
+      expect(controller.conflictsForSession('drawer-sftp-1'), isEmpty);
+      expect(controller.conflictsForSession('other-sftp-99'), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'SFTP page conflict dialog stays scoped to the active tab file list and badges background tabs',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      var sftpSeq = 0;
+      final bridge = _FakeOrbitBridge()
+        ..handler = (method, payload) async {
+          if (method == 'openSshSession') {
+            return {'sessionId': payload['sessionId']};
+          }
+          if (method == 'openSftp') {
+            sftpSeq++;
+            return {'sftpSessionId': 'page-sftp-$sftpSeq', 'home': '/data'};
+          }
+          if (method == 'sftpList') {
+            return {
+              'path': '/data',
+              'parentPath': '/',
+              'entries': [
+                {
+                  'name': 'release.zip',
+                  'path': '/data/release.zip',
+                  'kind': 'file',
+                  'size': 512,
+                  'mode': 420,
+                  'permissions': '-rw-r--r--',
+                  'mtime': 1700000000,
+                  'uid': 0,
+                  'gid': 0,
+                },
+              ],
+            };
+          }
+          if (method == 'listHosts' || method == 'listGroups' || method == 'listKnownHosts') {
+            return <dynamic>[];
+          }
+          return <String, dynamic>{};
+        };
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await controller.openQuickSftpTab(
+        name: 'Node-A',
+        username: 'root',
+        address: '10.0.0.1',
+        password: 'pw',
+      );
+      await controller.openQuickSftpTab(
+        name: 'Node-B',
+        username: 'root',
+        address: '10.0.0.2',
+        password: 'pw',
+      );
+      await tester.pumpAndSettle();
+
+      final tabA = controller.sftpTabs[0];
+      final tabB = controller.sftpTabs[1];
+      expect(tabA.sftpSessionId, 'page-sftp-1');
+      expect(tabB.sftpSessionId, 'page-sftp-2');
+      expect(controller.activeSftpTab?.tabId, tabB.tabId);
+
+      // Emit a conflict on background tabA while tabB is active.
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-tab-a',
+        'sessionId': 'page-sftp-1',
+        'direction': 'upload',
+        'name': 'release.zip',
+        'localPath': 'C:\\tmp\\release.zip',
+        'remotePath': '/data/release.zip',
+        'totalBytes': 1024,
+        'transferredBytes': 0,
+        'speedBps': 0,
+        'status': 'running',
+      });
+      bridge._events.add({
+        'type': 'sftpConflict',
+        'promptId': 'p-tab-a',
+        'transferId': 'tx-tab-a',
+        'direction': 'upload',
+        'name': 'release.zip',
+        'targetPath': '/data/release.zip',
+        'sourceSize': 1024,
+        'targetSize': 512,
+        'canResume': false,
+      });
+      await tester.pumpAndSettle();
+
+      // Background tabA conflict does NOT cover tabB, and tabA shows a warning badge.
+      expect(find.byType(SftpConflictDialog), findsNothing);
+      expect(find.byTooltip('有文件冲突待确认'), findsOneWidget);
+
+      // Switching to tabA displays the conflict dialog strictly inside SftpPage's file list overlay.
+      controller.activateSftpTab(tabA.tabId);
+      await tester.pumpAndSettle();
+
+      final pageOverlay = find.descendant(
+        of: find.byType(SftpPage),
+        matching: find.byType(SftpConflictOverlay),
+      );
+      final dialogFinder = find.byType(SftpConflictDialog);
+      expect(pageOverlay, findsOneWidget);
+      expect(dialogFinder, findsOneWidget);
+      final overlayRect = tester.getRect(pageOverlay);
+      final dialogRect = tester.getRect(dialogFinder);
+      final tabBarItemRect = tester.getRect(find.text('Node-A'));
+      expect(dialogRect.left, greaterThanOrEqualTo(overlayRect.left));
+      expect(dialogRect.right, lessThanOrEqualTo(overlayRect.right));
+      expect(dialogRect.top, greaterThanOrEqualTo(overlayRect.top));
+      expect(dialogRect.bottom, lessThanOrEqualTo(overlayRect.bottom));
+      expect(overlayRect.overlaps(tabBarItemRect), isFalse);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('跳过'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SftpConflictDialog), findsNothing);
+      expect(
+        bridge.calls.any(
+          (c) =>
+              c.$1 == 'sftpResolveConflict' &&
+              c.$2['promptId'] == 'p-tab-a' &&
+              c.$2['decision'] == 'skip',
+        ),
+        isTrue,
+      );
     },
   );
 }

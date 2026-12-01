@@ -257,6 +257,9 @@ class _SftpDrawerState extends State<SftpDrawer> {
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event, List<SftpEntryModel> entries) {
     if (!node.hasPrimaryFocus || event is! KeyDownEvent) return KeyEventResult.ignored;
     if (widget.controller.activeSftpSessionId == null) return KeyEventResult.ignored;
+    if (widget.controller.hasConflictsForSession(widget.controller.activeSftpSessionId)) {
+      return KeyEventResult.ignored;
+    }
 
     final hw = HardwareKeyboard.instance;
     final ctrl = hw.isControlPressed || hw.isMetaPressed;
@@ -774,74 +777,78 @@ class _SftpDrawerState extends State<SftpDrawer> {
                 ),
               // Virtualized directory list
               Expanded(
-                child: OrbitDirectionalEntrance(
-                  contentKey: contextKey,
-                  direction: _pathDirection,
-                  axis: Axis.vertical,
-                  distance: 7.0,
-                  child: ctrl.sftpLoading && (!ready || entries.isEmpty)
-                      ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                      : !ready
-                          ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(24),
-                                child: Text(
-                                  s.t('sftp.emptySession'),
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                child: SftpConflictOverlay(
+                  controller: ctrl,
+                  sessionId: ctrl.activeSftpSessionId,
+                  child: OrbitDirectionalEntrance(
+                    contentKey: contextKey,
+                    direction: _pathDirection,
+                    axis: Axis.vertical,
+                    distance: 7.0,
+                    child: ctrl.sftpLoading && (!ready || entries.isEmpty)
+                        ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                        : !ready
+                            ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(24),
+                                  child: Text(
+                                    s.t('sftp.emptySession'),
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                                  ),
+                                ),
+                              )
+                            : Focus(
+                                focusNode: _listFocusNode,
+                                onKeyEvent: (n, ev) => _handleKeyEvent(n, ev, entries),
+                                child: CustomScrollView(
+                                  key: ValueKey(contextKey),
+                                  slivers: [
+                                    SliverFixedExtentList(
+                                      itemExtent: 46,
+                                      delegate: SliverChildBuilderDelegate(
+                                        (context, index) {
+                                          final entry = entries[index];
+                                          final selected = _selected.contains(entry.path);
+                                          return OrbitStaggeredItem(
+                                            key: ValueKey('drw-sftp-${entry.path}'),
+                                            index: index,
+                                            staggerKey: ctrl.sftpPath,
+                                            maxIndex: 10,
+                                            offset: const Offset(0, 5),
+                                            child: _SftpDrawerEntryRow(
+                                              entry: entry,
+                                              selected: selected,
+                                              onTap: () {
+                                                if (_tapTracker.isDoubleTap(entry.path)) {
+                                                  _activateEntry(entry);
+                                                } else {
+                                                  _handleRowTap(entry, entries);
+                                                }
+                                              },
+                                              onSecondaryTapDown: (d) =>
+                                                  _openEntryMenu(d, entry, entries),
+                                              onLongPress: () => _openEntryMenu(
+                                                TapDownDetails(
+                                                  globalPosition: Offset(
+                                                    MediaQuery.sizeOf(context).width * 0.5,
+                                                    MediaQuery.sizeOf(context).height * 0.45,
+                                                  ),
+                                                ),
+                                                entry,
+                                                entries,
+                                              ),
+                                              onDownload: () => _downloadEntries([entry]),
+                                            ),
+                                          );
+                                        },
+                                        childCount: entries.length,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            )
-                          : Focus(
-                              focusNode: _listFocusNode,
-                              onKeyEvent: (n, ev) => _handleKeyEvent(n, ev, entries),
-                              child: CustomScrollView(
-                                key: ValueKey(contextKey),
-                                slivers: [
-                                  SliverFixedExtentList(
-                                    itemExtent: 46,
-                                    delegate: SliverChildBuilderDelegate(
-                                      (context, index) {
-                                        final entry = entries[index];
-                                        final selected = _selected.contains(entry.path);
-                                        return OrbitStaggeredItem(
-                                          key: ValueKey('drw-sftp-${entry.path}'),
-                                          index: index,
-                                          staggerKey: ctrl.sftpPath,
-                                          maxIndex: 10,
-                                          offset: const Offset(0, 5),
-                                          child: _SftpDrawerEntryRow(
-                                            entry: entry,
-                                            selected: selected,
-                                            onTap: () {
-                                              if (_tapTracker.isDoubleTap(entry.path)) {
-                                                _activateEntry(entry);
-                                              } else {
-                                                _handleRowTap(entry, entries);
-                                              }
-                                            },
-                                            onSecondaryTapDown: (d) =>
-                                                _openEntryMenu(d, entry, entries),
-                                            onLongPress: () => _openEntryMenu(
-                                              TapDownDetails(
-                                                globalPosition: Offset(
-                                                  MediaQuery.sizeOf(context).width * 0.5,
-                                                  MediaQuery.sizeOf(context).height * 0.45,
-                                                ),
-                                              ),
-                                              entry,
-                                              entries,
-                                            ),
-                                            onDownload: () => _downloadEntries([entry]),
-                                          ),
-                                        );
-                                      },
-                                      childCount: entries.length,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                  ),
                 ),
               ),
               // Disk space summary strip

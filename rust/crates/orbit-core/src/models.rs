@@ -240,7 +240,7 @@ fn default_frame_rate() -> u16 {
     120
 }
 
-fn default_sftp_concurrency() -> u8 {
+pub fn default_sftp_concurrency() -> u8 {
     4
 }
 

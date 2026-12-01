@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
 import '../models/orbit_models.dart';
+import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
 
@@ -182,6 +183,117 @@ class _PasswordPromptDialogState extends State<PasswordPromptDialog> {
   }
 }
 
+class SftpConflictOverlay extends StatelessWidget {
+  const SftpConflictOverlay({
+    super.key,
+    required this.controller,
+    required this.sessionId,
+    required this.child,
+    this.borderRadius,
+  });
+
+  final WorkbenchController controller;
+  final String? sessionId;
+  final Widget child;
+  final BorderRadius? borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = OrbitMotion.reduced(context);
+    final switcherLayout = OrbitMotion.switcherLayoutOf(context);
+    final duration = OrbitMotion.durationOf(context, OrbitMotion.modal);
+    final reverseDuration = OrbitMotion.durationOf(
+      context,
+      const Duration(milliseconds: 140),
+    );
+
+    return ListenableBuilder(
+      listenable: controller,
+      child: child,
+      builder: (context, listChild) {
+        final conflicts = controller.conflictsForSession(sessionId);
+        final prompt = conflicts.firstOrNull;
+        final stack = Stack(
+          fit: StackFit.expand,
+          children: [
+            IgnorePointer(
+              ignoring: prompt != null,
+              child: ExcludeFocus(
+                excluding: prompt != null,
+                child: listChild!,
+              ),
+            ),
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: prompt == null,
+                child: AnimatedSwitcher(
+                  duration: duration,
+                  reverseDuration: reverseDuration,
+                  layoutBuilder: switcherLayout,
+                  switchInCurve: OrbitMotion.out,
+                  switchOutCurve: OrbitMotion.inCurve,
+                  transitionBuilder: OrbitMotion.fadeTransitionOf(context),
+                  child: prompt == null
+                      ? const SizedBox.shrink()
+                      : SizedBox.expand(
+                          key: const ValueKey('sftp-conflict-scrim'),
+                          child: ColoredBox(
+                            color: Colors.black.withValues(alpha: 0.58),
+                            child: Center(
+                              child: SingleChildScrollView(
+                                primary: false,
+                                padding: const EdgeInsets.all(10),
+                                child: AnimatedSwitcher(
+                                  duration: duration,
+                                  reverseDuration: reverseDuration,
+                                  layoutBuilder: switcherLayout,
+                                  switchInCurve: OrbitMotion.out,
+                                  switchOutCurve: OrbitMotion.inCurve,
+                                  transitionBuilder: (card, animation) {
+                                    final progress =
+                                        reduced ? kAlwaysCompleteAnimation : animation;
+                                    return FadeTransition(
+                                      opacity: progress,
+                                      child: ScaleTransition(
+                                        scale: Tween<double>(begin: 0.96, end: 1.0)
+                                            .chain(CurveTween(curve: OrbitMotion.spring))
+                                            .animate(progress),
+                                        child: card,
+                                      ),
+                                    );
+                                  },
+                                  child: SftpConflictDialog(
+                                    key: ValueKey('conflict-${prompt.promptId}'),
+                                    prompt: prompt,
+                                    queuedCount: conflicts.length,
+                                    onResolve: (decision, applyAll) =>
+                                        controller.resolveSftpConflict(
+                                      prompt,
+                                      decision,
+                                      applyAll,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+            ),
+          ],
+        );
+
+        final radius = borderRadius;
+        if (radius != null) {
+          return ClipRRect(borderRadius: radius, child: stack);
+        }
+        return ClipRect(child: stack);
+      },
+    );
+  }
+}
+
 class SftpConflictDialog extends StatefulWidget {
   const SftpConflictDialog({
     super.key,
@@ -213,129 +325,225 @@ class _SftpConflictDialogState extends State<SftpConflictDialog> {
     final c = context.orbit;
     final p = widget.prompt;
     final hasMeta = p.sourceSize != null || p.targetSize != null;
+    final dialogTheme = Theme.of(context).dialogTheme;
 
-    return AlertDialog(
-      title: Row(
-        children: [
-          Icon(LucideIcons.fileWarning, size: 18, color: c.accentPrimary),
-          const SizedBox(width: 8),
-          const Expanded(child: Text('目标文件已存在')),
-          if (widget.queuedCount > 1)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: c.accentPrimarySoft,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(color: c.accentPrimaryRing),
-              ),
-              child: Text(
-                '+${widget.queuedCount - 1} 待处理',
-                style: TextStyle(color: c.accentPrimary, fontSize: 11),
-              ),
-            ),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 480),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '目标路径已存在同名文件，请对比属性后选择处理方式：',
-              style: TextStyle(color: c.textSecondary, fontSize: 12.5),
-            ),
-            const SizedBox(height: 10),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: c.appBg,
-                borderRadius: BorderRadius.circular(5),
-                border: Border.all(color: c.border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    p.targetPath,
-                    style: TextStyle(
-                      color: c.textPrimary,
-                      fontFamily: 'JetBrains Mono',
-                      fontSize: 12,
-                    ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth.isFinite && constraints.maxWidth < 430;
+        final stackedMeta = constraints.maxWidth.isFinite && constraints.maxWidth < 340;
+        final cardPadding = compact
+            ? const EdgeInsets.fromLTRB(14, 13, 14, 12)
+            : const EdgeInsets.fromLTRB(20, 18, 20, 16);
+        final btnPad = compact
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 7)
+            : null;
+        final btnMinSize = compact ? const Size(0, 32) : null;
+
+        final sourceBox = _ConflictMetaBox(
+          title: p.direction == 'upload' ? '本次上传 (本地)' : '本次下载 (远端)',
+          sizeText: p.sourceSize != null ? formatBytes(p.sourceSize!) : '—',
+          timeText: _formatConflictTime(p.sourceMtime),
+          highlight: true,
+        );
+        final targetBox = _ConflictMetaBox(
+          title: p.direction == 'upload' ? '已存在目标 (远端)' : '已存在目标 (本地)',
+          sizeText: p.targetSize != null ? formatBytes(p.targetSize!) : '—',
+          timeText: _formatConflictTime(p.targetMtime),
+          highlight: false,
+        );
+
+        return Semantics(
+          scopesRoute: true,
+          explicitChildNodes: true,
+          label: '目标文件已存在',
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Material(
+              color: dialogTheme.backgroundColor ?? c.surface1,
+              surfaceTintColor: Colors.transparent,
+              elevation: dialogTheme.elevation ?? 16,
+              shadowColor: dialogTheme.shadowColor ?? Colors.black87,
+              shape: dialogTheme.shape ??
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    side: BorderSide(color: c.accentPrimaryRing),
                   ),
-                  if (hasMeta) ...[
-                    const SizedBox(height: 8),
-                    Divider(color: c.borderSubtle, height: 1),
-                    const SizedBox(height: 8),
+              child: Padding(
+                padding: cardPadding,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     Row(
                       children: [
-                        Expanded(
-                          child: _ConflictMetaBox(
-                            title: p.direction == 'upload' ? '本次上传 (本地)' : '本次下载 (远端)',
-                            sizeText: p.sourceSize != null ? formatBytes(p.sourceSize!) : '—',
-                            timeText: _formatConflictTime(p.sourceMtime),
-                            highlight: true,
-                          ),
-                        ),
+                        Icon(LucideIcons.fileWarning, size: compact ? 16 : 18, color: c.accentPrimary),
                         const SizedBox(width: 8),
                         Expanded(
-                          child: _ConflictMetaBox(
-                            title: p.direction == 'upload' ? '已存在目标 (远端)' : '已存在目标 (本地)',
-                            sizeText: p.targetSize != null ? formatBytes(p.targetSize!) : '—',
-                            timeText: _formatConflictTime(p.targetMtime),
-                            highlight: false,
+                          child: Text(
+                            '目标文件已存在',
+                            style: (dialogTheme.titleTextStyle ??
+                                    Theme.of(context).textTheme.titleMedium)
+                                ?.copyWith(
+                              fontSize: compact ? 14.5 : 16,
+                              color: c.textPrimary,
+                            ),
                           ),
                         ),
+                        if (widget.queuedCount > 1)
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: c.accentPrimarySoft,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: c.accentPrimaryRing),
+                            ),
+                            child: Text(
+                              '+${widget.queuedCount - 1} 待处理',
+                              style: TextStyle(color: c.accentPrimary, fontSize: 11),
+                            ),
+                          ),
                       ],
                     ),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(height: 10),
-            InkWell(
-              borderRadius: BorderRadius.circular(4),
-              onTap: () => setState(() => _applyAll = !_applyAll),
-              child: Row(
-                children: [
-                  Checkbox(
-                    value: _applyAll,
-                    onChanged: (v) => setState(() => _applyAll = v ?? false),
-                  ),
-                  Expanded(
-                    child: Text(
-                      '对本次批量传输的后续冲突全部应用',
-                      style: TextStyle(color: c.textSecondary, fontSize: 12),
+                    SizedBox(height: compact ? 8 : 10),
+                    Text(
+                      '目标路径已存在同名文件，请对比属性后选择处理方式：',
+                      style: TextStyle(
+                        color: c.textSecondary,
+                        fontSize: compact ? 12 : 12.5,
+                      ),
                     ),
-                  ),
-                ],
+                    SizedBox(height: compact ? 8 : 10),
+                    Container(
+                      width: double.infinity,
+                      padding: EdgeInsets.all(compact ? 8 : 10),
+                      decoration: BoxDecoration(
+                        color: c.appBg,
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            p.targetPath,
+                            style: TextStyle(
+                              color: c.textPrimary,
+                              fontFamily: 'JetBrains Mono',
+                              fontSize: compact ? 11.5 : 12,
+                            ),
+                          ),
+                          if (hasMeta) ...[
+                            const SizedBox(height: 8),
+                            Divider(color: c.borderSubtle, height: 1),
+                            const SizedBox(height: 8),
+                            if (stackedMeta) ...[
+                              SizedBox(width: double.infinity, child: sourceBox),
+                              const SizedBox(height: 6),
+                              SizedBox(width: double.infinity, child: targetBox),
+                            ] else
+                              Row(
+                                children: [
+                                  Expanded(child: sourceBox),
+                                  const SizedBox(width: 8),
+                                  Expanded(child: targetBox),
+                                ],
+                              ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    SizedBox(height: compact ? 6 : 10),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(4),
+                      onTap: () => setState(() => _applyAll = !_applyAll),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          children: [
+                            Checkbox(
+                              value: _applyAll,
+                              visualDensity: compact
+                                  ? VisualDensity.compact
+                                  : VisualDensity.standard,
+                              materialTapTargetSize: compact
+                                  ? MaterialTapTargetSize.shrinkWrap
+                                  : MaterialTapTargetSize.padded,
+                              onChanged: (v) => setState(() => _applyAll = v ?? false),
+                            ),
+                            if (compact) const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                '对本次批量传输的后续冲突全部应用',
+                                style: TextStyle(
+                                  color: c.textSecondary,
+                                  fontSize: compact ? 11.5 : 12,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    SizedBox(height: compact ? 10 : 14),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: Wrap(
+                        alignment: WrapAlignment.end,
+                        spacing: compact ? 6 : 8,
+                        runSpacing: compact ? 6 : 8,
+                        children: [
+                          TextButton(
+                            style: btnPad != null
+                                ? TextButton.styleFrom(
+                                    padding: btnPad,
+                                    minimumSize: btnMinSize,
+                                  )
+                                : null,
+                            onPressed: () => widget.onResolve('skip', _applyAll),
+                            child: const Text('跳过'),
+                          ),
+                          OutlinedButton(
+                            style: btnPad != null
+                                ? OutlinedButton.styleFrom(
+                                    padding: btnPad,
+                                    minimumSize: btnMinSize,
+                                  )
+                                : null,
+                            onPressed: () => widget.onResolve('rename', _applyAll),
+                            child: const Text('自动重命名'),
+                          ),
+                          if (p.canResume)
+                            OutlinedButton.icon(
+                              style: btnPad != null
+                                  ? OutlinedButton.styleFrom(
+                                      padding: btnPad,
+                                      minimumSize: btnMinSize,
+                                    )
+                                  : null,
+                              onPressed: () => widget.onResolve('resume', _applyAll),
+                              icon: Icon(LucideIcons.play, size: 13, color: c.accentSecondary),
+                              label: Text('断点续传', style: TextStyle(color: c.accentSecondary)),
+                            ),
+                          ElevatedButton(
+                            style: btnPad != null
+                                ? ElevatedButton.styleFrom(
+                                    padding: btnPad,
+                                    minimumSize: btnMinSize,
+                                  )
+                                : null,
+                            onPressed: () => widget.onResolve('overwrite', _applyAll),
+                            child: const Text('覆盖'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => widget.onResolve('skip', _applyAll),
-          child: const Text('跳过'),
-        ),
-        OutlinedButton(
-          onPressed: () => widget.onResolve('rename', _applyAll),
-          child: const Text('自动重命名'),
-        ),
-        if (p.canResume)
-          OutlinedButton.icon(
-            onPressed: () => widget.onResolve('resume', _applyAll),
-            icon: Icon(LucideIcons.play, size: 13, color: c.accentSecondary),
-            label: Text('断点续传', style: TextStyle(color: c.accentSecondary)),
           ),
-        ElevatedButton(
-          onPressed: () => widget.onResolve('overwrite', _applyAll),
-          child: const Text('覆盖'),
-        ),
-      ],
+        );
+      },
     );
   }
 }

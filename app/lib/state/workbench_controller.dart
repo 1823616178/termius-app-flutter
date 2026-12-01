@@ -312,6 +312,18 @@ class WorkbenchController extends ChangeNotifier {
   final _conflictQueue = <SftpConflictPromptModel>[];
   SftpConflictPromptModel? get pendingConflict => _conflictQueue.firstOrNull;
   int get pendingConflictCount => _conflictQueue.length;
+
+  List<SftpConflictPromptModel> conflictsForSession(String? sessionId) {
+    if (sessionId == null || sessionId.isEmpty) return const [];
+    return _conflictQueue
+        .where((p) => _transfers[p.transferId]?.sessionId == sessionId)
+        .toList(growable: false);
+  }
+
+  bool hasConflictsForSession(String? sessionId) {
+    if (sessionId == null || sessionId.isEmpty) return false;
+    return _conflictQueue.any((p) => _transfers[p.transferId]?.sessionId == sessionId);
+  }
   PasswordPromptRequest? pendingPassword;
   String? noticeMessage;
   Timer? _noticeTimer;
@@ -664,6 +676,11 @@ class WorkbenchController extends ChangeNotifier {
         }
         _transferUpdates.value++;
 
+        if (item.isActive &&
+            (previous == null || previous.sessionId != item.sessionId) &&
+            _conflictQueue.any((p) => p.transferId == item.transferId)) {
+          notifyListeners();
+        }
         if (!item.isActive) {
           final waiter = _downloadWaiters.remove(item.transferId);
           if (waiter != null && !waiter.isCompleted) {
@@ -822,15 +839,22 @@ class WorkbenchController extends ChangeNotifier {
     }
   }
 
-  Future<void> resolveSftpConflict(String decision, bool applyAll) async {
-    final prompt = pendingConflict;
-    if (prompt == null) return;
-    _conflictQueue.removeWhere((c) => c.promptId == prompt.promptId);
+  Future<void> resolveSftpConflict(
+    SftpConflictPromptModel prompt,
+    String decision,
+    bool applyAll,
+  ) async {
+    final idx = _conflictQueue.indexWhere((c) => c.promptId == prompt.promptId);
+    if (idx < 0) return;
+    _conflictQueue.removeAt(idx);
 
+    final sessionId = _transfers[prompt.transferId]?.sessionId;
     final cascaded = <SftpConflictPromptModel>[];
     if (applyAll && prompt.batchId != null && prompt.batchId!.isNotEmpty) {
       _conflictQueue.removeWhere((other) {
-        if (other.batchId == prompt.batchId) {
+        if ((decision != 'resume' || other.canResume) &&
+            other.batchId == prompt.batchId &&
+            _transfers[other.transferId]?.sessionId == sessionId) {
           cascaded.add(other);
           return true;
         }
@@ -845,11 +869,10 @@ class WorkbenchController extends ChangeNotifier {
       'applyAll': applyAll,
     });
     for (final other in cascaded) {
-      final mappedDecision = (decision == 'resume' && !other.canResume) ? 'overwrite' : decision;
       unawaited(
         bridge.invoke('sftpResolveConflict', {
           'promptId': other.promptId,
-          'decision': mappedDecision,
+          'decision': decision,
           'applyAll': true,
         }).catchError((_) {}),
       );
@@ -1561,10 +1584,16 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> toggleSftpDrawer({TerminalPaneState? pane}) async {
     if (pane != null) {
+      final reuseExisting = !sftpDrawerOpen &&
+          activeSftpSshSessionId == pane.sessionId &&
+          activeSftpSessionId != null &&
+          sftpError == null;
       sftpDrawerOpen = true;
       page = OrbitPage.workspace;
       notifyListeners();
-      await attachSftpToSshSession(pane.sessionId, pane.title);
+      if (!reuseExisting) {
+        await attachSftpToSshSession(pane.sessionId, pane.title);
+      }
       return;
     }
     sftpDrawerOpen = !sftpDrawerOpen;
@@ -1906,7 +1935,6 @@ class WorkbenchController extends ChangeNotifier {
       'remoteDir': targetRemoteDir ?? sftpPath,
       'localPaths': localPaths,
       'speedLimitBps': preferences.sftpSpeedLimitBps,
-      'concurrency': preferences.sftpConcurrency,
       'preserveMtime': preferences.sftpPreserveMtime,
     });
     if (res is Map<String, dynamic>) {
@@ -1927,7 +1955,6 @@ class WorkbenchController extends ChangeNotifier {
       'remotePaths': remotePaths,
       'localDir': localDir,
       'speedLimitBps': preferences.sftpSpeedLimitBps,
-      'concurrency': preferences.sftpConcurrency,
       'preserveMtime': preferences.sftpPreserveMtime,
     });
     if (res is Map<String, dynamic>) {
@@ -2444,7 +2471,6 @@ class WorkbenchController extends ChangeNotifier {
       'remoteDir': targetRemoteDir ?? tab.currentPath,
       'localPaths': localPaths,
       'speedLimitBps': preferences.sftpSpeedLimitBps,
-      'concurrency': preferences.sftpConcurrency,
       'preserveMtime': preferences.sftpPreserveMtime,
     });
     if (res is Map<String, dynamic>) {
@@ -2466,7 +2492,6 @@ class WorkbenchController extends ChangeNotifier {
       'remotePaths': entries.map((e) => e.path).toList(),
       'localDir': localDir,
       'speedLimitBps': preferences.sftpSpeedLimitBps,
-      'concurrency': preferences.sftpConcurrency,
       'preserveMtime': preferences.sftpPreserveMtime,
     });
     if (res is Map<String, dynamic>) {

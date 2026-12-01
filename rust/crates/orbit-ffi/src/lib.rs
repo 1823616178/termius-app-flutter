@@ -191,6 +191,7 @@ impl SftpLeaseRegistry {
         let mut guard = self.inner.lock();
         let sftp = guard.by_ssh.get(ssh_session_id)?.clone();
         let lease_id = Uuid::new_v4().to_string();
+        sftp.register_lease(&lease_id);
         guard.leases.insert(lease_id.clone(), Arc::clone(&sftp));
         guard
             .ssh_leases
@@ -211,6 +212,7 @@ impl SftpLeaseRegistry {
         let mut guard = self.inner.lock();
         let lease_id = Uuid::new_v4().to_string();
         if let Some(existing) = guard.by_ssh.get(ssh_session_id).cloned() {
+            existing.register_lease(&lease_id);
             guard.leases.insert(lease_id.clone(), Arc::clone(&existing));
             guard
                 .ssh_leases
@@ -222,6 +224,7 @@ impl SftpLeaseRegistry {
             guard
                 .by_ssh
                 .insert(ssh_session_id.to_string(), Arc::clone(&fresh));
+            fresh.register_lease(&lease_id);
             guard.leases.insert(lease_id.clone(), Arc::clone(&fresh));
             guard
                 .ssh_leases
@@ -742,6 +745,9 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let _guard = core.preferences_lock.lock();
             core.db.save_preferences(&prefs)?;
             core.sftp_limiter.set_limit_bps(prefs.sftp_speed_limit_bps);
+            for sftp in core.sftp_sessions.all_sessions() {
+                sftp.set_file_concurrency(prefs.sftp_concurrency.into());
+            }
             let appearance = terminal_appearance(&prefs);
             for sess in core.sessions.connected_values() {
                 sess.set_frame_rate(prefs.terminal_frame_rate);
@@ -1169,8 +1175,12 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             }
             let ssh = get_session(core, &ssh_session_id)?;
             let fresh = LiveSftpSession::open_from_ssh(&ssh).await?;
-            let (lease_id, active_sftp, redundant) =
-                core.sftp_sessions.register_or_reuse(&ssh_session_id, fresh);
+            let (lease_id, active_sftp, redundant) = {
+                let _guard = core.preferences_lock.lock();
+                let prefs = core.db.load_preferences().unwrap_or_default();
+                fresh.set_file_concurrency(prefs.sftp_concurrency.into());
+                core.sftp_sessions.register_or_reuse(&ssh_session_id, fresh)
+            };
             if let Some(extra) = redundant {
                 tokio::spawn(async move { extra.close().await });
             }
@@ -1302,8 +1312,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .get("concurrency")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
-                .unwrap_or(prefs.sftp_concurrency as usize)
-                .clamp(1, 16);
+                .unwrap_or(orbit_sftp::MAX_CONCURRENT_FILES);
             let preserve_mtime = payload
                 .get("preserveMtime")
                 .and_then(Value::as_bool)
@@ -1350,8 +1359,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .get("concurrency")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
-                .unwrap_or(prefs.sftp_concurrency as usize)
-                .clamp(1, 16);
+                .unwrap_or(orbit_sftp::MAX_CONCURRENT_FILES);
             let preserve_mtime = payload
                 .get("preserveMtime")
                 .and_then(Value::as_bool)
