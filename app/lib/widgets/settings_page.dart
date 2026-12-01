@@ -353,6 +353,8 @@ class SettingsPage extends StatelessWidget {
     void save(PanelTypography value) => controller.updatePreferences(
       controller.preferences.copyWith(panelTypography: value),
     );
+    final effectiveHeadingLatin =
+        p.heading.id == 'follow-panel' ? p.body : p.heading;
     return [
       _fontSetting(
         context,
@@ -360,6 +362,18 @@ class SettingsPage extends StatelessWidget {
         p.body,
         FontRole.panel,
         (v) => save(p.copyWith(body: v)),
+        script: FontScript.latin,
+      ),
+      _fontSetting(
+        context,
+        t('typography.bodyCjkFont'),
+        p.bodyCjk,
+        FontRole.panel,
+        (v) => save(p.copyWith(bodyCjk: v)),
+        script: FontScript.cjk,
+        description: isCjkFontChoice(p.body) && p.bodyCjk.id != autoCjkFontId
+            ? t('typography.cjkShadowedHint')
+            : null,
       ),
       _fontSetting(
         context,
@@ -367,6 +381,20 @@ class SettingsPage extends StatelessWidget {
         p.heading,
         FontRole.display,
         (v) => save(p.copyWith(heading: v)),
+        script: FontScript.latin,
+      ),
+      _fontSetting(
+        context,
+        t('typography.headingCjkFont'),
+        p.headingCjk,
+        FontRole.display,
+        (v) => save(p.copyWith(headingCjk: v)),
+        script: FontScript.cjk,
+        description:
+            isCjkFontChoice(effectiveHeadingLatin) &&
+                p.headingCjk.id != autoCjkFontId
+            ? t('typography.cjkShadowedHint')
+            : null,
       ),
       _TypographySlider(
         t('typography.size'),
@@ -450,7 +478,11 @@ class SettingsPage extends StatelessWidget {
     final p = controller.preferences;
     final term = p.terminalTypography;
     final t = controller.strings.t;
-    final families = resolveFontStack(term.font, FontRole.terminal);
+    final families = resolveFontStack(
+      term.font,
+      FontRole.terminal,
+      cjkChoice: term.cjkFont,
+    );
     void save(TerminalTypography value) => controller.updatePreferences(
       controller.preferences.copyWith(terminalTypography: value),
     );
@@ -461,6 +493,19 @@ class SettingsPage extends StatelessWidget {
         term.font,
         FontRole.terminal,
         (v) => save(term.copyWith(font: v)),
+        script: FontScript.latin,
+      ),
+      _fontSetting(
+        context,
+        t('typography.terminalCjkFont'),
+        term.cjkFont,
+        FontRole.terminal,
+        (v) => save(term.copyWith(cjkFont: v)),
+        script: FontScript.cjk,
+        description:
+            isCjkFontChoice(term.font) && term.cjkFont.id != autoCjkFontId
+            ? t('typography.cjkShadowedHint')
+            : null,
       ),
       _TypographySlider(t('typography.size'), p.terminalFontSize, 10, 28, 18, (
         v,
@@ -575,25 +620,41 @@ class SettingsPage extends StatelessWidget {
     String label,
     FontChoice choice,
     FontRole role,
-    ValueChanged<FontChoice> save,
-  ) {
+    ValueChanged<FontChoice> save, {
+    FontScript script = FontScript.latin,
+    String? description,
+  }) {
     final t = controller.strings.t;
+    final wantCjk = script == FontScript.cjk;
     final ids = {
+      if (wantCjk) autoCjkFontId,
       if (role == FontRole.display) 'follow-panel',
       ...fontPresets.entries
-          .where((e) => e.value.roles.contains(role))
+          .where(
+            (e) => e.value.roles.contains(role) && e.value.isCjk == wantCjk,
+          )
           .map((e) => e.key),
-      ...systemFontIds(role),
+      ...systemFontIds(role, script: script),
       'custom',
       choice.id,
     };
     String display(String id) => switch (id) {
+      autoCjkFontId => t('typography.autoCjk'),
       'embedded-lxgw-wenkai' => t('typography.wenkai'),
       'embedded-lxgw-wenkai-mono' => t('typography.wenkaiMono'),
       'embedded-smiley-sans' => t('typography.smileySans'),
+      'system-sarasa-term-sc' => t('typography.sarasaTermSc'),
+      'system-microsoft-yahei' => t('typography.microsoftYaHei'),
+      'system-stzhongsong' => t('typography.stZhongsong'),
+      'system-kaiti' => t('typography.kaiti'),
+      'system-fangsong' => t('typography.fangsong'),
+      'os:DengXian' => t('typography.dengxian'),
+      'os:SimHei' => t('typography.simhei'),
+      'os:SimSun' => t('typography.simsun'),
       'system-default-ui' => t('typography.system'),
       'system-default-display' => t('typography.systemHeading'),
-      'follow-panel' => t('typography.followPanel'),
+      'follow-panel' =>
+        wantCjk ? t('typography.followPanelCjk') : t('typography.followPanel'),
       'custom' =>
         choice.custom.isEmpty ? t('typography.customFont') : choice.custom,
       _ =>
@@ -602,6 +663,7 @@ class SettingsPage extends StatelessWidget {
     };
     return _RowSetting(
       label: label,
+      description: description,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

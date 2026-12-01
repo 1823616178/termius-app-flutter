@@ -246,8 +246,24 @@ ThemeData buildOrbitTheme({
       textMuted: color('muted'),
     );
   }
-  final body = resolveFontStack(typography.body, FontRole.panel);
-  final heading = resolveFontStack(typography.heading, FontRole.display, panelStack: body);
+  final body = resolveFontStack(
+    typography.body,
+    FontRole.panel,
+    cjkChoice: typography.bodyCjk,
+  );
+  final bodyLatin = resolvePrimaryFamilies(
+    typography.body,
+    FontRole.panel,
+  ).toList(growable: false);
+  final bodyCjk = resolveCjkFamilies(typography.bodyCjk, FontRole.panel);
+  final heading = resolveFontStack(
+    typography.heading,
+    FontRole.display,
+    cjkChoice: typography.headingCjk,
+    panelStack: body,
+    panelLatinStack: bodyLatin,
+    panelCjkStack: bodyCjk,
+  );
   final bodyStyle = TextStyle(
     color: tokens.textPrimary,
     height: typography.lineHeight,

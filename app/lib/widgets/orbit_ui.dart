@@ -45,15 +45,18 @@ class OrbitTapSerialTracker {
 /// Shared physical motion durations, curves, and haptic helpers for Graphite Orbit.
 abstract final class OrbitMotion {
   static const Duration fast = Duration(milliseconds: 125);
-  static const Duration normal = Duration(milliseconds: 185);
-  static const Duration page = Duration(milliseconds: 210);
+  static const Duration normal = Duration(milliseconds: 200);
+  static const Duration page = Duration(milliseconds: 230);
   static const Duration modal = Duration(milliseconds: 200);
 
-  /// Silky quintic-out deceleration curve strictly bounded within [0.0, 1.0].
-  static const Curve out = Cubic(0.18, 1.0, 0.32, 1.0);
+  /// Bounded ease-out for colors, opacity and short entrances.
+  static const Curve out = Cubic(0.22, 0.68, 0.28, 1.0);
+
+  /// Ease into and out of a change in position.
+  static const Curve travel = Cubic(0.35, 0.0, 0.2, 1.0);
 
   /// Subtle damped spring curve for [AnimatedScale] / [ScaleTransition] / [AnimatedSlide] ONLY.
-  static const Curve spring = Cubic(0.22, 1.14, 0.36, 1.0);
+  static const Curve spring = Cubic(0.24, 0.8, 0.32, 1.06);
 
   /// Clean acceleration curve for exiting overlays/sheets.
   static const Curve inCurve = Cubic(0.4, 0.0, 1.0, 1.0);
@@ -396,7 +399,7 @@ class OrbitDirectionalEntrance extends StatefulWidget {
     this.direction = 1,
     this.axis = Axis.horizontal,
     this.distance = 10.0,
-    this.duration = const Duration(milliseconds: 185),
+    this.duration = OrbitMotion.normal,
     this.enabled = true,
   });
 
@@ -471,7 +474,7 @@ class _OrbitDirectionalEntranceState extends State<OrbitDirectionalEntrance>
         final offset =
             widget.axis == Axis.horizontal ? Offset(shift, 0) : Offset(0, shift);
         return Opacity(
-          opacity: ui.lerpDouble(0.82, 1.0, t)!,
+          opacity: ui.lerpDouble(0.90, 1.0, t)!,
           child: Transform.translate(
             offset: offset,
             child: child,
@@ -482,7 +485,7 @@ class _OrbitDirectionalEntranceState extends State<OrbitDirectionalEntrance>
   }
 }
 
-/// Shared-axis switcher for top-level navigation pages (Fade + directional micro-slide + subtle scale).
+/// Crossfades navigation pages with a short, fixed-distance entrance.
 class OrbitSharedAxisPageSwitcher extends StatefulWidget {
   const OrbitSharedAxisPageSwitcher({
     super.key,
@@ -512,51 +515,43 @@ class _OrbitSharedAxisPageSwitcherState
     }
   }
 
+  Widget _transition(Widget child, Animation<double> animation) {
+    // Each page keeps its entrance direction if navigation reverses mid-flight.
+    final shift = 8.0 * _direction;
+    final offset = widget.axis == Axis.vertical ? Offset(0, shift) : Offset(shift, 0);
+    return AnimatedBuilder(
+      animation: animation,
+      child: child,
+      builder: (context, child) {
+        final t = OrbitMotion.reduced(context) ? 1.0 : animation.value;
+        return Opacity(
+          opacity: t,
+          child: Transform.translate(offset: offset * (1.0 - t), child: child),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final reduced = OrbitMotion.reduced(context);
-    final incomingKey = widget.child.key;
     return AnimatedSwitcher(
       duration: reduced ? Duration.zero : OrbitMotion.page,
       reverseDuration: reduced ? Duration.zero : const Duration(milliseconds: 145),
       switchInCurve: OrbitMotion.out,
-      switchOutCurve: OrbitMotion.inCurve,
-      layoutBuilder: OrbitMotion.switcherLayoutOf(context),
-      transitionBuilder: (child, animation) {
-        final isIncoming =
-            child.key == incomingKey && animation.status != AnimationStatus.reverse;
-        final progress = reduced ? kAlwaysCompleteAnimation : animation;
-        final shift = (isIncoming ? 0.022 : -0.016) * _direction;
-        final slideOffset = widget.axis == Axis.vertical
-            ? Offset(0, shift)
-            : Offset(shift, 0);
-        return IgnorePointer(
-          ignoring: !isIncoming,
-          child: ExcludeFocus(
-            excluding: !isIncoming,
-            child: FadeTransition(
-              opacity: progress.drive(CurveTween(
-                curve: isIncoming
-                    ? const Interval(0.12, 1.0, curve: Curves.easeOut)
-                    : const Interval(0.45, 1.0, curve: Curves.easeOut),
-              )),
-              child: SlideTransition(
-                position: Tween<Offset>(
-                  begin: slideOffset,
-                  end: Offset.zero,
-                ).animate(progress),
-                child: ScaleTransition(
-                  scale: Tween<double>(
-                    begin: isIncoming ? 0.992 : 0.996,
-                    end: 1.0,
-                  ).animate(progress),
-                  child: child,
-                ),
-              ),
+      switchOutCurve: Curves.linear,
+      layoutBuilder: (current, previous) => Stack(
+        alignment: Alignment.center,
+        children: [
+          for (final page in [if (!reduced) ...previous, ?current])
+            IgnorePointer(
+              key: page.key,
+              ignoring: page != current,
+              child: ExcludeFocus(excluding: page != current, child: page),
             ),
-          ),
-        );
-      },
+        ],
+      ),
+      transitionBuilder: _transition,
       child: widget.child,
     );
   }

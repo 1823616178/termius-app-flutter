@@ -666,7 +666,6 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                   direction: _pathDirection,
                   axis: Axis.vertical,
                   distance: 6.0,
-                  duration: const Duration(milliseconds: 170),
                   child: _loading
                       ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
                       : visible.isEmpty

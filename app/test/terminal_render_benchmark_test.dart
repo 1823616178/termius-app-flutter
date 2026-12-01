@@ -132,6 +132,30 @@ Uint8List buildBenchSnapshotBytes({
 }
 
 void main() {
+  test('distant pane and status changes reuse intervening bands with the new native snapshot', () {
+    const rows = 60;
+    const cellsEnd = ViewportSnapshot.headerBytes + rows * ViewportSnapshot.cellBytes;
+    ViewportSnapshot read(List<int> mask) {
+      final trailer = cellsEnd + mask.length;
+      final bytes = Uint8List(trailer + ViewportSnapshot.damageTrailerBytes);
+      final data = ByteData.sublistView(bytes);
+      data.setUint16(8, 1, Endian.little);
+      data.setUint16(10, rows, Endian.little);
+      data.setUint32(28, rows, Endian.little);
+      bytes.setAll(cellsEnd, mask);
+      data.setUint64(trailer, 1, Endian.little);
+      data.setUint16(trailer + 10, rows, Endian.little);
+      return ViewportSnapshot(bytes)..bindNativeUpdate(bytes.length);
+    }
+
+    final sparse = read([1, 0, 0, 0, 0, 0, 0, 8]);
+    expect(sparse.prefersFullPaint, isFalse);
+    expect(List.generate(sparse.damageBandCount, sparse.bandChanged),
+        [true, false, false, false, false, false, false, true]);
+    expect(read(List.filled(8, 255)).prefersFullPaint, isTrue);
+    expect(read([]).prefersFullPaint, isTrue); // Legacy range-only trailer.
+  });
+
   testWidgets('incremental rows, cursor-only updates and atlas recycling preserve visible pixels', (tester) async {
     tester.view.devicePixelRatio = 3;
     tester.view.physicalSize = const Size(2400, 1500);

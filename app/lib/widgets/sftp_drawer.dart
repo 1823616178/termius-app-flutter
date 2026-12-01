@@ -779,7 +779,6 @@ class _SftpDrawerState extends State<SftpDrawer> {
                   direction: _pathDirection,
                   axis: Axis.vertical,
                   distance: 7.0,
-                  duration: const Duration(milliseconds: 175),
                   child: ctrl.sftpLoading && (!ready || entries.isEmpty)
                       ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
                       : !ready

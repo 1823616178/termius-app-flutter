@@ -621,6 +621,7 @@ class ViewportSnapshot {
   static const int headerBytes = 32;
   static const int cellBytes = 16;
   static const int damageTrailerBytes = 12;
+  static const int rowsPerDamageByte = 8;
 
   static const int modeAltScreen = 1 << 0;
   static const int modeBracketedPaste = 1 << 1;
@@ -649,6 +650,7 @@ class ViewportSnapshot {
   int damageBase = 0;
   int firstChangedRow = 0;
   int endChangedRow = 0;
+  int _damageMaskOffset = 0;
   int generation = 0;
   int cols = 0;
   int rows = 0;
@@ -676,6 +678,7 @@ class ViewportSnapshot {
     modeFlags = _data.getUint16(26, Endian.little);
     cellCount = _data.getUint32(28, Endian.little);
     damageBase = 0;
+    _damageMaskOffset = 0;
     firstChangedRow = 0;
     endChangedRow = rows;
   }
@@ -686,6 +689,30 @@ class ViewportSnapshot {
     damageBase = _data.getUint64(trailer, Endian.little);
     firstChangedRow = _data.getUint16(trailer + 8, Endian.little);
     endChangedRow = _data.getUint16(trailer + 10, Endian.little);
+    final cellsEnd = headerBytes + cellCount * cellBytes;
+    if (trailer == cellsEnd + damageBandCount) _damageMaskOffset = cellsEnd;
+  }
+
+  int get damageBandCount => (rows + rowsPerDamageByte - 1) ~/ rowsPerDamageByte;
+
+  bool bandChanged(int band) {
+    if (_damageMaskOffset != 0 && damageBase != 0) {
+      return bytes[_damageMaskOffset + band] != 0;
+    }
+    final first = band * rowsPerDamageByte;
+    return first < endChangedRow && first + rowsPerDamageByte > firstChangedRow;
+  }
+
+  bool get prefersFullPaint {
+    if (damageBase == 0) return true;
+    if ((endChangedRow - firstChangedRow) * 2 <= rows) return false;
+    if (_damageMaskOffset == 0) return true;
+    final bands = damageBandCount;
+    var changed = 0;
+    for (var i = 0; i < bands; i++) {
+      if (bandChanged(i)) changed++;
+    }
+    return changed * 2 > bands;
   }
 
   bool get bracketedPaste => (modeFlags & modeBracketedPaste) != 0;

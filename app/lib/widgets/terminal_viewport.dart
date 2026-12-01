@@ -145,6 +145,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final typography = prefs.terminalTypography;
     return (
       font: typography.font,
+      cjkFont: typography.cjkFont,
       size: prefs.terminalFontSize,
       height: prefs.terminalLineHeight,
       spacing: typography.letterSpacing,
@@ -1813,7 +1814,7 @@ final class _TerminalParagraphs {
 
 // Keep recorded text for eight-row bands while the terminal sends sparse updates.
 class _RowPictures {
-  static const bandHeight = 8;
+  static const bandHeight = ViewportSnapshot.rowsPerDamageByte;
   final pictures = <ui.Picture>[];
   int generation = 0;
   int? background;
@@ -1877,13 +1878,12 @@ class _TerminalCanvasPainter extends CustomPainter {
     final snap = getSnapshot();
     if (snap == null || snap.cols == 0 || snap.rows == 0) return;
 
-    final changedRows = snap.endChangedRow - snap.firstChangedRow;
-    if (snap.damageBase == 0 || changedRows * 2 > snap.rows) {
+    if (snap.prefersFullPaint) {
       rowPictures.clear();
       _paintRows(canvas, snap, 0, snap.rows);
       return;
     }
-    final bandCount = (snap.rows + _RowPictures.bandHeight - 1) ~/ _RowPictures.bandHeight;
+    final bandCount = snap.damageBandCount;
     final reuse = rowPictures.pictures.length == bandCount &&
         rowPictures.background == defaultBg.toARGB32() &&
         (rowPictures.generation == snap.damageBase || rowPictures.generation == snap.generation);
@@ -1891,8 +1891,7 @@ class _TerminalCanvasPainter extends CustomPainter {
     for (var band = 0; band < bandCount; band++) {
       final first = band * _RowPictures.bandHeight;
       final end = (first + _RowPictures.bandHeight).clamp(0, snap.rows);
-      final bandChanged = first < snap.endChangedRow && end > snap.firstChangedRow;
-      if (!reuse || (rowPictures.generation != snap.generation && bandChanged)) {
+      if (!reuse || (rowPictures.generation != snap.generation && snap.bandChanged(band))) {
         final recorder = ui.PictureRecorder();
         _paintRows(Canvas(recorder), snap, first, end);
         final picture = recorder.endRecording();

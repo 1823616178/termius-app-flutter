@@ -857,7 +857,7 @@ impl HeadlessTerminal {
     }
 
     /// Writes a complete, directly readable snapshot into the inactive display slot.
-    /// The 12-byte trailer records base generation and changed rows [first, end).
+    /// A bit per changed row precedes the legacy 12-byte base/range trailer.
     /// Only the last two sets of modified rows need writing when alternating slots.
     pub fn try_update_viewport(
         &self,
@@ -875,7 +875,8 @@ impl HeadlessTerminal {
         }
         let rows = state.term.screen_lines();
         let stride = state.term.columns() * SNAPSHOT_CELL_BYTES;
-        let trailer = SNAPSHOT_HEADER_BYTES + rows * stride;
+        let cells_end = SNAPSHOT_HEADER_BYTES + rows * stride;
+        let trailer = cells_end + rows.div_ceil(8);
         let needed = trailer + 12;
         if out.len() < needed {
             return Some(SnapshotEncodeResult::BufferTooSmall { needed });
@@ -904,25 +905,35 @@ impl HeadlessTerminal {
         };
         let mut first = rows;
         let mut end = 0;
+        out[cells_end..trailer].fill(0);
         if partial {
             // Bring this inactive slot up to the previous generation before applying damage.
-            let mut repair = 0..rows;
-            if previous[trailer..trailer + 8] == out[..8] {
-                let first_row = &previous[trailer + 8..trailer + 10];
-                let start = u16::from_le_bytes(first_row.try_into().unwrap()) as usize;
-                let end_row = &previous[trailer + 10..needed];
-                let stop = u16::from_le_bytes(end_row.try_into().unwrap()) as usize;
-                if start <= stop && stop <= rows {
-                    repair = start..stop;
+            if previous[trailer..trailer + 8] == out[..8] && out[..8] != [0; 8] {
+                for row in 0..rows {
+                    if previous[cells_end + row / 8] & (1 << (row % 8)) != 0 {
+                        let start = SNAPSHOT_HEADER_BYTES + row * stride;
+                        out[start..start + stride].copy_from_slice(&previous[start..start + stride]);
+                    }
                 }
+            } else {
+                out[SNAPSHOT_HEADER_BYTES..cells_end].copy_from_slice(&previous[SNAPSHOT_HEADER_BYTES..cells_end]);
             }
-            let bytes = (SNAPSHOT_HEADER_BYTES + repair.start * stride)
-                ..(SNAPSHOT_HEADER_BYTES + repair.end * stride);
-            out[bytes.clone()].copy_from_slice(&previous[bytes]);
             for &row in &dirty {
                 Self::encode_rows(&state, row..row + 1, out);
+            }
+        } else {
+            Self::encode_rows(&state, 0..rows, out);
+            dirty.clear();
+            if can_patch {
+                // A multiplexer may redraw every pane to change just its status line.
+                dirty.extend(0..rows);
+            }
+        }
+        if can_patch {
+            for &row in &dirty {
                 let start = SNAPSHOT_HEADER_BYTES + row * stride;
                 if out[start..start + stride] != previous[start..start + stride] {
+                    out[cells_end + row / 8] |= 1 << (row % 8);
                     first = first.min(row);
                     end = row + 1;
                 }
@@ -931,12 +942,11 @@ impl HeadlessTerminal {
                 first = 0;
             }
         } else {
-            Self::encode_rows(&state, 0..rows, out);
             first = 0;
             end = rows;
         }
         Self::encode_header(&state, generation, out);
-        let base = if partial { last_generation } else { 0 };
+        let base = if can_patch { last_generation } else { 0 };
         out[trailer..trailer + 8].copy_from_slice(&base.to_le_bytes());
         out[trailer + 8..trailer + 10].copy_from_slice(&(first as u16).to_le_bytes());
         out[trailer + 10..needed].copy_from_slice(&(end as u16).to_le_bytes());
@@ -1608,16 +1618,26 @@ mod tests {
         let mut generation = 0;
         let mut pull = |force: bool| {
             let len = vt.snapshot_byte_len();
-            spare.resize(len + 12, 0);
+            let mask_bytes = vt.inner.lock().term.screen_lines().div_ceil(8);
+            let trailer = len + mask_bytes;
+            spare.resize(trailer + 12, 0);
             let base = if force { 0 } else { generation };
             assert_eq!(vt.try_update_viewport(base, &previous, &mut spare[..8]),
-                Some(SnapshotEncodeResult::BufferTooSmall { needed: len + 12 }));
+                Some(SnapshotEncodeResult::BufferTooSmall { needed: trailer + 12 }));
             assert_eq!(vt.try_update_viewport(base, &previous, &mut spare),
-                Some(SnapshotEncodeResult::Written(len + 12)));
+                Some(SnapshotEncodeResult::Written(trailer + 12)));
             let reference = vt.encode_viewport_snapshot(0).unwrap();
             assert_eq!(&spare[..len], reference.as_slice());
-            let first = u16::from_le_bytes(spare[len + 8..len + 10].try_into().unwrap());
-            let end = u16::from_le_bytes(spare[len + 10..len + 12].try_into().unwrap());
+            let first = u16::from_le_bytes(spare[trailer + 8..trailer + 10].try_into().unwrap());
+            let end = u16::from_le_bytes(spare[trailer + 10..trailer + 12].try_into().unwrap());
+            if spare[trailer..trailer + 8] != [0; 8] {
+                let stride = usize::from(u16::from_le_bytes(spare[8..10].try_into().unwrap())) * SNAPSHOT_CELL_BYTES;
+                for (row, cells) in spare[SNAPSHOT_HEADER_BYTES..len].chunks_exact(stride).enumerate() {
+                    let start = SNAPSHOT_HEADER_BYTES + row * stride;
+                    assert_eq!(spare[len + row / 8] & (1 << (row % 8)) != 0,
+                        cells != &previous[start..start + stride], "row {row}");
+                }
+            }
             generation = u64::from_le_bytes(spare[..8].try_into().unwrap());
             std::mem::swap(&mut previous, &mut spare);
             (first, end)
@@ -1653,6 +1673,14 @@ mod tests {
         pull(false);
         vt.set_appearance(TerminalAppearance::from_theme("jade-ink"));
         assert_eq!(pull(false), (0, 16));
+        vt.advance(b"\x1b[2J\x1b[Hpane A\x1b[8;1Hunchanged\x1b[16;1Hstatus A");
+        pull(false);
+        // tmux can replay stable pane contents while updating the top and status rows.
+        vt.advance(b"\x1b[2J\x1b[Hpane B\x1b[8;1Hunchanged\x1b[16;1Hstatus B");
+        assert_eq!(pull(false), (0, 16));
+        let len = vt.snapshot_byte_len();
+        assert_eq!(&previous[len..len + 2], &[1, 0x80]);
+        assert_ne!(&previous[len + 2..len + 10], &[0; 8]);
     }
 
     #[test]
@@ -1661,7 +1689,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let vt = HeadlessTerminal::new(200, 60, TerminalAppearance::from_theme("orbit-vivid"), None);
-        let mut previous = vec![0; vt.snapshot_byte_len() + 12];
+        let mut previous = vec![0; vt.snapshot_byte_len() + 60_usize.div_ceil(8) + 12];
         let mut next = previous.clone();
         let mut generation = 0;
         let mut reference = vec![0; vt.snapshot_byte_len()];

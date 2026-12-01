@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphite_orbit/models/orbit_models.dart';
+import 'package:graphite_orbit/models/typography_preferences.dart';
 import 'package:graphite_orbit/widgets/terminal_glyph_atlas.dart';
 
 void main() {
@@ -12,6 +13,7 @@ void main() {
   test('TerminalGlyphAtlas prewarms ASCII, tints TrueColor accurately via drawRawAtlas, and caches CJK/ligatures', () async {
     const spec = (
       font: (id: 'embedded-jetbrains-mono', custom: ''),
+      cjkFont: (id: autoCjkFontId, custom: ''),
       size: 16.0,
       height: 1.25,
       spacing: 0.0,
@@ -145,6 +147,39 @@ void main() {
       '=== ATLAS LOOKUP BENCH [200x60 x 60 frames = 720,000 cells] ===\n'
       'Color-decoupled atlas lookup: ${(swLookup.elapsedMicroseconds / 60.0).toStringAsFixed(1)} us/frame '
       '(pages=${atlas.pageCount}, 0 Paragraph layouts during steady state)',
+    );
+  });
+
+  test('TerminalGlyphLayout places explicit CJK font ahead of default CJK fallback and changes spec equality', () {
+    const baseSpec = (
+      font: (id: 'embedded-jetbrains-mono', custom: ''),
+      cjkFont: (id: autoCjkFontId, custom: ''),
+      size: 14.0,
+      height: 1.28,
+      spacing: 0.0,
+      weight: 400,
+      boldWeight: 600,
+      ligatures: true,
+      devicePixelRatio: 1.0,
+    );
+    const customCjkSpec = (
+      font: (id: 'embedded-jetbrains-mono', custom: ''),
+      cjkFont: (id: 'system-microsoft-yahei', custom: ''),
+      size: 14.0,
+      height: 1.28,
+      spacing: 0.0,
+      weight: 400,
+      boldWeight: 600,
+      ligatures: true,
+      devicePixelRatio: 1.0,
+    );
+
+    expect(baseSpec == customCjkSpec, isFalse);
+    final layout = TerminalGlyphLayout(customCjkSpec);
+    expect(layout.fontFamily, 'JetBrains Mono');
+    expect(
+      layout.fontFallback.indexOf('Microsoft YaHei UI'),
+      lessThan(layout.fontFallback.indexOf('Orbit CJK Mono')),
     );
   });
 }

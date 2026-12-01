@@ -11,6 +11,7 @@ import 'package:graphite_orbit/bridge/orbit_bridge.dart';
 import 'package:graphite_orbit/l10n/strings.dart';
 import 'package:graphite_orbit/main.dart';
 import 'package:graphite_orbit/models/orbit_models.dart';
+import 'package:graphite_orbit/models/typography_preferences.dart';
 import 'package:graphite_orbit/state/workbench_controller.dart';
 import 'package:graphite_orbit/theme/orbit_theme.dart';
 import 'package:graphite_orbit/utils/display_corner_insets.dart';
@@ -152,6 +153,48 @@ void main() {
     final deletes = bridge.calls.where((call) => call.$1 == 'deleteHost');
     expect(deletes.single.$2, {'id': host.id});
     await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('Tab indicator can reverse in flight without shifting tab widths', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    final first = await _openTerminal(controller, 'deploy');
+    final second = await _openTerminal(controller, 'admin');
+    await tester.pumpAndSettle();
+    final firstTab = _terminalDragSource(first);
+    final bounds = tester.getRect(firstTab);
+    final segments = find.descendant(
+      of: find.byType(WorkspaceTabStrip),
+      matching: find.byWidgetPredicate((w) => w is FractionalTranslation && w.child is ColoredBox),
+    );
+    double position() => tester.widget<FractionalTranslation>(segments.first).translation.dx;
+
+    expect(position(), 1);
+    await tester.tap(firstTab);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final mid = position();
+    expect(mid, allOf(greaterThan(0), lessThan(1)));
+    expect(tester.getRect(firstTab), bounds);
+    await tester.tap(_terminalDragSource(second));
+    await tester.pump();
+    expect(position(), closeTo(mid, 0.001));
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(position(), greaterThan(mid));
+
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    await tester.pump();
+    expect(position(), 1);
+    await tester.tap(firstTab);
+    await tester.pump();
+    expect(position(), 0);
+    expect(tester.getRect(firstTab), bounds);
   });
 
   testWidgets('Dragging terminal tabs previews other tabs and restores selection on cancel or reorder', (tester) async {
@@ -648,6 +691,107 @@ void main() {
     await tester.pumpAndSettle();
     expect(MediaQuery.textScalerOf(tester.element(find.byType(SettingsPage))).scale(13), 20);
     expect(find.byType(SelectionArea), findsOneWidget);
+  });
+
+  testWidgets('Separate Latin and CJK font selectors update theme, terminal stack, and persist preferences', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(960, 1200));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    controller.setPage(OrbitPage.settings);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    Future<void> pickFont(String rowLabel, String optionText) async {
+      final row = find.ancestor(of: find.text(rowLabel), matching: find.byType(Row)).first;
+      final dropdown = find.descendant(of: row, matching: find.byType(DropdownButton<String>));
+      await tester.ensureVisible(dropdown);
+      await tester.tap(dropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(optionText).last);
+      await tester.pumpAndSettle();
+    }
+
+    final tab = await _openTerminal(controller, 'deploy');
+    controller.setPage(OrbitPage.settings);
+    await tester.pumpAndSettle();
+    await pickFont('正文英文字体', 'Inter');
+    await pickFont('正文中文字体', 'Orbit 楷体（源自霞鹜文楷）');
+    await pickFont('标题英文字体', 'Cinzel');
+    await pickFont('标题中文字体', '得意黑');
+    await pickFont('终端英文字体', 'Maple Mono');
+    await pickFont('终端中文字体', '微软雅黑 (Microsoft YaHei UI)');
+
+    final context = tester.element(find.byType(SettingsPage));
+    final theme = Theme.of(context);
+    expect(theme.textTheme.bodyMedium?.fontFamily, 'Inter');
+    final tabLabel = find.descendant(of: _terminalDragSource(tab), matching: find.byType(RichText));
+    final tabStyle = tester.widget<RichText>(tabLabel).text.style!;
+    expect(tabStyle.fontFamily, 'Inter');
+    expect(tabStyle.fontFamilyFallback, theme.textTheme.bodySmall!.fontFamilyFallback);
+    expect(
+      theme.textTheme.bodyMedium?.fontFamilyFallback?.indexOf('Orbit CJK Kai'),
+      lessThan(theme.textTheme.bodyMedium!.fontFamilyFallback!.indexOf('Microsoft YaHei UI')),
+    );
+    expect(theme.textTheme.titleMedium?.fontFamily, 'Cinzel');
+    expect(
+      theme.textTheme.titleMedium?.fontFamilyFallback?.indexOf('Smiley Sans'),
+      lessThan(theme.textTheme.titleMedium!.fontFamilyFallback!.indexOf('STZhongsong')),
+    );
+
+    final prefs = controller.preferences;
+    expect(prefs.panelTypography.body.id, 'embedded-inter');
+    expect(prefs.panelTypography.bodyCjk.id, 'embedded-lxgw-wenkai');
+    expect(prefs.panelTypography.heading.id, 'embedded-cinzel');
+    expect(prefs.panelTypography.headingCjk.id, 'embedded-smiley-sans');
+    expect(prefs.terminalTypography.font.id, 'embedded-maple-mono');
+    expect(prefs.terminalTypography.cjkFont.id, 'system-microsoft-yahei');
+
+    final lastSave = bridge.calls.where((call) => call.$1 == 'savePreferences').last.$2;
+    expect(lastSave['panelTypography']['bodyCjk']['id'], 'embedded-lxgw-wenkai');
+    expect(lastSave['panelTypography']['headingCjk']['id'], 'embedded-smiley-sans');
+    expect(lastSave['terminalTypography']['cjkFont']['id'], 'system-microsoft-yahei');
+
+    // Legacy JSON without CJK fields deserializes cleanly to auto-cjk.
+    final legacyPanel = PanelTypography.fromJson({
+      'body': {'id': 'embedded-inter', 'custom': ''},
+      'heading': {'id': 'follow-panel', 'custom': ''},
+    });
+    final legacyTerm = TerminalTypography.fromJson({
+      'font': {'id': 'embedded-fira-code', 'custom': ''},
+    });
+    expect(legacyPanel.bodyCjk.id, autoCjkFontId);
+    expect(legacyPanel.headingCjk.id, autoCjkFontId);
+    expect(legacyTerm.cjkFont.id, autoCjkFontId);
+
+    // Heading CJK can independently follow panel body CJK.
+    final bodyCjkTheme = buildOrbitTheme(
+      highContrast: false,
+      typography: const PanelTypography(
+        body: (id: 'embedded-inter', custom: ''),
+        bodyCjk: (id: 'embedded-lxgw-wenkai', custom: ''),
+        heading: (id: 'embedded-cinzel', custom: ''),
+        headingCjk: (id: 'follow-panel', custom: ''),
+      ),
+    );
+    expect(bodyCjkTheme.textTheme.titleMedium?.fontFamily, 'Cinzel');
+    expect(
+      bodyCjkTheme.textTheme.titleMedium?.fontFamilyFallback?.indexOf('Orbit CJK Kai'),
+      lessThan(bodyCjkTheme.textTheme.titleMedium!.fontFamilyFallback!.indexOf('Microsoft YaHei UI')),
+    );
+
+    // Shadowed hint appears if a legacy CJK font is present in the Latin slot.
+    await controller.updatePreferences(
+      prefs.copyWith(
+        panelTypography: prefs.panelTypography.copyWith(
+          body: (id: 'embedded-lxgw-wenkai', custom: ''),
+          bodyCjk: (id: 'system-microsoft-yahei', custom: ''),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('当前英文字体已包含中文，可能会覆盖此处的中文字体设置。'), findsOneWidget);
   });
 
   testWidgets('A stale fingerprint dialog cannot confirm the next queued host', (tester) async {

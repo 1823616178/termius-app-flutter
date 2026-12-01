@@ -29,11 +29,14 @@ class WorkspaceTabStrip extends StatefulWidget {
 }
 
 class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   final _listKey = GlobalKey();
   final _tabKeys = <WorkspaceTabState, GlobalKey>{};
   final _scrollController = ScrollController();
   late final Ticker _scrollTicker;
+  late final AnimationController _indicator;
+  String? _selectedId;
+  int _selectedIndex = -1;
   Duration _lastScrollTick = Duration.zero;
   Offset? _dragPosition;
   _TabDropSpot? _dropSpot;
@@ -42,10 +45,43 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
   void initState() {
     super.initState();
     _scrollTicker = createTicker(_tickScroll);
+    _indicator = AnimationController.unbounded(vsync: this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncIndicator();
+  }
+
+  @override
+  void didUpdateWidget(covariant WorkspaceTabStrip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncIndicator();
+  }
+
+  void _syncIndicator() {
+    final controller = widget.controller;
+    final id = controller.page == OrbitPage.workspace ? controller.activeTabId : null;
+    final index = id == null ? -1 : controller.tabs.indexWhere((tab) => tab.tabId == id);
+    final snap = OrbitMotion.reduced(context) || widget.drag.active != null;
+    if (!snap && index == _selectedIndex && id == _selectedId) return;
+    if (!snap && index >= 0 && _selectedIndex >= 0 && id != _selectedId) {
+      _indicator.animateTo(
+        index.toDouble(),
+        duration: OrbitMotion.page,
+        curve: OrbitMotion.travel,
+      );
+    } else {
+      _indicator.value = index.toDouble();
+    }
+    _selectedId = id;
+    _selectedIndex = index;
   }
 
   @override
   void dispose() {
+    _indicator.dispose();
     _scrollTicker.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -287,6 +323,30 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                 drag: widget.drag,
                                 compact: widget.compact,
                               ),
+                              if (_selectedIndex >= 0)
+                                PositionedDirectional(
+                                  start: widget.compact ? 4 : 0,
+                                  end: widget.compact ? 10 : 0,
+                                  top: widget.compact ? null : 0,
+                                  bottom: widget.compact ? 0 : null,
+                                  height: 2,
+                                  child: IgnorePointer(
+                                    child: ClipRect(
+                                      child: AnimatedBuilder(
+                                        animation: _indicator,
+                                        child: ColoredBox(color: c.accentPrimary),
+                                        builder: (context, child) => FractionalTranslation(
+                                          translation: Offset(
+                                            (_indicator.value - index) *
+                                                (Directionality.of(context) == TextDirection.rtl ? -1 : 1),
+                                            0,
+                                          ),
+                                          child: child,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               if (spot != null && spot.tab == tab)
                                 Positioned(
                                   left: movingPane || !spot.after ? 0 : null,
@@ -392,10 +452,10 @@ class _TabChipState extends State<_TabChip> {
         },
         child: AnimatedScale(
           scale: _pressed && widget.drag.active == null && !OrbitMotion.reduced(context)
-              ? 0.97
+              ? 0.99
               : 1.0,
-          duration: OrbitMotion.durationOf(context, const Duration(milliseconds: 110)),
-          curve: OrbitMotion.spring,
+          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+          curve: OrbitMotion.out,
           child: AnimatedContainer(
             duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
             curve: OrbitMotion.out,
@@ -415,11 +475,9 @@ class _TabChipState extends State<_TabChip> {
                   : Border(
                       right: BorderSide(color: c.borderSubtle),
                       top: BorderSide(
-                        color: active
-                            ? c.accentPrimary
-                            : (_hovered
-                                ? c.accentPrimary.withValues(alpha: 0.35)
-                                : Colors.transparent),
+                        color: _hovered && !active
+                            ? c.accentPrimary.withValues(alpha: 0.25)
+                            : Colors.transparent,
                         width: 2,
                       ),
                     ),
@@ -454,8 +512,8 @@ class _TabChipState extends State<_TabChip> {
                                 AnimatedContainer(
                                   duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
                                   curve: OrbitMotion.out,
-                                  width: active ? 7.5 : 6.5,
-                                  height: active ? 7.5 : 6.5,
+                                  width: 7,
+                                  height: 7,
                                   decoration: BoxDecoration(
                                     color: dotColor,
                                     shape: BoxShape.circle,
@@ -474,14 +532,11 @@ class _TabChipState extends State<_TabChip> {
                                   child: AnimatedDefaultTextStyle(
                                     duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
                                     curve: OrbitMotion.out,
-                                    style: TextStyle(
+                                    style: Theme.of(context).textTheme.bodySmall!.copyWith(
                                       color: active
                                           ? c.textPrimary
                                           : (_hovered ? c.textPrimary : c.textSecondary),
-                                      fontSize: 12,
-                                      fontWeight: active
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
+                                      fontWeight: FontWeight.w500,
                                     ),
                                     child: Text(
                                       label,

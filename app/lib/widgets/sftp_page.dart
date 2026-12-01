@@ -1906,7 +1906,6 @@ class _SftpPageState extends State<SftpPage> {
                                         distance: _motionAxis == Axis.horizontal
                                             ? 10.0
                                             : 7.0,
-                                        duration: const Duration(milliseconds: 175),
                                         child: activeTab.loading && visibleEntries.isEmpty
                                             ? const Center(
                                                 child: CircularProgressIndicator(strokeWidth: 2),

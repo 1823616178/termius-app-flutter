@@ -116,6 +116,7 @@ void main() {
         terminalFrameRate: 240,
         terminalTypography: TerminalTypography(
           font: (id: 'embedded-maple-mono', custom: ''),
+          cjkFont: (id: 'system-microsoft-yahei', custom: ''),
           boldWeight: 700,
           minimumContrast: 7,
           colorsEnabled: true,
@@ -123,7 +124,9 @@ void main() {
         ),
         panelTypography: PanelTypography(
           body: (id: 'embedded-inter', custom: ''),
+          bodyCjk: (id: 'embedded-lxgw-wenkai', custom: ''),
           heading: (id: 'custom', custom: 'Cinzel, serif'),
+          headingCjk: (id: 'embedded-smiley-sans', custom: ''),
           size: 16.5,
         ),
         sftpShowHidden: true,

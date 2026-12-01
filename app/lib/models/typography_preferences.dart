@@ -1,5 +1,9 @@
 enum FontRole { terminal, panel, display }
 
+enum FontScript { latin, cjk }
+
+const String autoCjkFontId = 'auto-cjk';
+
 typedef FontChoice = ({String id, String custom});
 
 FontChoice _fontChoice(Object? value, String defaultId) {
@@ -39,7 +43,9 @@ int _weight(Object? value, int fallback, List<int> options) =>
 class PanelTypography {
   const PanelTypography({
     this.body = (id: 'system-default-ui', custom: ''),
+    this.bodyCjk = (id: autoCjkFontId, custom: ''),
     this.heading = (id: 'system-default-display', custom: ''),
+    this.headingCjk = (id: autoCjkFontId, custom: ''),
     this.size = 13,
     this.weight = 400,
     this.lineHeight = 1.5,
@@ -57,7 +63,9 @@ class PanelTypography {
   };
   static const weights = [300, 400, 500, 600, 700];
   final FontChoice body;
+  final FontChoice bodyCjk;
   final FontChoice heading;
+  final FontChoice headingCjk;
   final double size;
   final int weight;
   final double lineHeight;
@@ -69,7 +77,9 @@ class PanelTypography {
   factory PanelTypography.fromJson(Map<String, dynamic>? json) =>
       PanelTypography(
         body: _fontChoice(json?['body'], 'system-default-ui'),
+        bodyCjk: _fontChoice(json?['bodyCjk'], autoCjkFontId),
         heading: _fontChoice(json?['heading'], 'system-default-display'),
+        headingCjk: _fontChoice(json?['headingCjk'], autoCjkFontId),
         size: _range(json?['size'], 13, 11, 20),
         weight: _weight(json?['weight'], 400, weights),
         lineHeight: _range(json?['lineHeight'], 1.5, 1.15, 1.9),
@@ -81,7 +91,9 @@ class PanelTypography {
 
   Map<String, dynamic> toJson() => {
     'body': _fontJson(body),
+    'bodyCjk': _fontJson(bodyCjk),
     'heading': _fontJson(heading),
+    'headingCjk': _fontJson(headingCjk),
     'size': size,
     'weight': weight,
     'lineHeight': lineHeight,
@@ -93,7 +105,9 @@ class PanelTypography {
 
   PanelTypography copyWith({
     FontChoice? body,
+    FontChoice? bodyCjk,
     FontChoice? heading,
+    FontChoice? headingCjk,
     double? size,
     int? weight,
     double? lineHeight,
@@ -103,7 +117,9 @@ class PanelTypography {
     bool? copyOnSelect,
   }) => PanelTypography(
     body: body ?? this.body,
+    bodyCjk: bodyCjk ?? this.bodyCjk,
     heading: heading ?? this.heading,
+    headingCjk: headingCjk ?? this.headingCjk,
     size: size ?? this.size,
     weight: weight ?? this.weight,
     lineHeight: lineHeight ?? this.lineHeight,
@@ -117,6 +133,7 @@ class PanelTypography {
 class TerminalTypography {
   const TerminalTypography({
     this.font = (id: 'embedded-jetbrains-mono', custom: ''),
+    this.cjkFont = (id: autoCjkFontId, custom: ''),
     this.weight = 400,
     this.boldWeight = 600,
     this.letterSpacing = 0,
@@ -133,6 +150,7 @@ class TerminalTypography {
   };
   static const boldWeights = [500, 600, 700, 800];
   final FontChoice font;
+  final FontChoice cjkFont;
   final int weight;
   final int boldWeight;
   final double letterSpacing;
@@ -143,6 +161,7 @@ class TerminalTypography {
   factory TerminalTypography.fromJson(Map<String, dynamic>? json) =>
       TerminalTypography(
         font: _fontChoice(json?['font'], 'embedded-jetbrains-mono'),
+        cjkFont: _fontChoice(json?['cjkFont'], autoCjkFontId),
         weight: _weight(json?['weight'], 400, PanelTypography.weights),
         boldWeight: _weight(json?['boldWeight'], 600, boldWeights),
         letterSpacing: _range(json?['letterSpacing'], 0, -1, 4),
@@ -153,6 +172,7 @@ class TerminalTypography {
 
   Map<String, dynamic> toJson() => {
     'font': _fontJson(font),
+    'cjkFont': _fontJson(cjkFont),
     'weight': weight,
     'boldWeight': boldWeight,
     'letterSpacing': letterSpacing,
@@ -163,6 +183,7 @@ class TerminalTypography {
 
   TerminalTypography copyWith({
     FontChoice? font,
+    FontChoice? cjkFont,
     int? weight,
     int? boldWeight,
     double? letterSpacing,
@@ -171,6 +192,7 @@ class TerminalTypography {
     Map<String, String>? colors,
   }) => TerminalTypography(
     font: font ?? this.font,
+    cjkFont: cjkFont ?? this.cjkFont,
     weight: weight ?? this.weight,
     boldWeight: boldWeight ?? this.boldWeight,
     letterSpacing: letterSpacing ?? this.letterSpacing,

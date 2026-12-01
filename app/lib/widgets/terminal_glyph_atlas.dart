@@ -9,6 +9,7 @@ import '../theme/orbit_fonts.dart';
 
 typedef TerminalAtlasFontSpec = ({
   FontChoice font,
+  FontChoice cjkFont,
   double size,
   double height,
   double spacing,
@@ -21,7 +22,11 @@ typedef TerminalAtlasFontSpec = ({
 /// Shared font styles and grid metrics for both terminal drawing paths.
 final class TerminalGlyphLayout {
   TerminalGlyphLayout(this.spec) {
-    final families = resolveFontStack(spec.font, FontRole.terminal);
+    final families = resolveFontStack(
+      spec.font,
+      FontRole.terminal,
+      cjkChoice: spec.cjkFont,
+    );
     fontFamily = families.first;
     fontFallback = families.skip(1).toList(growable: false);
 
