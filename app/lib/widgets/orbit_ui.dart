@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -357,10 +360,11 @@ class _OrbitStaggeredItemState extends State<OrbitStaggeredItem>
   @override
   void didUpdateWidget(covariant OrbitStaggeredItem oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final crossedCap = (oldWidget.index < oldWidget.maxIndex) !=
-        (widget.index < widget.maxIndex);
-    if (crossedCap || oldWidget.staggerKey != widget.staggerKey) {
+    if (oldWidget.staggerKey != widget.staggerKey) {
       _playEntrance();
+    } else if (widget.index >= widget.maxIndex && oldWidget.index < oldWidget.maxIndex) {
+      // If an item is pushed past the animation cap while still entering, finish it visibly.
+      _ctrl?.value = 1.0;
     }
   }
 
@@ -386,6 +390,813 @@ class _OrbitStaggeredItemState extends State<OrbitStaggeredItem>
         );
       },
     );
+  }
+}
+
+/// Vertically lays out keyed children and smoothly slides surviving items to
+/// their new positions (FLIP) whenever the order or membership changes, without
+/// unmounting widgets or causing entrance-opacity flicker.
+class OrbitAnimatedReorderList extends StatelessWidget {
+  const OrbitAnimatedReorderList({
+    super.key,
+    required this.children,
+    this.spacing = 0.0,
+    this.animationResetKey,
+    this.curve = OrbitMotion.travel,
+    this.movingBackdropColor,
+    this.movingBackdropRadius = 0.0,
+  });
+
+  final List<Widget> children;
+  final double spacing;
+  final Object? animationResetKey;
+  final Curve curve;
+  final Color? movingBackdropColor;
+  final double movingBackdropRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    return _OrbitReorderLayout(
+      animationResetKey: animationResetKey,
+      curve: curve,
+      spacing: spacing,
+      movingBackdropColor: movingBackdropColor,
+      movingBackdropRadius: movingBackdropRadius,
+      children: children,
+    );
+  }
+}
+
+/// 2D responsive grid equivalent of [OrbitAnimatedReorderList], matching
+/// [SliverGridDelegateWithMaxCrossAxisExtent] layout geometry while smoothly
+/// gliding reordered cards across rows and columns without remount flicker.
+class OrbitAnimatedReorderGrid extends StatelessWidget {
+  const OrbitAnimatedReorderGrid({
+    super.key,
+    required this.children,
+    required this.maxCrossAxisExtent,
+    required this.mainAxisExtent,
+    this.crossAxisSpacing = 0.0,
+    this.mainAxisSpacing = 0.0,
+    this.animationResetKey,
+    this.curve = OrbitMotion.travel,
+    this.movingBackdropColor,
+    this.movingBackdropRadius = 0.0,
+  });
+
+  final List<Widget> children;
+  final double maxCrossAxisExtent;
+  final double mainAxisExtent;
+  final double crossAxisSpacing;
+  final double mainAxisSpacing;
+  final Object? animationResetKey;
+  final Curve curve;
+  final Color? movingBackdropColor;
+  final double movingBackdropRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    return _OrbitReorderLayout(
+      animationResetKey: animationResetKey,
+      curve: curve,
+      spacing: mainAxisSpacing,
+      crossAxisSpacing: crossAxisSpacing,
+      maxCrossAxisExtent: maxCrossAxisExtent,
+      mainAxisExtent: mainAxisExtent,
+      movingBackdropColor: movingBackdropColor,
+      movingBackdropRadius: movingBackdropRadius,
+      children: children,
+    );
+  }
+}
+
+class _ReorderSlotKey extends ValueKey<Key> {
+  const _ReorderSlotKey(super.value);
+}
+
+class _OrbitReorderParentData extends ContainerBoxParentData<RenderBox> {
+  Object? itemKey;
+}
+
+class _OrbitReorderSlot extends ParentDataWidget<_OrbitReorderParentData> {
+  const _OrbitReorderSlot({
+    super.key,
+    required this.itemKey,
+    required super.child,
+  });
+
+  final Object itemKey;
+
+  @override
+  void applyParentData(RenderObject renderObject) {
+    final parentData = renderObject.parentData! as _OrbitReorderParentData;
+    if (parentData.itemKey != itemKey) {
+      parentData.itemKey = itemKey;
+      renderObject.parent?.markNeedsLayout();
+    }
+  }
+
+  @override
+  Type get debugTypicalAncestorWidgetClass => _OrbitReorderRenderObjectWidget;
+}
+
+class _OrbitReorderLayout extends StatefulWidget {
+  const _OrbitReorderLayout({
+    required this.children,
+    required this.curve,
+    required this.spacing,
+    this.crossAxisSpacing = 0.0,
+    this.maxCrossAxisExtent,
+    this.mainAxisExtent,
+    this.animationResetKey,
+    this.movingBackdropColor,
+    this.movingBackdropRadius = 0.0,
+  });
+
+  final List<Widget> children;
+  final Curve curve;
+  final double spacing;
+  final double crossAxisSpacing;
+  final double? maxCrossAxisExtent;
+  final double? mainAxisExtent;
+  final Object? animationResetKey;
+  final Color? movingBackdropColor;
+  final double movingBackdropRadius;
+
+  @override
+  State<_OrbitReorderLayout> createState() => _OrbitReorderLayoutState();
+}
+
+class _OrbitReorderLayoutState extends State<_OrbitReorderLayout>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(vsync: this, value: 1.0);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (OrbitMotion.reduced(context) && !_ctrl.isCompleted) {
+      _ctrl.value = 1.0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _OrbitReorderLayout oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animationResetKey != widget.animationResetKey && !_ctrl.isCompleted) {
+      _ctrl.value = 1.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _handleStartReorder(Duration duration) {
+    if (!mounted || OrbitMotion.reduced(context)) return;
+    _ctrl.duration = duration;
+    unawaited(_ctrl.forward(from: 0.0));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slotted = <Widget>[
+      for (final child in widget.children)
+        if (child.key case final key?)
+          _OrbitReorderSlot(
+            key: _ReorderSlotKey(key),
+            itemKey: key,
+            child: child,
+          )
+        else
+          _OrbitReorderSlot(
+            itemKey: Object(),
+            child: child,
+          ),
+    ];
+
+    return _OrbitReorderRenderObjectWidget(
+      animation: _ctrl,
+      curve: widget.curve,
+      reducedMotion: OrbitMotion.reduced(context),
+      resetKey: widget.animationResetKey,
+      spacing: widget.spacing,
+      crossAxisSpacing: widget.crossAxisSpacing,
+      maxCrossAxisExtent: widget.maxCrossAxisExtent,
+      mainAxisExtent: widget.mainAxisExtent,
+      movingBackdropColor: widget.movingBackdropColor,
+      movingBackdropRadius: widget.movingBackdropRadius,
+      onStartReorder: _handleStartReorder,
+      children: slotted,
+    );
+  }
+}
+
+class _OrbitReorderRenderObjectWidget extends MultiChildRenderObjectWidget {
+  const _OrbitReorderRenderObjectWidget({
+    required this.animation,
+    required this.curve,
+    required this.reducedMotion,
+    required this.resetKey,
+    required this.spacing,
+    required this.crossAxisSpacing,
+    required this.maxCrossAxisExtent,
+    required this.mainAxisExtent,
+    required this.movingBackdropColor,
+    required this.movingBackdropRadius,
+    required this.onStartReorder,
+    required super.children,
+  });
+
+  final Animation<double> animation;
+  final Curve curve;
+  final bool reducedMotion;
+  final Object? resetKey;
+  final double spacing;
+  final double crossAxisSpacing;
+  final double? maxCrossAxisExtent;
+  final double? mainAxisExtent;
+  final Color? movingBackdropColor;
+  final double movingBackdropRadius;
+  final ValueChanged<Duration> onStartReorder;
+
+  @override
+  _RenderOrbitReorderBox createRenderObject(BuildContext context) {
+    return _RenderOrbitReorderBox(
+      animation: animation,
+      curve: curve,
+      reducedMotion: reducedMotion,
+      resetKey: resetKey,
+      spacing: spacing,
+      crossAxisSpacing: crossAxisSpacing,
+      maxCrossAxisExtent: maxCrossAxisExtent,
+      mainAxisExtent: mainAxisExtent,
+      movingBackdropColor: movingBackdropColor,
+      movingBackdropRadius: movingBackdropRadius,
+      onStartReorder: onStartReorder,
+    );
+  }
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderOrbitReorderBox renderObject) {
+    renderObject
+      ..animation = animation
+      ..curve = curve
+      ..reducedMotion = reducedMotion
+      ..resetKey = resetKey
+      ..spacing = spacing
+      ..crossAxisSpacing = crossAxisSpacing
+      ..maxCrossAxisExtent = maxCrossAxisExtent
+      ..mainAxisExtent = mainAxisExtent
+      ..movingBackdropColor = movingBackdropColor
+      ..movingBackdropRadius = movingBackdropRadius
+      ..onStartReorder = onStartReorder;
+  }
+}
+
+class _RenderOrbitReorderBox extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _OrbitReorderParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _OrbitReorderParentData> {
+  _RenderOrbitReorderBox({
+    required Animation<double> animation,
+    required Curve curve,
+    required bool reducedMotion,
+    required Object? resetKey,
+    required double spacing,
+    required double crossAxisSpacing,
+    required double? maxCrossAxisExtent,
+    required double? mainAxisExtent,
+    required Color? movingBackdropColor,
+    required double movingBackdropRadius,
+    required ValueChanged<Duration> onStartReorder,
+  }) : _animation = animation,
+       _curve = curve,
+       _reducedMotion = reducedMotion,
+       _resetKey = resetKey,
+       _spacing = spacing,
+       _crossAxisSpacing = crossAxisSpacing,
+       _maxCrossAxisExtent = maxCrossAxisExtent,
+       _mainAxisExtent = mainAxisExtent,
+       _movingBackdropColor = movingBackdropColor,
+       _movingBackdropRadius = movingBackdropRadius,
+       _onStartReorder = onStartReorder;
+
+  Animation<double> _animation;
+  Curve _curve;
+  bool _reducedMotion;
+  Object? _resetKey;
+  double _spacing;
+  double _crossAxisSpacing;
+  double? _maxCrossAxisExtent;
+  double? _mainAxisExtent;
+  Color? _movingBackdropColor;
+  double _movingBackdropRadius;
+  ValueChanged<Duration> _onStartReorder;
+
+  bool _hasLaidOut = false;
+  bool _pendingReset = false;
+  bool _inPerformLayout = false;
+  bool _hadPaintedDeltas = false;
+  double? _lastMaxWidth;
+  List<Object> _lastKeys = const [];
+  final Map<Object, Offset> _committedOffsets = {};
+  final Map<Object, Offset> _activeDeltas = {};
+  final Map<Object, int> _activeIndexDeltas = {};
+
+  bool get _isGrid => _maxCrossAxisExtent != null && _mainAxisExtent != null;
+
+  double get _effectiveProgress => _animation.value.clamp(0.0, 1.0);
+
+  set animation(Animation<double> value) {
+    if (_animation == value) return;
+    if (attached) _animation.removeListener(_handleAnimationTick);
+    _animation = value;
+    if (attached) _animation.addListener(_handleAnimationTick);
+    markNeedsPaint();
+  }
+
+  set curve(Curve value) {
+    if (_curve == value) return;
+    _curve = value;
+    if (_activeDeltas.isNotEmpty) markNeedsPaint();
+  }
+
+  set reducedMotion(bool value) {
+    if (_reducedMotion == value) return;
+    _reducedMotion = value;
+    if (_reducedMotion) {
+      if (_activeDeltas.isNotEmpty || _hadPaintedDeltas) {
+        _activeDeltas.clear();
+        _activeIndexDeltas.clear();
+        markNeedsPaint();
+      }
+    }
+  }
+
+  set resetKey(Object? value) {
+    if (_resetKey == value) return;
+    _resetKey = value;
+    _pendingReset = true;
+    _activeDeltas.clear();
+    _activeIndexDeltas.clear();
+    markNeedsLayout();
+  }
+
+  set spacing(double value) {
+    if (_spacing == value) return;
+    _spacing = value;
+    markNeedsLayout();
+  }
+
+  set crossAxisSpacing(double value) {
+    if (_crossAxisSpacing == value) return;
+    _crossAxisSpacing = value;
+    markNeedsLayout();
+  }
+
+  set maxCrossAxisExtent(double? value) {
+    if (_maxCrossAxisExtent == value) return;
+    _maxCrossAxisExtent = value;
+    markNeedsLayout();
+  }
+
+  set mainAxisExtent(double? value) {
+    if (_mainAxisExtent == value) return;
+    _mainAxisExtent = value;
+    markNeedsLayout();
+  }
+
+  set movingBackdropColor(Color? value) {
+    if (_movingBackdropColor == value) return;
+    _movingBackdropColor = value;
+    if (_activeDeltas.isNotEmpty) markNeedsPaint();
+  }
+
+  set movingBackdropRadius(double value) {
+    if (_movingBackdropRadius == value) return;
+    _movingBackdropRadius = value;
+    if (_activeDeltas.isNotEmpty) markNeedsPaint();
+  }
+
+  set onStartReorder(ValueChanged<Duration> value) {
+    _onStartReorder = value;
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _animation.addListener(_handleAnimationTick);
+  }
+
+  @override
+  void detach() {
+    _animation.removeListener(_handleAnimationTick);
+    super.detach();
+  }
+
+  void _handleAnimationTick() {
+    if (_inPerformLayout) return;
+    if (_animation.value >= 1.0 && _activeDeltas.isNotEmpty) {
+      _activeDeltas.clear();
+      _activeIndexDeltas.clear();
+    }
+    if (_activeDeltas.isNotEmpty || _hadPaintedDeltas) {
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  void setupParentData(RenderObject child) {
+    if (child.parentData is! _OrbitReorderParentData) {
+      child.parentData = _OrbitReorderParentData();
+    }
+  }
+
+  int _gridCrossAxisCount(double maxWidth) {
+    final maxExtent = _maxCrossAxisExtent!;
+    if (!maxWidth.isFinite || maxWidth <= 0) return 1;
+    return math.max(
+      1,
+      ((maxWidth + _crossAxisSpacing) / (maxExtent + _crossAxisSpacing)).ceil(),
+    );
+  }
+
+  Size _layoutChildren(List<Object> outKeys, Map<Object, Offset> outOffsets) {
+    if (_isGrid) {
+      final crossAxisExtent = constraints.hasBoundedWidth ? constraints.maxWidth : _maxCrossAxisExtent!;
+      final crossAxisCount = _gridCrossAxisCount(crossAxisExtent);
+      final childWidth = math.max(
+        0.0,
+        (crossAxisExtent - _crossAxisSpacing * (crossAxisCount - 1)) / crossAxisCount,
+      );
+      final childHeight = _mainAxisExtent!;
+      final childConstraints = BoxConstraints.tightFor(width: childWidth, height: childHeight);
+
+      var index = 0;
+      var child = firstChild;
+      while (child != null) {
+        final pd = child.parentData! as _OrbitReorderParentData;
+        child.layout(childConstraints, parentUsesSize: true);
+        final col = index % crossAxisCount;
+        final row = index ~/ crossAxisCount;
+        final target = Offset(
+          col * (childWidth + _crossAxisSpacing),
+          row * (childHeight + _spacing),
+        );
+        pd.offset = target;
+        final key = pd.itemKey ?? child;
+        outKeys.add(key);
+        outOffsets[key] = target;
+        index++;
+        child = pd.nextSibling;
+      }
+
+      final rows = index == 0 ? 0 : (index + crossAxisCount - 1) ~/ crossAxisCount;
+      final totalHeight = rows == 0 ? 0.0 : rows * childHeight + (rows - 1) * _spacing;
+      return Size(crossAxisExtent, totalHeight);
+    }
+
+    final boundedWidth = constraints.hasBoundedWidth;
+    final childConstraints = boundedWidth
+        ? BoxConstraints(minWidth: constraints.maxWidth, maxWidth: constraints.maxWidth)
+        : BoxConstraints(maxWidth: constraints.maxWidth);
+
+    var y = 0.0;
+    var maxChildWidth = 0.0;
+    var index = 0;
+    var child = firstChild;
+    while (child != null) {
+      final pd = child.parentData! as _OrbitReorderParentData;
+      child.layout(childConstraints, parentUsesSize: true);
+      if (index > 0) y += _spacing;
+      final target = Offset(0.0, y);
+      pd.offset = target;
+      final key = pd.itemKey ?? child;
+      outKeys.add(key);
+      outOffsets[key] = target;
+      y += child.size.height;
+      if (child.size.width > maxChildWidth) maxChildWidth = child.size.width;
+      index++;
+      child = pd.nextSibling;
+    }
+
+    return Size(boundedWidth ? constraints.maxWidth : maxChildWidth, y);
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    if (_isGrid) {
+      final crossAxisExtent = constraints.hasBoundedWidth ? constraints.maxWidth : _maxCrossAxisExtent!;
+      final crossAxisCount = _gridCrossAxisCount(crossAxisExtent);
+      final rows = childCount == 0 ? 0 : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
+      final totalHeight = rows == 0 ? 0.0 : rows * _mainAxisExtent! + (rows - 1) * _spacing;
+      return constraints.constrain(Size(crossAxisExtent, totalHeight));
+    }
+
+    final boundedWidth = constraints.hasBoundedWidth;
+    final childConstraints = boundedWidth
+        ? BoxConstraints(minWidth: constraints.maxWidth, maxWidth: constraints.maxWidth)
+        : BoxConstraints(maxWidth: constraints.maxWidth);
+    var y = 0.0;
+    var maxChildWidth = 0.0;
+    var index = 0;
+    var child = firstChild;
+    while (child != null) {
+      final pd = child.parentData! as _OrbitReorderParentData;
+      final childSize = child.getDryLayout(childConstraints);
+      if (index > 0) y += _spacing;
+      y += childSize.height;
+      if (childSize.width > maxChildWidth) maxChildWidth = childSize.width;
+      index++;
+      child = pd.nextSibling;
+    }
+    return constraints.constrain(Size(boundedWidth ? constraints.maxWidth : maxChildWidth, y));
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) {
+    if (_isGrid) return 0.0;
+    var width = 0.0;
+    var child = firstChild;
+    while (child != null) {
+      width = math.max(width, child.getMinIntrinsicWidth(double.infinity));
+      child = childAfter(child);
+    }
+    return width;
+  }
+
+  @override
+  double computeMaxIntrinsicWidth(double height) {
+    if (_isGrid) return _maxCrossAxisExtent!;
+    var width = 0.0;
+    var child = firstChild;
+    while (child != null) {
+      width = math.max(width, child.getMaxIntrinsicWidth(double.infinity));
+      child = childAfter(child);
+    }
+    return width;
+  }
+
+  @override
+  double computeMinIntrinsicHeight(double width) {
+    if (_isGrid) {
+      final crossAxisCount = _gridCrossAxisCount(width);
+      final rows = childCount == 0 ? 0 : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
+      return rows == 0 ? 0.0 : rows * _mainAxisExtent! + (rows - 1) * _spacing;
+    }
+    var height = 0.0;
+    var index = 0;
+    var child = firstChild;
+    while (child != null) {
+      if (index > 0) height += _spacing;
+      height += child.getMinIntrinsicHeight(width);
+      index++;
+      child = childAfter(child);
+    }
+    return height;
+  }
+
+  @override
+  double computeMaxIntrinsicHeight(double width) {
+    if (_isGrid) return computeMinIntrinsicHeight(width);
+    var height = 0.0;
+    var index = 0;
+    var child = firstChild;
+    while (child != null) {
+      if (index > 0) height += _spacing;
+      height += child.getMaxIntrinsicHeight(width);
+      index++;
+      child = childAfter(child);
+    }
+    return height;
+  }
+
+  @override
+  double? computeDistanceToActualBaseline(TextBaseline baseline) =>
+      defaultComputeDistanceToFirstActualBaseline(baseline);
+
+  @override
+  void performLayout() {
+    _inPerformLayout = true;
+    try {
+      final maxWidth = constraints.hasBoundedWidth ? constraints.maxWidth : null;
+      final widthChanged =
+          _lastMaxWidth != null && maxWidth != null && (maxWidth - _lastMaxWidth!).abs() > 0.5;
+      _lastMaxWidth = maxWidth;
+
+      final newKeys = <Object>[];
+      final newOffsets = <Object, Offset>{};
+      final totalSize = _layoutChildren(newKeys, newOffsets);
+      size = constraints.constrain(totalSize);
+
+      if (!_hasLaidOut || _pendingReset || _reducedMotion || widthChanged) {
+        _pendingReset = false;
+        _hasLaidOut = true;
+        _activeDeltas.clear();
+        _activeIndexDeltas.clear();
+        _committedOffsets
+          ..clear()
+          ..addAll(newOffsets);
+        _lastKeys = newKeys;
+        return;
+      }
+
+      if (listEquals(_lastKeys, newKeys)) {
+        _committedOffsets
+          ..clear()
+          ..addAll(newOffsets);
+        return;
+      }
+
+      final oldProgress = _effectiveProgress;
+      final oldT = _curve.transform(oldProgress);
+      final oldIndexByKey = <Object, int>{
+        for (var i = 0; i < _lastKeys.length; i++) _lastKeys[i]: i,
+      };
+
+      final nextDeltas = <Object, Offset>{};
+      final nextIndexDeltas = <Object, int>{};
+      var maxDistance = 0.0;
+
+      for (var newIndex = 0; newIndex < newKeys.length; newIndex++) {
+        final key = newKeys[newIndex];
+        final oldCommitted = _committedOffsets[key];
+        if (oldCommitted == null) continue;
+        final oldDelta = _activeDeltas[key];
+        final prevVisual = (oldDelta != null && oldProgress < 1.0)
+            ? oldCommitted + oldDelta * (1.0 - oldT)
+            : oldCommitted;
+        final target = newOffsets[key]!;
+        final delta = prevVisual - target;
+        if (delta.distanceSquared > 0.25) {
+          nextDeltas[key] = delta;
+          final dist = delta.distance;
+          if (dist > maxDistance) maxDistance = dist;
+          final oldIndex = oldIndexByKey[key];
+          if (oldIndex != null) {
+            nextIndexDeltas[key] = oldIndex - newIndex;
+          }
+        }
+      }
+
+      _committedOffsets
+        ..clear()
+        ..addAll(newOffsets);
+      _lastKeys = newKeys;
+
+      if (nextDeltas.isNotEmpty) {
+        _activeDeltas
+          ..clear()
+          ..addAll(nextDeltas);
+        _activeIndexDeltas
+          ..clear()
+          ..addAll(nextIndexDeltas);
+        final durationMs = (240 + (maxDistance * 0.35)).round().clamp(260, 380);
+        // Start synchronously during persistentCallbacks so Ticker latches the
+        // current frame timestamp and advances on the very next vsync with zero stall.
+        _onStartReorder(Duration(milliseconds: durationMs));
+      } else {
+        _activeDeltas.clear();
+        _activeIndexDeltas.clear();
+      }
+    } finally {
+      _inPerformLayout = false;
+    }
+  }
+
+  Offset _visualOffsetForChild(RenderBox child) {
+    final pd = child.parentData! as _OrbitReorderParentData;
+    final key = pd.itemKey ?? child;
+    final delta = _activeDeltas[key];
+    final progress = _effectiveProgress;
+    if (delta == null || progress >= 1.0) return pd.offset;
+    return pd.offset + delta * (1.0 - _curve.transform(progress));
+  }
+
+  (List<RenderBox>, Set<Object>) _orderedChildrenForPaint() {
+    final children = <RenderBox>[];
+    var child = firstChild;
+    while (child != null) {
+      children.add(child);
+      child = childAfter(child);
+    }
+    final progress = _effectiveProgress;
+    if (_activeDeltas.isEmpty || progress >= 1.0 || children.length < 2) {
+      return (children, const <Object>{});
+    }
+
+    var hasPositive = false;
+    var hasNegative = false;
+    var maxAbsIndexDelta = 0;
+    var hasPositiveAtMax = false;
+    for (final indexDelta in _activeIndexDeltas.values) {
+      if (indexDelta > 0) hasPositive = true;
+      if (indexDelta < 0) hasNegative = true;
+      final absDelta = indexDelta.abs();
+      if (absDelta > maxAbsIndexDelta) {
+        maxAbsIndexDelta = absDelta;
+        hasPositiveAtMax = indexDelta > 0;
+      } else if (absDelta == maxAbsIndexDelta && indexDelta > 0) {
+        hasPositiveAtMax = true;
+      }
+    }
+
+    if (!hasPositive || !hasNegative || maxAbsIndexDelta == 0) {
+      return (children, const <Object>{});
+    }
+
+    final stationary = <RenderBox>[];
+    final displaced = <RenderBox>[];
+    final heroes = <RenderBox>[];
+    final heroKeys = <Object>{};
+
+    for (final box in children) {
+      final pd = box.parentData! as _OrbitReorderParentData;
+      final key = pd.itemKey ?? box;
+      if (!_activeDeltas.containsKey(key)) {
+        stationary.add(box);
+        continue;
+      }
+      final indexDelta = _activeIndexDeltas[key] ?? 0;
+      final isHero =
+          indexDelta.abs() == maxAbsIndexDelta && (indexDelta > 0 || !hasPositiveAtMax);
+      if (isHero) {
+        heroes.add(box);
+        heroKeys.add(key);
+      } else {
+        displaced.add(box);
+      }
+    }
+
+    return (<RenderBox>[...stationary, ...displaced, ...heroes], heroKeys);
+  }
+
+  void _paintElevatedBackdrop(Canvas canvas, Rect rect, double progress) {
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(_movingBackdropRadius));
+    final lift = math.sin(math.pi * progress).clamp(0.0, 1.0);
+    if (lift > 0.001) {
+      final shadowPaint = Paint()
+        ..color = Colors.black.withValues(alpha: 0.34 * lift)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 7.0 * lift + 1.0);
+      canvas.drawRRect(rrect.shift(Offset(0, 3.0 * lift)), shadowPaint);
+    }
+    final backdrop = _movingBackdropColor;
+    if (backdrop != null) {
+      canvas.drawRRect(rrect, Paint()..color = backdrop);
+    }
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final progress = _effectiveProgress;
+    if (_activeDeltas.isEmpty || progress >= 1.0) {
+      _hadPaintedDeltas = false;
+      defaultPaint(context, offset);
+      return;
+    }
+
+    _hadPaintedDeltas = true;
+    final (ordered, heroKeys) = _orderedChildrenForPaint();
+    for (final box in ordered) {
+      final pd = box.parentData! as _OrbitReorderParentData;
+      final key = pd.itemKey ?? box;
+      final visualOrigin = offset + _visualOffsetForChild(box);
+      if (heroKeys.contains(key)) {
+        _paintElevatedBackdrop(context.canvas, visualOrigin & box.size, progress);
+      }
+      context.paintChild(box, visualOrigin);
+    }
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final (ordered, _) = _orderedChildrenForPaint();
+    for (var i = ordered.length - 1; i >= 0; i--) {
+      final box = ordered[i];
+      final visualOffset = _visualOffsetForChild(box);
+      final isHit = result.addWithPaintOffset(
+        offset: visualOffset,
+        position: position,
+        hitTest: (BoxHitTestResult result, Offset transformed) =>
+            box.hitTest(result, position: transformed),
+      );
+      if (isHit) return true;
+    }
+    return false;
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final offset = _visualOffsetForChild(child);
+    transform.translateByDouble(offset.dx, offset.dy, 0.0, 1.0);
   }
 }
 

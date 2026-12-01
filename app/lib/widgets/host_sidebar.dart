@@ -166,50 +166,55 @@ class _HostSidebarState extends State<HostSidebar> {
                       ),
                     ),
                   )
-                : ListView.builder(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    itemCount: filtered.length,
-                    itemBuilder: (context, index) {
-                      final host = filtered[index];
-                      final session = sessions[host.id];
-                      final isFocused = focusedHostId == host.id;
-                      return OrbitStaggeredItem(
-                        key: ValueKey('sidebar-host-${host.id}'),
-                        index: index,
-                        staggerKey: listSignature,
-                        maxIndex: 10,
-                        offset: const Offset(0, 7),
-                        child: _HostRow(
-                          host: host,
-                          isFocused: isFocused,
-                          onlineStatus: session?.pane.state == 'running'
-                              ? s.t('terminal.status.running')
-                              : null,
-                          alwaysShowActions: isMobilePlatform || widget.onHostAction != null,
-                          onTapRow: () {
-                            widget.onHostAction?.call();
-                            final current = _hostSessions()[host.id];
-                            if (current != null) {
-                              controller.activateTab(
-                                current.tab.tabId,
-                                paneId: current.pane.paneId,
-                              );
-                            } else {
-                              controller.openHostTab(host);
-                            }
-                          },
-                          onOpenNewSsh: () {
-                            widget.onHostAction?.call();
-                            controller.openHostTab(host);
-                          },
-                          onConnectSftp: () {
-                            widget.onHostAction?.call();
-                            controller.openSftpHostTab(host);
-                          },
-                          onEdit: () => widget.onEditHost(host),
-                        ),
-                      );
-                    },
+                : SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+                    child: RepaintBoundary(
+                      child: OrbitAnimatedReorderList(
+                        animationResetKey: listSignature,
+                        spacing: 4,
+                        movingBackdropColor: c.surface1,
+                        movingBackdropRadius: 5,
+                        children: [
+                          for (final (index, host) in filtered.indexed)
+                            OrbitStaggeredItem(
+                              key: ValueKey('sidebar-host-${host.id}'),
+                              index: index,
+                              staggerKey: listSignature,
+                              maxIndex: 10,
+                              offset: const Offset(0, 7),
+                              child: _HostRow(
+                                host: host,
+                                isFocused: focusedHostId == host.id,
+                                onlineStatus: sessions[host.id]?.pane.state == 'running'
+                                    ? s.t('terminal.status.running')
+                                    : null,
+                                alwaysShowActions: isMobilePlatform || widget.onHostAction != null,
+                                onTapRow: () {
+                                  widget.onHostAction?.call();
+                                  final current = _hostSessions()[host.id];
+                                  if (current != null) {
+                                    controller.activateTab(
+                                      current.tab.tabId,
+                                      paneId: current.pane.paneId,
+                                    );
+                                  } else {
+                                    controller.openHostTab(host);
+                                  }
+                                },
+                                onOpenNewSsh: () {
+                                  widget.onHostAction?.call();
+                                  controller.openHostTab(host);
+                                },
+                                onConnectSftp: () {
+                                  widget.onHostAction?.call();
+                                  controller.openSftpHostTab(host);
+                                },
+                                onEdit: () => widget.onEditHost(host),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
           ),
           Container(
@@ -314,7 +319,6 @@ class _HostRow extends StatelessWidget {
         return AnimatedContainer(
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
           curve: OrbitMotion.out,
-          margin: const EdgeInsets.only(bottom: 4),
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
           decoration: BoxDecoration(
             color: isFocused

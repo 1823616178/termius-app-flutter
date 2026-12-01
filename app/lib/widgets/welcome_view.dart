@@ -387,21 +387,25 @@ class _HostCardSection extends StatelessWidget {
               child: Text(emptyText, style: TextStyle(color: c.textMuted, fontSize: 12)),
             )
           else
-            for (var i = 0; i < hosts.length; i++)
-              OrbitStaggeredItem(
-                key: ValueKey('welcome-host-${hosts[i].id}'),
-                index: i,
-                maxIndex: 6,
-                offset: const Offset(0, 6),
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: _WelcomeHostRow(
-                    host: hosts[i],
-                    onConnect: () => controller.openHostTab(hosts[i]),
-                    onOpenSftp: () => controller.openSftpHostTab(hosts[i]),
+            OrbitAnimatedReorderList(
+              spacing: 6,
+              movingBackdropColor: c.surface1,
+              movingBackdropRadius: 5,
+              children: [
+                for (final (i, host) in hosts.indexed)
+                  OrbitStaggeredItem(
+                    key: ValueKey('welcome-host-${host.id}'),
+                    index: i,
+                    maxIndex: 6,
+                    offset: const Offset(0, 6),
+                    child: _WelcomeHostRow(
+                      host: host,
+                      onConnect: () => controller.openHostTab(host),
+                      onOpenSftp: () => controller.openSftpHostTab(host),
+                    ),
                   ),
-                ),
-              ),
+              ],
+            ),
         ],
       ),
     );

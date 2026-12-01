@@ -1069,21 +1069,31 @@ class _SftpPageState extends State<SftpPage> {
                     ),
                   )
                 else
-                  for (final host in sshHosts)
-                    _InventoryCard(
-                      badge: 'SFTP',
-                      badgeColor: c.accentPrimary,
-                      title: host.name,
-                      endpoint: '${host.username}@${host.address}:${host.port}',
-                      favorite: host.favorite,
-                      hasSecrets: host.hasPassword || host.auth == 'agent',
-                      connectLabel: s.t('filesPage.connectBtn'),
-                      onConnect: () {
-                        onConnected?.call();
-                        ctrl.openSftpHostTab(host);
-                      },
-                      onEdit: () => widget.onEditHost(host),
-                    ),
+                  OrbitAnimatedReorderList(
+                    animationResetKey: '$_favOnly|${_inventoryQuery.isNotEmpty}',
+                    spacing: 7,
+                    movingBackdropColor: c.surface1,
+                    movingBackdropRadius: 6,
+                    children: [
+                      for (final host in sshHosts)
+                        _InventoryCard(
+                          key: ValueKey('sftp-host-${host.id}'),
+                          margin: EdgeInsets.zero,
+                          badge: 'SFTP',
+                          badgeColor: c.accentPrimary,
+                          title: host.name,
+                          endpoint: '${host.username}@${host.address}:${host.port}',
+                          favorite: host.favorite,
+                          hasSecrets: host.hasPassword || host.auth == 'agent',
+                          connectLabel: s.t('filesPage.connectBtn'),
+                          onConnect: () {
+                            onConnected?.call();
+                            ctrl.openSftpHostTab(host);
+                          },
+                          onEdit: () => widget.onEditHost(host),
+                        ),
+                    ],
+                  ),
               ],
             ),
           ),
@@ -2549,6 +2559,7 @@ class _SftpPageState extends State<SftpPage> {
 
 class _InventoryCard extends StatefulWidget {
   const _InventoryCard({
+    super.key,
     required this.badge,
     required this.badgeColor,
     required this.title,
@@ -2558,6 +2569,7 @@ class _InventoryCard extends StatefulWidget {
     this.favorite = false,
     this.hasSecrets = false,
     this.onEdit,
+    this.margin = const EdgeInsets.only(bottom: 7),
   });
 
   final String badge;
@@ -2569,6 +2581,7 @@ class _InventoryCard extends StatefulWidget {
   final bool favorite;
   final bool hasSecrets;
   final VoidCallback? onEdit;
+  final EdgeInsetsGeometry margin;
 
   @override
   State<_InventoryCard> createState() => _InventoryCardState();
@@ -2586,7 +2599,7 @@ class _InventoryCardState extends State<_InventoryCard> {
       child: AnimatedContainer(
         duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
         curve: OrbitMotion.out,
-        margin: const EdgeInsets.only(bottom: 7),
+        margin: widget.margin,
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
           color: c.surface2,

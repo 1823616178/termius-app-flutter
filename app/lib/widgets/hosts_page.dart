@@ -23,6 +23,12 @@ class HostsPage extends StatelessWidget {
     final c = context.orbit;
     final s = controller.strings;
     final list = controller.filteredHosts;
+    final listSignature = '${controller.selectedGroup}|${controller.hostSearch.isNotEmpty}';
+    final runningHostIds = <String>{
+      for (final tab in controller.tabs)
+        for (final pane in tab.panes)
+          if (pane.state == 'running' && pane.hostId != null) pane.hostId!,
+    };
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -69,131 +75,131 @@ class HostsPage extends StatelessWidget {
                           style: TextStyle(color: c.textMuted),
                         ),
                       )
-                    : GridView.builder(
-                        gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 340,
-                          mainAxisExtent: 148,
-                          crossAxisSpacing: 12,
-                          mainAxisSpacing: 12,
-                        ),
-                        itemCount: list.length,
-                        itemBuilder: (context, index) {
-                          final h = list[index];
-                          final connectedCount = controller.tabs
-                              .expand((t) => t.panes)
-                              .where((p) => p.hostId == h.id && p.state == 'running')
-                              .length;
-                          return OrbitStaggeredItem(
-                            key: ValueKey('host-grid-${h.id}'),
-                            index: index,
-                            staggerKey: '${controller.selectedGroup}|${controller.hostSearch.isNotEmpty}',
-                            maxIndex: 12,
-                            offset: const Offset(0, 10),
-                            child: OrbitInteractiveCard(
-                              selected: connectedCount > 0,
-                              padding: const EdgeInsets.all(14),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Container(
-                                        width: 24,
-                                        height: 24,
-                                        decoration: BoxDecoration(
-                                          color: h.favorite
-                                              ? c.accentPrimarySoft
-                                              : c.accentSecondarySoft,
-                                          borderRadius: BorderRadius.circular(5),
-                                          border: Border.all(
-                                            color: h.favorite
-                                                ? c.accentPrimaryRing
-                                                : c.accentSecondary.withValues(alpha: 0.35),
-                                          ),
-                                        ),
-                                        child: Icon(
-                                          h.favorite ? LucideIcons.star : LucideIcons.server,
-                                          size: 13,
-                                          color: h.favorite ? c.accentPrimary : c.accentSecondary,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          h.name,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            color: c.textPrimary,
-                                            fontSize: 14,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                      if (connectedCount > 0) ...[
-                                        Container(
-                                          width: 7,
-                                          height: 7,
-                                          margin: const EdgeInsets.only(right: 6),
-                                          decoration: BoxDecoration(
-                                            color: c.success,
-                                            shape: BoxShape.circle,
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: c.success.withValues(alpha: 0.5),
-                                                blurRadius: 5,
+                    : SingleChildScrollView(
+                        child: RepaintBoundary(
+                          child: OrbitAnimatedReorderGrid(
+                            animationResetKey: listSignature,
+                            maxCrossAxisExtent: 340,
+                            mainAxisExtent: 148,
+                            crossAxisSpacing: 12,
+                            mainAxisSpacing: 12,
+                            movingBackdropColor: c.appBg,
+                            movingBackdropRadius: 6,
+                            children: [
+                              for (final (index, h) in list.indexed)
+                                OrbitStaggeredItem(
+                                  key: ValueKey('host-grid-${h.id}'),
+                                  index: index,
+                                  staggerKey: listSignature,
+                                  maxIndex: 12,
+                                  offset: const Offset(0, 10),
+                                  child: OrbitInteractiveCard(
+                                    selected: runningHostIds.contains(h.id),
+                                    padding: const EdgeInsets.all(14),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Container(
+                                              width: 24,
+                                              height: 24,
+                                              decoration: BoxDecoration(
+                                                color: h.favorite
+                                                    ? c.accentPrimarySoft
+                                                    : c.accentSecondarySoft,
+                                                borderRadius: BorderRadius.circular(5),
+                                                border: Border.all(
+                                                  color: h.favorite
+                                                      ? c.accentPrimaryRing
+                                                      : c.accentSecondary.withValues(alpha: 0.35),
+                                                ),
+                                              ),
+                                              child: Icon(
+                                                h.favorite ? LucideIcons.star : LucideIcons.server,
+                                                size: 13,
+                                                color: h.favorite ? c.accentPrimary : c.accentSecondary,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                h.name,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: c.textPrimary,
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                            if (runningHostIds.contains(h.id)) ...[
+                                              Container(
+                                                width: 7,
+                                                height: 7,
+                                                margin: const EdgeInsets.only(right: 6),
+                                                decoration: BoxDecoration(
+                                                  color: c.success,
+                                                  shape: BoxShape.circle,
+                                                  boxShadow: [
+                                                    BoxShadow(
+                                                      color: c.success.withValues(alpha: 0.5),
+                                                      blurRadius: 5,
+                                                    ),
+                                                  ],
+                                                ),
                                               ),
                                             ],
+                                            if (h.group.isNotEmpty)
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 6,
+                                                  vertical: 2,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: c.accentPrimarySoft,
+                                                  borderRadius: BorderRadius.circular(4),
+                                                  border: Border.all(color: c.accentPrimaryRing),
+                                                ),
+                                                child: Text(
+                                                  h.group,
+                                                  style: TextStyle(
+                                                    color: c.accentPrimary,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w500,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          '${h.username}@${h.address}:${h.port}',
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            color: c.textSecondary,
+                                            fontSize: 12,
+                                            fontFamily: 'JetBrains Mono',
                                           ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '认证：${h.auth == 'agent' ? 'OpenSSH Agent' : (h.hasPassword ? '已加密保存密码' : '连接时输入密码')}',
+                                          style: TextStyle(color: c.textMuted, fontSize: 11),
+                                        ),
+                                        const Spacer(),
+                                        _HostActions(
+                                          controller: controller,
+                                          host: h,
+                                          onEdit: () => onEditHost(h),
                                         ),
                                       ],
-                                      if (h.group.isNotEmpty)
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: c.accentPrimarySoft,
-                                            borderRadius: BorderRadius.circular(4),
-                                            border: Border.all(color: c.accentPrimaryRing),
-                                          ),
-                                          child: Text(
-                                            h.group,
-                                            style: TextStyle(
-                                              color: c.accentPrimary,
-                                              fontSize: 10.5,
-                                              fontWeight: FontWeight.w500,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    '${h.username}@${h.address}:${h.port}',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: c.textSecondary,
-                                      fontSize: 12,
-                                      fontFamily: 'JetBrains Mono',
                                     ),
                                   ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '认证：${h.auth == 'agent' ? 'OpenSSH Agent' : (h.hasPassword ? '已加密保存密码' : '连接时输入密码')}',
-                                    style: TextStyle(color: c.textMuted, fontSize: 11),
-                                  ),
-                                  const Spacer(),
-                                  _HostActions(
-                                    controller: controller,
-                                    host: h,
-                                    onEdit: () => onEditHost(h),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
               ),
             ],

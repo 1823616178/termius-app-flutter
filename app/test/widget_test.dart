@@ -34,6 +34,7 @@ import 'package:graphite_orbit/widgets/sync_page.dart';
 import 'package:graphite_orbit/widgets/terminal_pane.dart';
 import 'package:graphite_orbit/widgets/terminal_viewport.dart';
 import 'package:graphite_orbit/widgets/title_bar.dart';
+import 'package:graphite_orbit/widgets/welcome_view.dart';
 import 'package:graphite_orbit/widgets/workspace_drag.dart';
 import 'package:graphite_orbit/widgets/workspace_tabs.dart';
 import 'package:path/path.dart' as p;
@@ -3582,4 +3583,264 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'HostSidebar smoothly slides recently used hosts to the top without remounting or opacity flicker',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+
+      final hostRows = <Map<String, dynamic>>[
+        for (var i = 0; i < 12; i++)
+          {
+            'id': 'h-$i',
+            'name': 'Server-${i.toString().padLeft(2, '0')}',
+            'address': '10.0.0.${i + 1}',
+            'port': 22,
+            'username': 'root',
+            'auth': 'agent',
+            'group': 'Prod',
+            'lastUsedAt': '2026-01-01T00:00:${(30 - i).toString().padLeft(2, '0')}Z',
+          },
+      ];
+      var touchTick = 40;
+
+      final bridge = _FakeOrbitBridge();
+      bridge.handler = (method, payload) async {
+        if (method == 'openSshSession') {
+          final hostId = payload['hostId'] as String?;
+          if (hostId != null) {
+            final idx = hostRows.indexWhere((h) => h['id'] == hostId);
+            if (idx >= 0) {
+              final moved = hostRows.removeAt(idx);
+              moved['lastUsedAt'] = '2026-01-01T00:01:${(touchTick++).toString().padLeft(2, '0')}Z';
+              hostRows.insert(0, moved);
+            }
+          }
+          return {'id': payload['sessionId']};
+        }
+        if (method == 'listHosts') {
+          return hostRows.map((h) => Map<String, dynamic>.from(h)).toList();
+        }
+        if (method == 'listGroups' ||
+            method == 'listKnownHosts' ||
+            method == 'syncListDevices' ||
+            method == 'syncListRevisions') {
+          return <dynamic>[];
+        }
+        return <String, dynamic>{};
+      };
+
+      final controller = WorkbenchController(bridge);
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+      await controller.refreshInventory();
+      await tester.pumpAndSettle();
+
+      Finder rowFor(String id) => find.byKey(ValueKey('sidebar-host-$id'));
+      double opacityFor(String id) => tester
+          .widget<Opacity>(
+            find.descendant(of: rowFor(id), matching: find.byType(Opacity)).first,
+          )
+          .opacity;
+
+      final elem0 = tester.element(rowFor('h-0'));
+      final elem1 = tester.element(rowFor('h-1'));
+      final elem3 = tester.element(rowFor('h-3'));
+      final elem11 = tester.element(rowFor('h-11'));
+      final y0 = tester.getTopLeft(rowFor('h-0')).dy;
+      final y1 = tester.getTopLeft(rowFor('h-1')).dy;
+      final y3 = tester.getTopLeft(rowFor('h-3')).dy;
+      final y11 = tester.getTopLeft(rowFor('h-11')).dy;
+      expect(y3, greaterThan(y1));
+      expect(y1, greaterThan(y0));
+
+      // 1. Connect h-3 -> promotes from index 3 to index 0 with smooth upward glide and ZERO flicker.
+      await tester.tap(rowFor('h-3'));
+      await tester.pump();
+      // Frame 0 right after reorder: same Elements, full opacity, starts at previous visual Y (no 1-frame jump).
+      expect(tester.element(rowFor('h-0')), same(elem0));
+      expect(tester.element(rowFor('h-1')), same(elem1));
+      expect(tester.element(rowFor('h-3')), same(elem3));
+      expect(opacityFor('h-3'), 1.0);
+      expect(opacityFor('h-0'), 1.0);
+      expect(opacityFor('h-1'), 1.0);
+      expect(tester.getTopLeft(rowFor('h-3')).dy, closeTo(y3, 0.5));
+      expect(tester.getTopLeft(rowFor('h-0')).dy, closeTo(y0, 0.5));
+
+      // Mid-flight: h-3 smoothly glides up toward y0 while h-0 smoothly glides down toward y1.
+      await tester.pump(const Duration(milliseconds: 140));
+      final midY3 = tester.getTopLeft(rowFor('h-3')).dy;
+      final midY0 = tester.getTopLeft(rowFor('h-0')).dy;
+      expect(midY3, allOf(lessThan(y3 - 10), greaterThan(y0 + 10)));
+      expect(midY0, allOf(greaterThan(y0 + 4), lessThan(y1 - 4)));
+      expect(opacityFor('h-3'), 1.0);
+      expect(opacityFor('h-0'), 1.0);
+
+      // Settled: h-3 lands at top (y0), h-0 shifts to row 1 (y1).
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(rowFor('h-3')).dy, closeTo(y0, 0.5));
+      expect(tester.getTopLeft(rowFor('h-0')).dy, closeTo(y1, 0.5));
+
+      // 2. Promote h-11 (index 11, beyond stagger cap 10) to index 0 -> NO cap-crossing opacity flash!
+      await controller.openHostTab(controller.hosts.firstWhere((h) => h.id == 'h-11'));
+      await tester.pump();
+      expect(tester.element(rowFor('h-11')), same(elem11));
+      expect(opacityFor('h-11'), 1.0);
+      expect(tester.getTopLeft(rowFor('h-11')).dy, closeTo(y11, 0.5));
+
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(tester.getTopLeft(rowFor('h-11')).dy, allOf(lessThan(y11 - 20), greaterThan(y0 + 20)));
+      expect(opacityFor('h-11'), 1.0);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(rowFor('h-11')).dy, closeTo(y0, 0.5));
+
+      // 3. Mid-flight interruption: retarget seamlessly from live visual position without snapping.
+      await controller.openHostTab(controller.hosts.firstWhere((h) => h.id == 'h-2'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 110));
+      final interruptedY2 = tester.getTopLeft(rowFor('h-2')).dy;
+      expect(interruptedY2, greaterThan(y0 + 5));
+
+      await controller.openHostTab(controller.hosts.firstWhere((h) => h.id == 'h-1'));
+      await tester.pump();
+      expect(tester.getTopLeft(rowFor('h-2')).dy, closeTo(interruptedY2, 0.5));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(rowFor('h-1')).dy, closeTo(y0, 0.5));
+      expect(tester.getTopLeft(rowFor('h-2')).dy, closeTo(y1, 0.5));
+
+      // 4. Reduced motion settles immediately on frame 0 while preserving Elements and full opacity.
+      tester.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      await tester.pump();
+      final elem4 = tester.element(rowFor('h-4'));
+      await controller.openHostTab(controller.hosts.firstWhere((h) => h.id == 'h-4'));
+      await tester.pump();
+      expect(tester.element(rowFor('h-4')), same(elem4));
+      expect(opacityFor('h-4'), 1.0);
+      expect(tester.getTopLeft(rowFor('h-4')).dy, closeTo(y0, 0.5));
+
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'WorkspaceWelcomeView and HostsPage smoothly glide reordered hosts without flicker',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(900, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      var currentOrder = <int>[0, 1, 2, 3];
+      final bridge = _FakeOrbitBridge()
+        ..handler = (method, payload) async {
+          if (method == 'listHosts') {
+            return [
+              for (var pos = 0; pos < currentOrder.length; pos++)
+                {
+                  'id': 'w-${currentOrder[pos]}',
+                  'name': 'Node-${currentOrder[pos]}',
+                  'address': '10.1.0.${currentOrder[pos]}',
+                  'port': 22,
+                  'username': 'ops',
+                  'auth': 'agent',
+                  'lastUsedAt': '2026-01-01T00:00:0${9 - pos}Z',
+                },
+            ];
+          }
+          return <dynamic>[];
+        };
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+      await controller.refreshInventory();
+
+      // WelcomeView recent list smooth slide.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildOrbitTheme(highContrast: false),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => WorkspaceWelcomeView(
+                controller: controller,
+                onNewHost: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final welcomeTop0 = tester.getTopLeft(find.byKey(const ValueKey('welcome-host-w-0'))).dy;
+      final welcomeTop2 = tester.getTopLeft(find.byKey(const ValueKey('welcome-host-w-2'))).dy;
+      final welcomeElem2 = tester.element(find.byKey(const ValueKey('welcome-host-w-2')));
+      expect(welcomeTop2, greaterThan(welcomeTop0));
+
+      currentOrder = [2, 0, 1, 3];
+      await controller.refreshInventory();
+      await tester.pump();
+      expect(tester.element(find.byKey(const ValueKey('welcome-host-w-2'))), same(welcomeElem2));
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('welcome-host-w-2'))).dy,
+        closeTo(welcomeTop2, 0.5),
+      );
+
+      await tester.pump(const Duration(milliseconds: 130));
+      final welcomeMid2 = tester.getTopLeft(find.byKey(const ValueKey('welcome-host-w-2'))).dy;
+      expect(welcomeMid2, allOf(lessThan(welcomeTop2 - 8), greaterThan(welcomeTop0 + 8)));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.byKey(const ValueKey('welcome-host-w-2'))).dy,
+        closeTo(welcomeTop0, 0.5),
+      );
+
+      // HostsPage 2D grid smooth slide.
+      currentOrder = [0, 1, 2, 3];
+      await controller.refreshInventory();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildOrbitTheme(highContrast: false),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => HostsPage(
+                controller: controller,
+                onNewHost: () {},
+                onEditHost: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final gridPos0 = tester.getTopLeft(find.byKey(const ValueKey('host-grid-w-0')));
+      final gridPos3 = tester.getTopLeft(find.byKey(const ValueKey('host-grid-w-3')));
+      final gridElem3 = tester.element(find.byKey(const ValueKey('host-grid-w-3')));
+      expect((gridPos3 - gridPos0).distance, greaterThan(100));
+
+      currentOrder = [3, 0, 1, 2];
+      await controller.refreshInventory();
+      await tester.pump();
+      expect(tester.element(find.byKey(const ValueKey('host-grid-w-3'))), same(gridElem3));
+      expect(
+        (tester.getTopLeft(find.byKey(const ValueKey('host-grid-w-3'))) - gridPos3).distance,
+        lessThan(0.5),
+      );
+
+      await tester.pump(const Duration(milliseconds: 150));
+      final gridMid3 = tester.getTopLeft(find.byKey(const ValueKey('host-grid-w-3')));
+      expect((gridMid3 - gridPos3).distance, greaterThan(20));
+      expect((gridMid3 - gridPos0).distance, greaterThan(20));
+
+      await tester.pumpAndSettle();
+      expect(
+        (tester.getTopLeft(find.byKey(const ValueKey('host-grid-w-3'))) - gridPos0).distance,
+        lessThan(0.5),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
