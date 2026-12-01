@@ -100,6 +100,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     } else if (Platform.isAndroid) {
       WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshDisplayCornerInsets()));
     }
+    widget.controller.clipboardWriter ??=
+        (text) => Clipboard.setData(ClipboardData(text: text));
     widget.controller.addListener(_onControllerChanged);
     widget.controller.activeTransferCountListenable.addListener(_onTransferCountChanged);
     unawaited(_initApp());
@@ -455,6 +457,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         groups: widget.controller.groups,
         encryptionAvailable: widget.controller.encryptionAvailable,
         onSave: widget.controller.saveHost,
+        onTestConnectivity: widget.controller.testHostConnectivity,
+        onCancelTestConnectivity: widget.controller.cancelHostConnectivityTest,
       ),
     );
   }
@@ -627,7 +631,6 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         left: 16,
         right: 16,
         child: IgnorePointer(
-          ignoring: ctrl.noticeMessage == null,
           child: AnimatedSwitcher(
             duration: OrbitMotion.durationOf(context, OrbitMotion.modal),
             reverseDuration: OrbitMotion.durationOf(context, OrbitMotion.modal),

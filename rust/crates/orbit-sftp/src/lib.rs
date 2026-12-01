@@ -43,6 +43,10 @@ const MAX_STORED_RECORDS: usize = 2048;
 const SYMLINK_RESOLVE_CONCURRENCY: usize = 24;
 const DELETE_FILE_CONCURRENCY: usize = 16;
 const MKDIR_LEVEL_CONCURRENCY: usize = 16;
+const SFTP_INIT_TIMEOUT: Duration = Duration::from_secs(15);
+const SFTP_HOME_TIMEOUT: Duration = Duration::from_secs(15);
+const SFTP_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+const SFTP_SYMLINK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum SftpError {
@@ -166,15 +170,50 @@ pub struct LiveSftpSession {
 
 impl LiveSftpSession {
     pub async fn open_from_ssh(ssh: &Arc<LiveSshSession>) -> Result<Arc<Self>, SftpError> {
-        let sftp = Self::open_channel(ssh).await?;
+        let sftp = Self::open_channel(ssh, None).await?;
         Ok(Self::from_session(sftp, ssh.info.id.clone(), Some(Arc::downgrade(ssh))))
     }
 
-    async fn open_channel(ssh: &LiveSshSession) -> Result<SftpSession, SftpError> {
-        let stream = ssh
-            .open_sftp_stream()
-            .await
-            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+    /// Probes whether the SFTP subsystem is available on an authenticated SSH session
+    /// by opening an SFTP channel, resolving the remote home directory, and closing cleanly.
+    pub async fn probe_from_ssh(
+        ssh: &Arc<LiveSshSession>,
+        cancel: &CancellationToken,
+    ) -> Result<String, SftpError> {
+        if cancel.is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
+        let sftp = Self::open_channel(ssh, Some(cancel)).await?;
+        let home_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SftpError::Cancelled),
+            res = tokio::time::timeout(SFTP_HOME_TIMEOUT, sftp.canonicalize(".")) => {
+                match res {
+                    Ok(Ok(path)) => normalize_remote_posix_path(&path)
+                        .map_err(|e| SftpError::Path(e.to_string())),
+                    Ok(Err(e)) => Err(SftpError::Protocol(format!("SFTP 读取主目录失败: {e}"))),
+                    Err(_) => Err(SftpError::Protocol(
+                        "读取 SFTP 主目录超时（15 秒），远端 SFTP 服务未响应".into(),
+                    )),
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close()).await;
+        home_res
+    }
+
+    async fn open_channel(
+        ssh: &LiveSshSession,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<SftpSession, SftpError> {
+        let stream = match cancel {
+            Some(token) => ssh.open_sftp_stream_with_cancel(token).await,
+            None => ssh.open_sftp_stream().await,
+        }
+        .map_err(|e| match e {
+            orbit_ssh::SshError::Cancelled => SftpError::Cancelled,
+            other => SftpError::Protocol(other.to_string()),
+        })?;
         // 256 KiB max packet + 128 KiB framed write packets (automatically clamped to
         // server `limits@openssh.com` if smaller) + 32-deep async pipelining (~4–8 MiB window).
         let cfg = SftpConfig {
@@ -184,9 +223,26 @@ impl LiveSftpSession {
             max_write_packet_len: 131_072,
             request_timeout_secs: 45,
         };
-        SftpSession::new_with_config(stream, cfg)
-            .await
-            .map_err(|e| SftpError::Protocol(format!("初始化 SFTP 会话失败: {e}")))
+        let init_fut = SftpSession::new_with_config(stream, cfg);
+        let init_res = if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(SftpError::Cancelled),
+                res = tokio::time::timeout(SFTP_INIT_TIMEOUT, init_fut) => res,
+            }
+        } else {
+            tokio::time::timeout(SFTP_INIT_TIMEOUT, init_fut).await
+        };
+        match init_res {
+            Ok(Ok(sftp)) => Ok(sftp),
+            Ok(Err(e)) => Err(SftpError::Protocol(format!(
+                "初始化 SFTP 协议失败（请检查远端是否安装 sftp-server 或禁用了 SFTP）: {e}"
+            ))),
+            Err(_) => Err(SftpError::Protocol(
+                "SFTP 协议握手超时（15 秒），请检查远端 sftp-server 是否正常以及 shell 启动脚本是否输出了多余内容"
+                    .into(),
+            )),
+        }
     }
 
     // Overlapping downloads share one auxiliary SSH channel. Its last user closes
@@ -201,7 +257,7 @@ impl LiveSftpSession {
                     return active;
                 }
                 let transport = if let Some(ssh) = self.ssh.as_ref().and_then(Weak::upgrade) {
-                    match tokio::time::timeout(Duration::from_secs(10), Self::open_channel(&ssh)).await {
+                    match tokio::time::timeout(Duration::from_secs(10), Self::open_channel(&ssh, Some(cancel))).await {
                         Ok(Ok(sftp)) => Arc::new(sftp),
                         // Some servers permit only one subsystem per connection.
                         _ => Arc::clone(&self.sftp),
@@ -232,11 +288,12 @@ impl LiveSftpSession {
     }
 
     pub async fn resolve_home(&self) -> Result<String, SftpError> {
-        let path = self
-            .sftp
-            .canonicalize(".")
+        let path = tokio::time::timeout(SFTP_HOME_TIMEOUT, self.sftp.canonicalize("."))
             .await
-            .map_err(|e| SftpError::Protocol(e.to_string()))?;
+            .map_err(|_| {
+                SftpError::Protocol("读取 SFTP 主目录超时（15 秒），远端 SFTP 服务未响应".into())
+            })?
+            .map_err(|e| SftpError::Protocol(format!("读取 SFTP 主目录失败: {e}")))?;
         normalize_remote_posix_path(&path).map_err(|e| SftpError::Path(e.to_string()))
     }
 
@@ -283,10 +340,14 @@ impl LiveSftpSession {
             normalize_remote_posix_path(raw_path).map_err(|e| SftpError::Path(e.to_string()))?
         };
 
-        let read_dir = self
-            .sftp
-            .read_dir(resolved.as_str())
+        let read_dir = tokio::time::timeout(SFTP_LIST_TIMEOUT, self.sftp.read_dir(resolved.as_str()))
             .await
+            .map_err(|_| {
+                SftpError::Protocol(format!(
+                    "读取目录超时（{} 秒，{resolved}），请检查远端响应或网络连接",
+                    SFTP_LIST_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| SftpError::Protocol(format!("读取目录失败 ({resolved}): {e}")))?;
 
         let mut entries = Vec::new();
@@ -320,8 +381,16 @@ impl LiveSftpSession {
         // Resolve symlinks with bounded 24-way pipelined concurrency + fetch statvfs in parallel.
         let symlinks = stream::iter(symlink_indices)
             .map(|(idx, path)| async move {
-                let (link, meta) = tokio::join!(self.sftp.read_link(&path[..]), self.sftp.metadata(&path[..]));
-                (idx, link.ok(), meta.ok().map(|m| map_file_type(m.file_type())))
+                let (link, meta) = tokio::join!(
+                    tokio::time::timeout(SFTP_SYMLINK_TIMEOUT, self.sftp.read_link(&path[..])),
+                    tokio::time::timeout(SFTP_SYMLINK_TIMEOUT, self.sftp.metadata(&path[..]))
+                );
+                let link_ok = link.ok().and_then(Result::ok);
+                let meta_ok = meta
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|m| map_file_type(m.file_type()));
+                (idx, link_ok, meta_ok)
             })
             .buffer_unordered(SYMLINK_RESOLVE_CONCURRENCY)
             .for_each(|(idx, link, kind)| {

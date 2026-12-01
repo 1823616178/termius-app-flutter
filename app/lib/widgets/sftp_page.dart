@@ -18,6 +18,7 @@ import 'dialogs.dart';
 import 'orbit_ui.dart';
 import 'sftp_editor_dialog.dart';
 import 'sftp_local_pane.dart';
+import 'ssh_connecting_3d.dart';
 
 /// Standalone multi-tab SFTP File Workbench page with optional Local ↔ Remote
 /// Dual-Pane mode, built-in preview/atomic editor, external editor watch,
@@ -1137,7 +1138,8 @@ class _SftpPageState extends State<SftpPage> {
                       final selected = activeTab?.tabId == tab.tabId;
                       final dotColor = switch (tab.state) {
                         'running' => c.success,
-                        'connecting' => c.warning,
+                        'connecting' || 'verifying' || 'authenticating' || 'initializing' =>
+                          c.warning,
                         'error' => c.error,
                         _ => c.textMuted,
                       };
@@ -1170,24 +1172,32 @@ class _SftpPageState extends State<SftpPage> {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                AnimatedContainer(
-                                  duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                                  curve: OrbitMotion.out,
-                                  width: selected ? 7 : 6,
-                                  height: selected ? 7 : 6,
-                                  decoration: BoxDecoration(
-                                    color: dotColor,
-                                    shape: BoxShape.circle,
-                                    boxShadow: tab.state == 'running'
-                                        ? [
-                                            BoxShadow(
-                                              color: dotColor.withValues(alpha: 0.5),
-                                              blurRadius: 5,
-                                            ),
-                                          ]
-                                        : const [],
+                                if (tab.isConnecting)
+                                  OrbitMini3dIndicator(
+                                    size: 11,
+                                    authenticating: tab.state == 'authenticating' ||
+                                        tab.state == 'verifying' ||
+                                        tab.state == 'initializing',
+                                  )
+                                else
+                                  AnimatedContainer(
+                                    duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+                                    curve: OrbitMotion.out,
+                                    width: selected ? 7 : 6,
+                                    height: selected ? 7 : 6,
+                                    decoration: BoxDecoration(
+                                      color: dotColor,
+                                      shape: BoxShape.circle,
+                                      boxShadow: tab.state == 'running'
+                                          ? [
+                                              BoxShadow(
+                                                color: dotColor.withValues(alpha: 0.5),
+                                                blurRadius: 5,
+                                              ),
+                                            ]
+                                          : const [],
+                                    ),
                                   ),
-                                ),
                                 const SizedBox(width: 6),
                                 Text(
                                   tab.ownsSshSession ? 'SFTP' : 'MUX',
@@ -1852,8 +1862,10 @@ class _SftpPageState extends State<SftpPage> {
                   );
                 },
               ),
-              // Error Banner
-              if (bannerError != null && bannerError.isNotEmpty) ...[
+              // Error Banner (only for running-session errors or explicit action errors;
+              // connection errors show a dedicated full failure panel with reason below)
+              if ((running && bannerError != null && bannerError.isNotEmpty) ||
+                  (!running && _actionError != null && _actionError!.isNotEmpty)) ...[
                 const SizedBox(height: 8),
                 Container(
                   width: double.infinity,
@@ -1869,19 +1881,10 @@ class _SftpPageState extends State<SftpPage> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          bannerError,
+                          running ? bannerError! : _actionError!,
                           style: TextStyle(color: c.error, fontSize: 12),
                         ),
                       ),
-                      if (activeTab.state == 'error' || activeTab.state == 'exited')
-                        TextButton.icon(
-                          onPressed: () => ctrl.reconnectSftpTab(activeTab.tabId),
-                          icon: Icon(LucideIcons.rotateCw, size: 12, color: c.accentPrimary),
-                          label: Text(
-                            s.t('terminal.reconnect'),
-                            style: TextStyle(color: c.accentPrimary, fontSize: 12),
-                          ),
-                        ),
                     ],
                   ),
                 ),
@@ -1889,46 +1892,135 @@ class _SftpPageState extends State<SftpPage> {
               const SizedBox(height: 8),
               // Main Table / State Box
               Expanded(
-                child: activeTab.state == 'connecting'
-                    ? Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              '正在连接 ${activeTab.title} (${activeTab.subtitle})…',
-                              style: TextStyle(color: c.textMuted, fontSize: 12.5),
-                            ),
-                          ],
+                child: activeTab.isConnecting
+                    ? ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: c.border),
+                          ),
+                          child: SshConnecting3dOverlay(
+                            key: ValueKey('sftp-page-connecting-3d-${activeTab.tabId}'),
+                            protocol: 'SFTP',
+                            title: activeTab.title,
+                            endpoint: activeTab.subtitle,
+                            state: activeTab.state,
+                            statusMessage: activeTab.statusMessage.isNotEmpty
+                                ? activeTab.statusMessage
+                                : '正在连接 ${activeTab.title} (${activeTab.subtitle})...',
+                            surfaceColor: c.surface1,
+                          ),
                         ),
                       )
                     : (activeTab.state == 'error' || activeTab.state == 'exited')
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(LucideIcons.unplug, size: 28, color: c.textMuted),
-                                const SizedBox(height: 10),
-                                Text(
-                                  'SFTP 会话已断开或连接未建立',
-                                  style: TextStyle(color: c.textSecondary, fontSize: 13),
-                                ),
-                                const SizedBox(height: 12),
-                                ElevatedButton.icon(
-                                  onPressed: () => ctrl.reconnectSftpTab(activeTab.tabId),
-                                  icon: const Icon(LucideIcons.rotateCw, size: 13),
-                                  label: Text(s.t('terminal.reconnect')),
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: c.accentPrimary,
-                                    foregroundColor: c.textOnAccent,
+                        ? Container(
+                            decoration: BoxDecoration(
+                              color: c.surface1,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: c.border),
+                            ),
+                            child: Center(
+                              child: SingleChildScrollView(
+                                padding: const EdgeInsets.all(24),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 460),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 50,
+                                        height: 50,
+                                        decoration: BoxDecoration(
+                                          color: c.sealSoft,
+                                          borderRadius: BorderRadius.circular(12),
+                                          border: Border.all(
+                                            color: c.seal.withValues(alpha: 0.65),
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          LucideIcons.unplug,
+                                          size: 24,
+                                          color: c.error,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      Text(
+                                        activeTab.state == 'exited'
+                                            ? 'SFTP 会话已断开'
+                                            : '无法连接到 SFTP',
+                                        style: TextStyle(
+                                          color: c.textPrimary,
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '${activeTab.title} · ${activeTab.subtitle}',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: c.textMuted,
+                                          fontSize: 11.5,
+                                          fontFamily: 'JetBrains Mono',
+                                        ),
+                                      ),
+                                      const SizedBox(height: 14),
+                                      Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: c.sealSoft,
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(
+                                            color: c.seal.withValues(alpha: 0.6),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Padding(
+                                              padding: const EdgeInsets.only(top: 1.5),
+                                              child: Icon(
+                                                LucideIcons.circleAlert,
+                                                size: 14.5,
+                                                color: c.error,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Text(
+                                                (activeTab.error != null &&
+                                                        activeTab.error!.trim().isNotEmpty)
+                                                    ? activeTab.error!
+                                                    : '未能建立 SFTP 连接，请检查网络、身份认证或远端 sshd_config 的 Subsystem sftp 配置。',
+                                                style: TextStyle(
+                                                  color: c.error,
+                                                  fontSize: 12.5,
+                                                  height: 1.45,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      const SizedBox(height: 16),
+                                      ElevatedButton.icon(
+                                        onPressed: () => ctrl.reconnectSftpTab(activeTab.tabId),
+                                        icon: const Icon(LucideIcons.rotateCw, size: 13),
+                                        label: Text(s.t('terminal.reconnect')),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: c.accentPrimary,
+                                          foregroundColor: c.textOnAccent,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
                           )
                         : Focus(
@@ -2054,20 +2146,62 @@ class _SftpPageState extends State<SftpPage> {
                                               : 7.0,
                                           child: activeTab.loading && visibleEntries.isEmpty
                                               ? const Center(
-                                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                                  child: Orbit3dLoadingIndicator(
+                                                    key: ValueKey('sftp-page-dir-loading-3d'),
+                                                    size: 78,
+                                                    label: '正在加载目录...',
+                                                  ),
                                                 )
                                               : visibleEntries.isEmpty
-                                                  ? Center(
-                                                      child: Text(
-                                                        ctrl.sftpPageFilter.trim().isNotEmpty
-                                                            ? s.t('filesPage.emptyFilter')
-                                                            : s.t('filesPage.emptyDir'),
-                                                        style: TextStyle(
-                                                          color: c.textMuted,
-                                                          fontSize: 12.5,
-                                                        ),
-                                                      ),
-                                                    )
+                                                  ? (activeTab.error != null &&
+                                                          activeTab.error!.trim().isNotEmpty &&
+                                                          ctrl.sftpPageFilter.trim().isEmpty
+                                                      ? Center(
+                                                          child: Padding(
+                                                            padding: const EdgeInsets.all(20),
+                                                            child: Column(
+                                                              mainAxisSize: MainAxisSize.min,
+                                                              children: [
+                                                                Icon(
+                                                                  LucideIcons.folderX,
+                                                                  size: 28,
+                                                                  color: c.error,
+                                                                ),
+                                                                const SizedBox(height: 10),
+                                                                Text(
+                                                                  activeTab.error!,
+                                                                  textAlign: TextAlign.center,
+                                                                  style: TextStyle(
+                                                                    color: c.error,
+                                                                    fontSize: 12.5,
+                                                                  ),
+                                                                ),
+                                                                const SizedBox(height: 12),
+                                                                OutlinedButton.icon(
+                                                                  onPressed: () => ctrl.refreshSftpTab(
+                                                                    tabId: activeTab.tabId,
+                                                                  ),
+                                                                  icon: const Icon(
+                                                                    LucideIcons.refreshCw,
+                                                                    size: 13,
+                                                                  ),
+                                                                  label: Text(s.t('sftp.retry')),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        )
+                                                      : Center(
+                                                          child: Text(
+                                                            ctrl.sftpPageFilter.trim().isNotEmpty
+                                                                ? s.t('filesPage.emptyFilter')
+                                                                : s.t('filesPage.emptyDir'),
+                                                            style: TextStyle(
+                                                              color: c.textMuted,
+                                                              fontSize: 12.5,
+                                                            ),
+                                                          ),
+                                                        ))
                                                   : CustomScrollView(
                                                     key: ValueKey(_lastContextKey),
                                                     slivers: [
@@ -2273,6 +2407,16 @@ class _SftpPageState extends State<SftpPage> {
     );
   }
 
+  Future<void> _copyTransferName(String name) async {
+    await Clipboard.setData(ClipboardData(text: name));
+    final s = widget.controller.strings;
+    widget.controller.showNotice(
+      s.isEn
+          ? '${s.t('sftp.transferNameCopied')}: $name'
+          : '${s.t('sftp.transferNameCopied')}：$name',
+    );
+  }
+
   Widget _buildTransferQueue(
     OrbitColorTokens c,
     WorkbenchController ctrl,
@@ -2465,14 +2609,18 @@ class _SftpPageState extends State<SftpPage> {
                                           fontFamily: 'JetBrains Mono',
                                         ),
                                       ),
-                                      const SizedBox(width: 10),
+                                      const SizedBox(width: 6),
                                       Expanded(
-                                        child: Text(
-                                          item.name,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(color: c.textPrimary, fontSize: 12),
+                                        child: OrbitCopyableLabel(
+                                          key: ValueKey('page-tx-name-${item.transferId}'),
+                                          text: item.name,
+                                          copyTooltip: s.t('sftp.copyTransferName'),
+                                          copiedTooltip: s.t('sftp.transferNameCopied'),
+                                          fontSize: 12,
+                                          onCopy: _copyTransferName,
                                         ),
                                       ),
+                                      const SizedBox(width: 6),
                                       if (!compact) ...[
                                         Text(
                                           '${formatBytes(item.transferredBytes)} / ${formatBytes(item.totalBytes)}'

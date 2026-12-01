@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 
 class HostTrustDialog extends StatelessWidget {
   const HostTrustDialog({
@@ -658,15 +660,42 @@ class HostEditorDialog extends StatefulWidget {
     required this.groups,
     required this.encryptionAvailable,
     required this.onSave,
+    this.onTestConnectivity,
+    this.onCancelTestConnectivity,
   });
 
   final HostModel? initial;
   final List<HostGroupModel> groups;
   final bool encryptionAvailable;
   final Future<void> Function(Map<String, dynamic> input) onSave;
+  final Future<HostConnectivityTestResult> Function(Map<String, dynamic> input)?
+      onTestConnectivity;
+  final Future<void> Function(String probeId)? onCancelTestConnectivity;
 
   @override
   State<HostEditorDialog> createState() => _HostEditorDialogState();
+}
+
+enum _ProbeStatusKind { idle, testing, ok, warn, error }
+
+class _ConnectivityProbeCardState {
+  const _ConnectivityProbeCardState({
+    required this.kind,
+    required this.badge,
+    required this.detail,
+  });
+
+  const _ConnectivityProbeCardState.idle(this.detail)
+      : kind = _ProbeStatusKind.idle,
+        badge = '待检测';
+
+  const _ConnectivityProbeCardState.testing(this.detail)
+      : kind = _ProbeStatusKind.testing,
+        badge = '检测中';
+
+  final _ProbeStatusKind kind;
+  final String badge;
+  final String detail;
 }
 
 class _HostEditorDialogState extends State<HostEditorDialog> {
@@ -689,6 +718,17 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   bool _saving = false;
   String? _error;
 
+  bool _testingNode = false;
+  bool _testingSftp = false;
+  int _probeSeq = 0;
+  String? _activeProbeId;
+  _ConnectivityProbeCardState _nodeProbe =
+      const _ConnectivityProbeCardState.idle('点击检测节点 TCP、SSH 握手与身份认证');
+  _ConnectivityProbeCardState _sftpProbe =
+      const _ConnectivityProbeCardState.idle('点击检测 SFTP 子系统与远端主目录访问');
+
+  bool get _testingAny => _testingNode || _testingSftp;
+
   @override
   void initState() {
     super.initState();
@@ -708,6 +748,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
 
   @override
   void dispose() {
+    _cancelActiveProbe(updateUi: false);
     _name.dispose();
     _address.dispose();
     _port.dispose();
@@ -718,6 +759,219 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _password.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _cancelActiveProbe({bool updateUi = true}) {
+    final probeId = _activeProbeId;
+    _activeProbeId = null;
+    ++_probeSeq;
+    if (probeId != null && widget.onCancelTestConnectivity != null) {
+      unawaited(widget.onCancelTestConnectivity!(probeId).catchError((_) {}));
+    }
+    if (updateUi && mounted && _testingAny) {
+      setState(() {
+        if (_testingNode) {
+          _nodeProbe = const _ConnectivityProbeCardState.idle('已取消节点连通性检测');
+        }
+        if (_testingSftp) {
+          _sftpProbe = const _ConnectivityProbeCardState.idle('已取消 SFTP 连通性检测');
+        }
+        _testingNode = false;
+        _testingSftp = false;
+      });
+    }
+  }
+
+  Future<void> _runConnectivityTest({
+    required bool checkSftp,
+    String? trustFingerprint,
+  }) async {
+    final tester = widget.onTestConnectivity;
+    if (tester == null) return;
+
+    final addr = _address.text.trim();
+    if (addr.isEmpty) {
+      setState(() => _error = '请输入主机地址（IP 或域名）');
+      return;
+    }
+    final port = int.tryParse(_port.text.trim());
+    if (port == null || port < 1 || port > 65535) {
+      setState(() => _error = '端口需为 1–65535 之间的整数');
+      return;
+    }
+
+    _cancelActiveProbe(updateUi: false);
+    final seq = ++_probeSeq;
+    final probeId = 'host-probe-${DateTime.now().microsecondsSinceEpoch}-$seq';
+    _activeProbeId = probeId;
+
+    setState(() {
+      _error = null;
+      _testingNode = true;
+      _testingSftp = checkSftp;
+      _nodeProbe = const _ConnectivityProbeCardState.testing(
+        '正在连接节点并验证 SSH 握手与身份凭据...',
+      );
+      if (checkSftp) {
+        _sftpProbe = const _ConnectivityProbeCardState.testing(
+          '等待 SSH 节点连通后初始化 SFTP 子系统...',
+        );
+      }
+    });
+
+    final payload = <String, dynamic>{
+      'probeId': probeId,
+      if (widget.initial != null) 'hostId': widget.initial!.id,
+      'address': addr,
+      'port': port,
+      'username': _username.text.trim().isEmpty ? 'root' : _username.text.trim(),
+      'auth': _auth,
+      if (_password.text.isNotEmpty) 'password': _password.text,
+      'clearPassword': _clearPassword,
+      'checkSftp': checkSftp,
+      'trustFingerprint': ?trustFingerprint,
+    };
+
+    try {
+      final result = await tester(payload);
+      if (!mounted || _probeSeq != seq) return;
+      _activeProbeId = null;
+
+      if (result.hostKeyStatus == 'untrusted' &&
+          result.trustChallenge != null &&
+          trustFingerprint == null) {
+        setState(() {
+          _testingNode = false;
+          _testingSftp = false;
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.warn,
+            badge: result.nodeLatencyMs != null
+                ? '待确认指纹 · ${result.nodeLatencyMs} ms'
+                : '待确认指纹',
+            detail: result.nodeMessage.isNotEmpty
+                ? result.nodeMessage
+                : '首次连接该主机，请确认服务器指纹后继续测试',
+          );
+          if (checkSftp) {
+            _sftpProbe = const _ConnectivityProbeCardState(
+              kind: _ProbeStatusKind.warn,
+              badge: '等待指纹',
+              detail: '确认服务器主机指纹后将自动继续检测 SFTP',
+            );
+          }
+        });
+
+        final accepted = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogCtx) => HostTrustDialog(
+            challenge: result.trustChallenge!,
+            onDecision: (accept) => Navigator.of(dialogCtx).pop(accept),
+          ),
+        );
+        if (!mounted || _probeSeq != seq) return;
+        if (accepted == true) {
+          await _runConnectivityTest(
+            checkSftp: checkSftp,
+            trustFingerprint: result.trustChallenge!.fingerprint,
+          );
+          return;
+        }
+        setState(() {
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.warn,
+            badge: result.nodeLatencyMs != null
+                ? '端口可达 · ${result.nodeLatencyMs} ms'
+                : '指纹未信任',
+            detail: '节点 SSH 端口可达，但您拒绝了未知主机指纹，已中止后续认证。',
+          );
+          if (checkSftp) {
+            _sftpProbe = const _ConnectivityProbeCardState(
+              kind: _ProbeStatusKind.error,
+              badge: '已跳过',
+              detail: '主机指纹未信任，已跳过 SFTP 检测',
+            );
+          }
+        });
+        return;
+      }
+
+      setState(() {
+        _testingNode = false;
+        _testingSftp = false;
+        final nodeLatency = result.nodeLatencyMs != null ? ' · ${result.nodeLatencyMs} ms' : '';
+        if (result.nodeOk) {
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.ok,
+            badge: '已连通$nodeLatency',
+            detail: result.nodeMessage.isNotEmpty ? result.nodeMessage : 'SSH 握手与身份认证通过',
+          );
+        } else if (result.hostKeyStatus == 'mismatch') {
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.error,
+            badge: '指纹不匹配',
+            detail: result.nodeMessage.isNotEmpty
+                ? result.nodeMessage
+                : '服务器主机指纹与历史记录不一致，已中止连接',
+          );
+        } else if (result.tcpReachable) {
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.error,
+            badge: '端口可达 · 认证失败',
+            detail: result.nodeMessage.isNotEmpty ? result.nodeMessage : '节点端口可达，但 SSH 身份认证未通过',
+          );
+        } else {
+          _nodeProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.error,
+            badge: '连接失败',
+            detail: result.nodeMessage.isNotEmpty ? result.nodeMessage : '无法连接到目标节点',
+          );
+        }
+
+        if (checkSftp || result.sftpChecked) {
+          final sftpLatency = result.sftpLatencyMs != null ? ' · ${result.sftpLatencyMs} ms' : '';
+          if (result.sftpOk) {
+            _sftpProbe = _ConnectivityProbeCardState(
+              kind: _ProbeStatusKind.ok,
+              badge: '可用$sftpLatency',
+              detail: result.sftpMessage.isNotEmpty
+                  ? result.sftpMessage
+                  : (result.sftpHome != null
+                      ? 'SFTP 子系统可用，主目录：${result.sftpHome}'
+                      : 'SFTP 子系统可用'),
+            );
+          } else {
+            _sftpProbe = _ConnectivityProbeCardState(
+              kind: _ProbeStatusKind.error,
+              badge: '不可用',
+              detail: result.sftpMessage.isNotEmpty
+                  ? result.sftpMessage
+                  : 'SFTP 子系统连接失败',
+            );
+          }
+        }
+      });
+    } catch (e) {
+      if (!mounted || _probeSeq != seq) return;
+      _activeProbeId = null;
+      final msg = e.toString().replaceFirst('Exception: ', '').trim();
+      setState(() {
+        _testingNode = false;
+        _testingSftp = false;
+        _nodeProbe = _ConnectivityProbeCardState(
+          kind: _ProbeStatusKind.error,
+          badge: '检测失败',
+          detail: msg.isNotEmpty ? msg : '连通性检测发生异常',
+        );
+        if (checkSftp) {
+          _sftpProbe = _ConnectivityProbeCardState(
+            kind: _ProbeStatusKind.error,
+            badge: '检测失败',
+            detail: msg.isNotEmpty ? msg : 'SFTP 连通性检测失败',
+          );
+        }
+      });
+    }
   }
 
   String _buildCommandPreview() {
@@ -738,6 +992,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
       setState(() => _error = '端口需为 1–65535 之间的整数');
       return;
     }
+    _cancelActiveProbe(updateUi: false);
     setState(() {
       _saving = true;
       _error = null;
@@ -1333,6 +1588,11 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                   ),
                                 ),
 
+                                if (widget.onTestConnectivity != null) ...[
+                                  const SizedBox(height: 14),
+                                  _buildConnectivitySection(c, compact: compact),
+                                ],
+
                                 const SizedBox(height: 14),
 
                                 // Section 3: Advanced & Notes
@@ -1477,6 +1737,89 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
             },
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildConnectivitySection(OrbitColorTokens c, {required bool compact}) {
+    final nodeCard = _ConnectivityStatusCard(
+      key: const ValueKey('host-node-probe-card'),
+      icon: LucideIcons.server,
+      title: '节点连通性',
+      state: _nodeProbe,
+    );
+    final sftpCard = _ConnectivityStatusCard(
+      key: const ValueKey('host-sftp-probe-card'),
+      icon: LucideIcons.folderSync,
+      title: 'SFTP 连通性',
+      state: _sftpProbe,
+    );
+
+    return _DialogSection(
+      icon: LucideIcons.radar,
+      title: '连通性检测',
+      subtitle: '验证节点 SSH 握手、身份认证以及 SFTP 子系统可用性',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('host-test-node-btn'),
+                onPressed: _saving
+                    ? null
+                    : () => unawaited(_runConnectivityTest(checkSftp: false)),
+                icon: _testingNode && !_testingSftp
+                    ? const OrbitMini3dIndicator(size: 13)
+                    : const Icon(LucideIcons.activity, size: 14),
+                label: Text(_testingNode && !_testingSftp ? '检测节点中...' : '测试节点连通性'),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('host-test-sftp-btn'),
+                onPressed: _saving
+                    ? null
+                    : () => unawaited(_runConnectivityTest(checkSftp: true)),
+                icon: _testingSftp
+                    ? const OrbitMini3dIndicator(size: 13, authenticating: true)
+                    : const Icon(LucideIcons.folderSync, size: 14),
+                label: Text(_testingSftp ? '检测 SFTP 中...' : '测试 SFTP 连通性'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: c.accentSecondary,
+                  side: BorderSide(color: c.accentSecondary.withValues(alpha: 0.5)),
+                ),
+              ),
+              if (_testingAny)
+                TextButton.icon(
+                  key: const ValueKey('host-test-cancel-btn'),
+                  onPressed: () => _cancelActiveProbe(updateUi: true),
+                  icon: Icon(LucideIcons.x, size: 13, color: c.textMuted),
+                  label: Text(
+                    '取消检测',
+                    style: TextStyle(color: c.textMuted, fontSize: 12),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (compact) ...[
+            nodeCard,
+            const SizedBox(height: 8),
+            sftpCard,
+          ] else
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: nodeCard),
+                  const SizedBox(width: 10),
+                  Expanded(child: sftpCard),
+                ],
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -2235,6 +2578,129 @@ class _InfoLine extends StatelessWidget {
                 fontFamily: mono ? 'JetBrains Mono' : null,
                 fontSize: 12,
               ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnectivityStatusCard extends StatelessWidget {
+  const _ConnectivityStatusCard({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.state,
+  });
+
+  final IconData icon;
+  final String title;
+  final _ConnectivityProbeCardState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final (bg, border, accent, statusIcon) = switch (state.kind) {
+      _ProbeStatusKind.ok => (
+          c.accentSecondarySoft,
+          c.accentSecondary.withValues(alpha: 0.45),
+          c.accentSecondary,
+          LucideIcons.circleCheck,
+        ),
+      _ProbeStatusKind.warn => (
+          c.accentPrimarySoft,
+          c.warning.withValues(alpha: 0.55),
+          c.warning,
+          LucideIcons.triangleAlert,
+        ),
+      _ProbeStatusKind.error => (
+          c.sealSoft,
+          c.seal.withValues(alpha: 0.6),
+          c.error,
+          LucideIcons.circleAlert,
+        ),
+      _ProbeStatusKind.testing => (
+          c.accentPrimarySoft,
+          c.accentPrimaryRing,
+          c.accentPrimary,
+          null,
+        ),
+      _ProbeStatusKind.idle => (
+          c.surface1.withValues(alpha: 0.72),
+          c.borderSubtle,
+          c.textMuted,
+          LucideIcons.circleDashed,
+        ),
+    };
+
+    return AnimatedContainer(
+      duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+      curve: OrbitMotion.out,
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 13.5, color: accent),
+              const SizedBox(width: 6),
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (state.kind == _ProbeStatusKind.testing)
+                        const OrbitMini3dIndicator(size: 12, authenticating: true)
+                      else if (statusIcon != null)
+                        Icon(statusIcon, size: 12.5, color: accent),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          state.badge,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            fontFamily: 'JetBrains Mono',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            state.detail,
+            style: TextStyle(
+              color: state.kind == _ProbeStatusKind.error
+                  ? c.error
+                  : (state.kind == _ProbeStatusKind.idle ? c.textMuted : c.textSecondary),
+              fontSize: 11.5,
+              height: 1.4,
             ),
           ),
         ],

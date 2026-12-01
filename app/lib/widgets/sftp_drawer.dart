@@ -14,6 +14,7 @@ import 'dialogs.dart';
 import 'orbit_ui.dart';
 import 'sftp_editor_dialog.dart';
 import 'sftp_local_pane.dart';
+import 'ssh_connecting_3d.dart';
 
 class SftpDrawer extends StatefulWidget {
   const SftpDrawer({super.key, required this.controller});
@@ -559,7 +560,14 @@ class _SftpDrawerState extends State<SftpDrawer> {
                 ),
                 child: Row(
                   children: [
-                    Icon(LucideIcons.folderOpen, size: 15, color: c.accentSecondary),
+                    if (!ready && ctrl.sftpLoading)
+                      OrbitMini3dIndicator(
+                        size: 14,
+                        authenticating: ctrl.sftpDrawerState == 'authenticating' ||
+                            ctrl.sftpDrawerState == 'initializing',
+                      )
+                    else
+                      Icon(LucideIcons.folderOpen, size: 15, color: c.accentSecondary),
                     const SizedBox(width: 7),
                     Expanded(
                       child: Text(
@@ -893,15 +901,23 @@ class _SftpDrawerState extends State<SftpDrawer> {
                   ),
                 ),
               ],
-              // Error banner
-              if (ctrl.sftpError != null)
+              // Error banner (shown above file list when connected and a directory/action error occurs)
+              if (ready && ctrl.sftpError != null)
                 Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.all(8),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                   color: c.sealSoft,
-                  child: Text(
-                    ctrl.sftpError!,
-                    style: TextStyle(color: c.error, fontSize: 12),
+                  child: Row(
+                    children: [
+                      Icon(LucideIcons.circleAlert, size: 13.5, color: c.error),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          ctrl.sftpError!,
+                          style: TextStyle(color: c.error, fontSize: 12),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               // Virtualized directory list
@@ -914,20 +930,164 @@ class _SftpDrawerState extends State<SftpDrawer> {
                     direction: _pathDirection,
                     axis: Axis.vertical,
                     distance: 7.0,
-                    child: ctrl.sftpLoading && (!ready || entries.isEmpty)
-                        ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                        : !ready
+                    child: !ready && ctrl.sftpLoading
+                        ? SshConnecting3dOverlay(
+                            key: const ValueKey('sftp-drawer-connecting-3d'),
+                            protocol: 'SFTP',
+                            title: ctrl.sftpTargetTitle.isNotEmpty
+                                ? ctrl.sftpTargetTitle
+                                : s.t('sftp.title'),
+                            endpoint: ctrl.sftpTargetEndpoint,
+                            state: ctrl.sftpDrawerState == 'idle'
+                                ? 'connecting'
+                                : ctrl.sftpDrawerState,
+                            statusMessage: ctrl.sftpStatusMessage,
+                            surfaceColor: c.surface1,
+                          )
+                        : !ready && ctrl.sftpError != null
                             ? Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(24),
-                                  child: Text(
-                                    s.t('sftp.emptySession'),
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.all(20),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 44,
+                                        height: 44,
+                                        decoration: BoxDecoration(
+                                          color: c.sealSoft,
+                                          borderRadius: BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: c.seal.withValues(alpha: 0.6),
+                                          ),
+                                        ),
+                                        child: Icon(
+                                          LucideIcons.unplug,
+                                          size: 20,
+                                          color: c.error,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        ctrl.sftpDrawerState == 'exited'
+                                            ? 'SFTP 会话已断开'
+                                            : '无法连接到 SFTP',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: c.textPrimary,
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: c.sealSoft,
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(
+                                            color: c.seal.withValues(alpha: 0.55),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Padding(
+                                              padding: const EdgeInsets.only(top: 1.5),
+                                              child: Icon(
+                                                LucideIcons.circleAlert,
+                                                size: 13.5,
+                                                color: c.error,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 7),
+                                            Expanded(
+                                              child: Text(
+                                                ctrl.sftpError!,
+                                                style: TextStyle(
+                                                  color: c.error,
+                                                  fontSize: 12,
+                                                  height: 1.4,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      if (ctrl.hasSftpDrawerTarget) ...[
+                                        const SizedBox(height: 12),
+                                        ElevatedButton.icon(
+                                          onPressed: ctrl.reconnectSftpDrawer,
+                                          icon: const Icon(LucideIcons.rotateCw, size: 13),
+                                          label: Text(s.t('terminal.reconnect')),
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor: c.accentPrimary,
+                                            foregroundColor: c.textOnAccent,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
                                   ),
                                 ),
                               )
-                            : Focus(
+                            : !ready
+                                ? Center(
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(24),
+                                      child: Text(
+                                        s.t('sftp.emptySession'),
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                                      ),
+                                    ),
+                                  )
+                                : ctrl.sftpLoading && entries.isEmpty
+                                    ? const Center(
+                                        child: Orbit3dLoadingIndicator(
+                                          key: ValueKey('sftp-drawer-dir-loading-3d'),
+                                          size: 72,
+                                          label: '正在加载目录...',
+                                        ),
+                                      )
+                                    : entries.isEmpty && ctrl.sftpError != null
+                                        ? Center(
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(20),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    LucideIcons.folderX,
+                                                    size: 26,
+                                                    color: c.error,
+                                                  ),
+                                                  const SizedBox(height: 8),
+                                                  Text(
+                                                    ctrl.sftpError!,
+                                                    textAlign: TextAlign.center,
+                                                    style: TextStyle(
+                                                      color: c.error,
+                                                      fontSize: 12,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 10),
+                                                  OutlinedButton.icon(
+                                                    onPressed: () => ctrl.refreshSftp(),
+                                                    icon: const Icon(
+                                                      LucideIcons.refreshCw,
+                                                      size: 13,
+                                                    ),
+                                                    label: Text(s.t('sftp.retry')),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          )
+                                        : Focus(
                                 focusNode: _listFocusNode,
                                 onKeyEvent: (n, ev) => _handleKeyEvent(n, ev, entries),
                                 child: CustomScrollView(
@@ -1207,6 +1367,16 @@ class _TransferQueueBar extends StatelessWidget {
 
   final WorkbenchController controller;
 
+  Future<void> _copyTransferName(String name) async {
+    await Clipboard.setData(ClipboardData(text: name));
+    final s = controller.strings;
+    controller.showNotice(
+      s.isEn
+          ? '${s.t('sftp.transferNameCopied')}: $name'
+          : '${s.t('sftp.transferNameCopied')}：$name',
+    );
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: controller.transferUpdates,
@@ -1333,17 +1503,18 @@ class _TransferQueueBar extends StatelessWidget {
                                       size: 12,
                                       color: c.accentPrimary,
                                     ),
-                                    const SizedBox(width: 5),
+                                    const SizedBox(width: 2),
                                     Expanded(
-                                      child: Text(
-                                        item.name,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: c.textPrimary,
-                                          fontSize: 11.5,
-                                        ),
+                                      child: OrbitCopyableLabel(
+                                        key: ValueKey('drawer-tx-name-${item.transferId}'),
+                                        text: item.name,
+                                        copyTooltip: s.t('sftp.copyTransferName'),
+                                        copiedTooltip: s.t('sftp.transferNameCopied'),
+                                        fontSize: 11.5,
+                                        onCopy: _copyTransferName,
                                       ),
                                     ),
+                                    const SizedBox(width: 6),
                                     Text(
                                       statusText,
                                       style: TextStyle(

@@ -22,8 +22,8 @@ use orbit_core::vault::KeyedAesGcmVault;
 use orbit_core::vault::{SecretVault, SystemVault};
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
-    connect_ssh_session, is_ssh_agent_available, ConnectParams, EventSink, LiveSshSession,
-    TrustBroker,
+    connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
+    LiveSshSession, ProbeSshParams, TrustBroker,
 };
 use orbit_sync::{
     SyncConflictResolutionItem, SyncLoginInput, SyncPreferencesUpdate, SyncRegisterInput,
@@ -302,6 +302,7 @@ struct CoreState {
     sftp_limiter: Arc<AsyncRateLimiter>,
     sync: Arc<SyncService>,
     sessions: Arc<SessionRegistry<Arc<LiveSshSession>>>,
+    probe_cancels: Mutex<HashMap<String, CancellationToken>>,
     preferences_lock: Mutex<()>,
     sftp_sessions: Arc<SftpLeaseRegistry>,
     callbacks: Arc<Mutex<Option<CoreCallbacks>>>,
@@ -468,6 +469,7 @@ pub unsafe extern "C" fn orbit_init(
         sftp_limiter: Arc::new(AsyncRateLimiter::new(initial_speed_limit)),
         sync,
         sessions: Arc::new(SessionRegistry::new()),
+        probe_cancels: Mutex::new(HashMap::new()),
         preferences_lock: Mutex::new(()),
         sftp_sessions: Arc::new(SftpLeaseRegistry::new()),
         callbacks,
@@ -628,6 +630,9 @@ pub extern "C" fn orbit_shutdown() {
     let (finished, wait) = std::sync::mpsc::channel();
     rt.spawn(async move {
         state.sync.shutdown();
+        for (_, token) in state.probe_cancels.lock().drain() {
+            token.cancel();
+        }
         let sessions = state.sessions.drain_all();
         let sftps = state.sftp_sessions.drain_all();
         let mut closing = tokio::task::JoinSet::new();
@@ -951,9 +956,179 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let accept = payload.get("accept").and_then(Value::as_bool).unwrap_or(false);
             Ok(json!({ "resolved": core.trust_broker.resolve(&sid, accept) }))
         }
+        "cancelHostConnectivityTest" => {
+            let probe_id = req_str(&payload, "probeId")?;
+            let cancelled = core
+                .probe_cancels
+                .lock()
+                .remove(&probe_id)
+                .map(|token| {
+                    token.cancel();
+                    true
+                })
+                .unwrap_or(false);
+            Ok(json!({ "cancelled": cancelled }))
+        }
+        "testHostConnectivity" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                probe_id: Option<String>,
+                host_id: Option<String>,
+                address: String,
+                port: Option<u16>,
+                username: Option<String>,
+                auth: Option<String>,
+                password: Option<String>,
+                #[serde(default)]
+                clear_password: bool,
+                #[serde(default = "default_true")]
+                check_sftp: bool,
+                trust_fingerprint: Option<String>,
+            }
+            fn default_true() -> bool {
+                true
+            }
+
+            let req: Req = serde_json::from_value(payload)?;
+            let address = req.address.trim().to_string();
+            if address.is_empty() {
+                return Err(anyhow!("请输入主机地址（IP 或域名）"));
+            }
+            let port = req.port.unwrap_or(22);
+            if port == 0 {
+                return Err(anyhow!("端口需为 1–65535 之间的整数"));
+            }
+            let username = req
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("root")
+                .to_string();
+            let auth = req
+                .auth
+                .as_deref()
+                .map(AuthKind::from_db)
+                .unwrap_or(AuthKind::Password);
+
+            let resolved_password = if auth == AuthKind::Agent {
+                None
+            } else if let Some(typed) = req.password.filter(|p| !p.is_empty()) {
+                Some(typed)
+            } else if !req.clear_password {
+                if let Some(host_id) = req.host_id.as_deref().filter(|id| !id.is_empty()) {
+                    core.db.get_host_password(host_id).unwrap_or(None)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let probe_id = req
+                .probe_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let cancel = CancellationToken::new();
+            {
+                let mut map = core.probe_cancels.lock();
+                if let Some(prev) = map.insert(probe_id.clone(), cancel.clone()) {
+                    prev.cancel();
+                }
+            }
+
+            struct ProbeCleanup<'a> {
+                probe_cancels: &'a Mutex<HashMap<String, CancellationToken>>,
+                probe_id: String,
+            }
+            impl Drop for ProbeCleanup<'_> {
+                fn drop(&mut self) {
+                    self.probe_cancels.lock().remove(&self.probe_id);
+                }
+            }
+            let _cleanup = ProbeCleanup {
+                probe_cancels: &core.probe_cancels,
+                probe_id: probe_id.clone(),
+            };
+
+            let outcome = probe_ssh_node(
+                ProbeSshParams {
+                    address,
+                    port,
+                    username,
+                    auth,
+                    password: resolved_password,
+                    trust_fingerprint: req.trust_fingerprint.filter(|s| !s.trim().is_empty()),
+                    cancel: cancel.clone(),
+                },
+                Arc::clone(&core.db),
+                Arc::clone(&core.diagnostics),
+            )
+            .await?;
+
+            let mut sftp_checked = false;
+            let mut sftp_ok = false;
+            let mut sftp_latency_ms: Option<u64> = None;
+            let mut sftp_home: Option<String> = None;
+            let mut sftp_message = String::new();
+
+            if let Some(session) = outcome.session {
+                if req.check_sftp {
+                    sftp_checked = true;
+                    let sftp_started = Instant::now();
+                    let probe_res = LiveSftpSession::probe_from_ssh(&session, &cancel).await;
+                    let elapsed = sftp_started.elapsed().as_millis() as u64;
+                    sftp_latency_ms = Some(elapsed);
+                    match probe_res {
+                        Ok(home) => {
+                            sftp_ok = true;
+                            sftp_message = format!("SFTP 子系统可用，主目录：{home}");
+                            sftp_home = Some(home);
+                        }
+                        Err(orbit_sftp::SftpError::Cancelled) => {
+                            session.close().await;
+                            return Err(anyhow!("连通性测试已取消"));
+                        }
+                        Err(err) => {
+                            sftp_ok = false;
+                            sftp_message = err.to_string();
+                        }
+                    }
+                }
+                session.close().await;
+            } else if req.check_sftp {
+                sftp_checked = true;
+                sftp_ok = false;
+                sftp_message = if outcome.host_key_status == "untrusted" {
+                    "等待确认主机指纹后继续检测 SFTP".into()
+                } else if outcome.host_key_status == "mismatch" {
+                    "主机指纹校验未通过，已跳过 SFTP 检测".into()
+                } else if outcome.tcp_reachable {
+                    "SSH 身份认证未通过，无法检测 SFTP".into()
+                } else {
+                    "节点未连通，无法检测 SFTP".into()
+                };
+            }
+
+            Ok(json!({
+                "probeId": probe_id,
+                "tcpReachable": outcome.tcp_reachable,
+                "nodeOk": outcome.node_ok,
+                "nodeLatencyMs": outcome.node_latency_ms,
+                "nodeMessage": outcome.node_message,
+                "hostKeyStatus": outcome.host_key_status,
+                "trustChallenge": outcome.trust_challenge,
+                "sftpChecked": sftp_checked,
+                "sftpOk": sftp_ok,
+                "sftpLatencyMs": sftp_latency_ms,
+                "sftpHome": sftp_home,
+                "sftpMessage": sftp_message,
+            }))
+        }
         "sendTerminalInput" => {
             let sid = req_str(&payload, "sessionId")?;
-            let data = req_str(&payload, "data")?;
+            let data = terminal_input_bytes(&payload)?;
             let sess = get_session(core, &sid)?;
             let clear_selection = payload
                 .get("clearSelection")
@@ -973,7 +1148,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     }
                 }
             }
-            sess.send_input(data.into_bytes()).await?;
+            sess.send_input(data).await?;
             Ok(json!({ "ok": true }))
         }
         "resizeTerminal" => {
@@ -1492,6 +1667,24 @@ fn req_str(payload: &Value, key: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("缺少必需参数: {key}"))
 }
 
+fn terminal_input_bytes(payload: &Value) -> Result<Vec<u8>> {
+    if let Some(value) = payload.get("dataBytes") {
+        let values = value
+            .as_array()
+            .ok_or_else(|| anyhow!("dataBytes 必须是字节数组"))?;
+        return values
+            .iter()
+            .map(|value| {
+                let byte = value
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("dataBytes 必须只包含 0–255 的整数"))?;
+                u8::try_from(byte).map_err(|_| anyhow!("dataBytes 必须只包含 0–255 的整数"))
+            })
+            .collect();
+    }
+    Ok(req_str(payload, "data")?.into_bytes())
+}
+
 fn get_session(core: &CoreState, id: &str) -> Result<Arc<LiveSshSession>> {
     core.sessions
         .get_connected(id)
@@ -1523,6 +1716,20 @@ fn collect_all_known_hosts(db: &OrbitDb) -> Result<Vec<KnownHostEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_input_payload_preserves_utf8_and_raw_mouse_bytes() {
+        assert_eq!(
+            terminal_input_bytes(&json!({"data": "中文"})).unwrap(),
+            "中文".as_bytes()
+        );
+        assert_eq!(
+            terminal_input_bytes(&json!({"dataBytes": [27, 91, 77, 128, 255]})).unwrap(),
+            vec![27, 91, 77, 128, 255]
+        );
+        assert!(terminal_input_bytes(&json!({"dataBytes": [256]})).is_err());
+        assert!(terminal_input_bytes(&json!({"dataBytes": [-1]})).is_err());
+    }
 
     #[test]
     fn terminal_typography_updates_snapshot_colors_and_contrast() {

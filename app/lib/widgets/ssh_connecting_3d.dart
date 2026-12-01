@@ -23,12 +23,16 @@ class SshConnecting3dOverlay extends StatefulWidget {
     required this.endpoint,
     required this.state,
     required this.statusMessage,
+    this.protocol = 'SSH',
+    this.surfaceColor,
   });
 
   final String title;
   final String endpoint;
-  final String state; // 'connecting' | 'authenticating'
+  final String state; // 'connecting' | 'verifying' | 'authenticating' | 'initializing'
   final String statusMessage;
+  final String protocol; // 'SSH' | 'SFTP'
+  final Color? surfaceColor;
 
   @override
   State<SshConnecting3dOverlay> createState() => _SshConnecting3dOverlayState();
@@ -46,10 +50,15 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
   double _authBlend = 0.0;
   bool _reduced = false;
 
+  bool get _isElevatedPhase =>
+      widget.state == 'authenticating' ||
+      widget.state == 'verifying' ||
+      widget.state == 'initializing';
+
   @override
   void initState() {
     super.initState();
-    _authBlend = widget.state == 'authenticating' ? 1.0 : 0.0;
+    _authBlend = _isElevatedPhase ? 1.0 : 0.0;
     _ticker = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 12),
@@ -79,7 +88,7 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
   void didUpdateWidget(covariant SshConnecting3dOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_reduced && oldWidget.state != widget.state) {
-      _authBlend = widget.state == 'authenticating' ? 1.0 : 0.0;
+      _authBlend = _isElevatedPhase ? 1.0 : 0.0;
     }
   }
 
@@ -97,7 +106,7 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
         : ((elapsed - _lastElapsed!).inMicroseconds / 1e6).clamp(0.0, 0.05);
     _lastElapsed = elapsed;
 
-    final authTarget = widget.state == 'authenticating' ? 1.0 : 0.0;
+    final authTarget = _isElevatedPhase ? 1.0 : 0.0;
     final lerpFactor = 1.0 - math.exp(-dt * 6.5);
     _authBlend += (authTarget - _authBlend) * lerpFactor;
     _camYaw += (_targetYaw - _camYaw) * lerpFactor;
@@ -120,10 +129,27 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
     _targetPitch = 0.0;
   }
 
+  String _defaultStatusMessage() {
+    if (widget.protocol == 'SFTP') {
+      return switch (widget.state) {
+        'verifying' => '等待确认服务器主机指纹...',
+        'authenticating' => '正在校验 SSH 身份凭据...',
+        'initializing' => '正在初始化 SFTP 子系统与目录...',
+        _ => '正在建立 SFTP 安全通道...',
+      };
+    }
+    return switch (widget.state) {
+      'verifying' => '等待确认服务器主机指纹...',
+      'authenticating' => '正在校验 SSH 身份凭据...',
+      _ => '正在建立安全加密通道...',
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    final authenticating = widget.state == 'authenticating';
+    final elevated = _isElevatedPhase;
+    final baseSurface = widget.surfaceColor ?? c.terminalBg;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -145,11 +171,11 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                 radius: 0.92,
                 colors: [
                   Color.lerp(
-                    c.terminalBg,
-                    authenticating ? c.accentSecondary : c.accentPrimary,
+                    baseSurface,
+                    elevated ? c.accentSecondary : c.accentPrimary,
                     0.075,
                   )!.withValues(alpha: 0.94),
-                  c.terminalBg.withValues(alpha: 0.96),
+                  baseSurface.withValues(alpha: 0.96),
                 ],
               ),
             ),
@@ -191,7 +217,7 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                         color: c.surface1.withValues(alpha: 0.92),
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: authenticating
+                          color: elevated
                               ? c.accentSecondary.withValues(alpha: 0.45)
                               : c.accentPrimaryRing,
                         ),
@@ -209,15 +235,15 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
                             decoration: BoxDecoration(
-                              color: authenticating
+                              color: elevated
                                   ? c.accentSecondarySoft
                                   : c.accentPrimarySoft,
                               borderRadius: BorderRadius.circular(4),
                             ),
                             child: Text(
-                              'SSH',
+                              widget.protocol,
                               style: TextStyle(
-                                color: authenticating ? c.accentSecondary : c.accentPrimary,
+                                color: elevated ? c.accentSecondary : c.accentPrimary,
                                 fontSize: 10,
                                 fontWeight: FontWeight.w700,
                                 fontFamily: 'JetBrains Mono',
@@ -261,7 +287,8 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                       SizedBox(height: shortPane ? 8 : 12),
                       // 3-step handshake stepper
                       _HandshakeStepper(
-                        authenticating: authenticating,
+                        state: widget.state,
+                        finalStepLabel: widget.protocol == 'SFTP' ? 'SFTP' : '终端',
                         tokens: c,
                       ),
                     ],
@@ -269,7 +296,7 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                     Text(
                       widget.statusMessage.isNotEmpty
                           ? widget.statusMessage
-                          : (authenticating ? '正在校验 SSH 身份凭据...' : '正在建立安全加密通道...'),
+                          : _defaultStatusMessage(),
                       textAlign: TextAlign.center,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -292,16 +319,23 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
 
 class _HandshakeStepper extends StatelessWidget {
   const _HandshakeStepper({
-    required this.authenticating,
+    required this.state,
+    required this.finalStepLabel,
     required this.tokens,
   });
 
-  final bool authenticating;
+  final String state;
+  final String finalStepLabel;
   final OrbitColorTokens tokens;
 
   @override
   Widget build(BuildContext context) {
     final c = tokens;
+    final authActive = state == 'authenticating' || state == 'verifying';
+    final finalActive = state == 'initializing';
+    final handshakeDone = authActive || finalActive;
+    final authDone = finalActive;
+
     Widget step(String label, {required bool done, required bool active}) {
       final dotColor = done
           ? c.accentSecondary
@@ -365,11 +399,119 @@ class _HandshakeStepper extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        step('握手', done: authenticating, active: !authenticating),
-        connector(authenticating),
-        step('认证', done: false, active: authenticating),
-        connector(false),
-        step('终端', done: false, active: false),
+        step('握手', done: handshakeDone, active: !handshakeDone),
+        connector(handshakeDone),
+        step('认证', done: authDone, active: authActive),
+        connector(authDone),
+        step(finalStepLabel, done: false, active: finalActive),
+      ],
+    );
+  }
+}
+
+/// Compact centered 3D dual-polyhedron orb loader for SFTP directory listings
+/// and async loading panels.
+class Orbit3dLoadingIndicator extends StatefulWidget {
+  const Orbit3dLoadingIndicator({
+    super.key,
+    this.size = 76,
+    this.label,
+    this.accentPulse = true,
+  });
+
+  final double size;
+  final String? label;
+  final bool accentPulse;
+
+  @override
+  State<Orbit3dLoadingIndicator> createState() => _Orbit3dLoadingIndicatorState();
+}
+
+class _Orbit3dLoadingIndicatorState extends State<Orbit3dLoadingIndicator>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ticker;
+  double _phase = 0.0;
+  Duration? _lastElapsed;
+  bool _reduced = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 12),
+    )..addListener(_onTick);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextReduced = OrbitMotion.reduced(context);
+    if (nextReduced != _reduced || (!_ticker.isAnimating && !nextReduced)) {
+      _reduced = nextReduced;
+      if (_reduced) {
+        _ticker.stop();
+        _lastElapsed = null;
+        _phase = 0.85;
+      } else if (!_ticker.isAnimating) {
+        _lastElapsed = null;
+        _ticker.repeat();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.removeListener(_onTick);
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  void _onTick() {
+    final elapsed = _ticker.lastElapsedDuration;
+    final dt = _lastElapsed == null || elapsed == null
+        ? 0.016
+        : ((elapsed - _lastElapsed!).inMicroseconds / 1e6).clamp(0.0, 0.05);
+    _lastElapsed = elapsed;
+    final speed = widget.accentPulse ? 1.3 : 1.0;
+    _phase = (_phase + dt * speed) % (math.pi * 200.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: widget.size,
+          height: widget.size,
+          child: RepaintBoundary(
+            child: CustomPaint(
+              painter: _GraphiteOrbit3dPainter(
+                repaint: _ticker,
+                getPhase: () => _phase,
+                getAuthBlend: () => widget.accentPulse ? 1.0 : 0.0,
+                getCamYaw: () => 0.10,
+                getCamPitch: () => -0.08,
+                stateKey: widget.accentPulse ? 'initializing' : 'connecting',
+                tokens: c,
+              ),
+            ),
+          ),
+        ),
+        if (widget.label != null && widget.label!.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            widget.label!,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: c.textSecondary,
+              fontSize: 12,
+              fontFamily: 'JetBrains Mono',
+            ),
+          ),
+        ],
       ],
     );
   }

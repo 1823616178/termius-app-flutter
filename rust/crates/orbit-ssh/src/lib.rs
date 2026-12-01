@@ -14,7 +14,7 @@ use orbit_core::models::{
     MAX_INPUT_BYTES_PER_SEC,
 };
 use orbit_core::validation::{normalize_ssh_host, resolve_keepalive_interval_ms};
-use orbit_vt::{HeadlessTerminal, PtyReplyCallback};
+use orbit_vt::{ClipboardStoreCallback, HeadlessTerminal, PtyReplyCallback};
 use parking_lot::Mutex;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
@@ -98,13 +98,30 @@ pub fn is_ssh_agent_available() -> bool {
 }
 
 pub struct OrbitSshHandler {
-    session_id: String,
     address: String,
     port: u16,
     db: Arc<OrbitDb>,
-    trust_broker: Arc<TrustBroker>,
-    events: EventSink,
-    handshake_deadline: watch::Sender<tokio::time::Instant>,
+    policy: HostKeyPolicy,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProbeHostKeyStatus {
+    Trusted,
+    Untrusted(HostTrustChallenge),
+    Mismatch(HostTrustChallenge),
+}
+
+enum HostKeyPolicy {
+    Interactive {
+        session_id: String,
+        trust_broker: Arc<TrustBroker>,
+        events: EventSink,
+        handshake_deadline: watch::Sender<tokio::time::Instant>,
+    },
+    Probe {
+        trust_fingerprint: Option<String>,
+        observed: Arc<Mutex<Option<ProbeHostKeyStatus>>>,
+    },
 }
 
 impl client::Handler for OrbitSshHandler {
@@ -126,6 +143,9 @@ impl client::Handler for OrbitSshHandler {
         let mut previous: Option<String> = None;
         if let Ok(Some(entry)) = self.db.lookup_db_known_host(&host_key) {
             if entry.fingerprint == fingerprint {
+                if let HostKeyPolicy::Probe { observed, .. } = &self.policy {
+                    *observed.lock() = Some(ProbeHostKeyStatus::Trusted);
+                }
                 return Ok(true);
             }
             previous = Some(entry.fingerprint);
@@ -141,6 +161,9 @@ impl client::Handler for OrbitSshHandler {
             &kh_paths,
         ) {
             if matched.fingerprint == fingerprint {
+                if let HostKeyPolicy::Probe { observed, .. } = &self.policy {
+                    *observed.lock() = Some(ProbeHostKeyStatus::Trusted);
+                }
                 return Ok(true);
             }
             if previous.is_none() {
@@ -148,43 +171,100 @@ impl client::Handler for OrbitSshHandler {
             }
         }
 
-        // 3. Emit TOFU / mismatch challenge to Flutter UI and await explicit decision.
-        (self.events)(CoreEvent::SessionState(SessionStateEvent {
-            session_id: self.session_id.clone(),
-            state: SessionState::Verifying,
-            message: Some("等待确认服务器主机指纹".into()),
-            exit_code: None,
-            reason: None,
-        }));
-        let confirmation_budget = Duration::from_secs(120);
-        self.handshake_deadline.send_replace(tokio::time::Instant::now() + confirmation_budget + HANDSHAKE_BUDGET);
-        let rx = self.trust_broker.register(self.session_id.clone());
-        (self.events)(CoreEvent::HostTrust(HostTrustChallenge {
-            session_id: self.session_id.clone(),
-            address: self.address.clone(),
-            port: self.port,
-            algorithm: algorithm.clone(),
-            fingerprint: fingerprint.clone(),
-            previous_fingerprint: previous,
-        }));
+        match &self.policy {
+            HostKeyPolicy::Probe {
+                trust_fingerprint,
+                observed,
+            } => {
+                if previous.is_some() {
+                    *observed.lock() = Some(ProbeHostKeyStatus::Mismatch(HostTrustChallenge {
+                        session_id: String::new(),
+                        address: self.address.clone(),
+                        port: self.port,
+                        algorithm,
+                        fingerprint,
+                        previous_fingerprint: previous,
+                    }));
+                    return Ok(false);
+                }
+                if trust_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                    let _ = self
+                        .db
+                        .upsert_db_known_host(&host_key, &algorithm, &fingerprint);
+                    if let Some(kh_path) = default_openssh_known_hosts_path() {
+                        let _ = append_openssh_known_host(
+                            &kh_path,
+                            &self.address,
+                            self.port,
+                            &algorithm,
+                            &key_bytes,
+                        );
+                    }
+                    *observed.lock() = Some(ProbeHostKeyStatus::Trusted);
+                    return Ok(true);
+                }
+                *observed.lock() = Some(ProbeHostKeyStatus::Untrusted(HostTrustChallenge {
+                    session_id: String::new(),
+                    address: self.address.clone(),
+                    port: self.port,
+                    algorithm,
+                    fingerprint,
+                    previous_fingerprint: None,
+                }));
+                Ok(false)
+            }
+            HostKeyPolicy::Interactive {
+                session_id,
+                trust_broker,
+                events,
+                handshake_deadline,
+            } => {
+                // 3. Emit TOFU / mismatch challenge to Flutter UI and await explicit decision.
+                (events)(CoreEvent::SessionState(SessionStateEvent {
+                    session_id: session_id.clone(),
+                    state: SessionState::Verifying,
+                    message: Some("等待确认服务器主机指纹".into()),
+                    exit_code: None,
+                    reason: None,
+                }));
+                let confirmation_budget = Duration::from_secs(120);
+                handshake_deadline.send_replace(
+                    tokio::time::Instant::now() + confirmation_budget + HANDSHAKE_BUDGET,
+                );
+                let rx = trust_broker.register(session_id.clone());
+                (events)(CoreEvent::HostTrust(HostTrustChallenge {
+                    session_id: session_id.clone(),
+                    address: self.address.clone(),
+                    port: self.port,
+                    algorithm: algorithm.clone(),
+                    fingerprint: fingerprint.clone(),
+                    previous_fingerprint: previous,
+                }));
 
-        let accepted = tokio::time::timeout(confirmation_budget, rx)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+                let accepted = tokio::time::timeout(confirmation_budget, rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
 
-        self.handshake_deadline.send_replace(tokio::time::Instant::now() + HANDSHAKE_BUDGET);
-        if accepted {
-            let _ = self
-                .db
-                .upsert_db_known_host(&host_key, &algorithm, &fingerprint);
-            if let Some(kh_path) = default_openssh_known_hosts_path() {
-                let _ =
-                    append_openssh_known_host(&kh_path, &self.address, self.port, &algorithm, &key_bytes);
+                handshake_deadline.send_replace(tokio::time::Instant::now() + HANDSHAKE_BUDGET);
+                if accepted {
+                    let _ = self
+                        .db
+                        .upsert_db_known_host(&host_key, &algorithm, &fingerprint);
+                    if let Some(kh_path) = default_openssh_known_hosts_path() {
+                        let _ = append_openssh_known_host(
+                            &kh_path,
+                            &self.address,
+                            self.port,
+                            &algorithm,
+                            &key_bytes,
+                        );
+                    }
+                }
+                Ok(accepted)
             }
         }
-        Ok(accepted)
     }
 }
 
@@ -238,17 +318,57 @@ impl LiveSshSession {
 
     /// Opens a multiplexed SFTP subsystem stream over this existing SSH connection.
     pub async fn open_sftp_stream(&self) -> Result<ChannelStream<client::Msg>, SshError> {
-        let channel = {
+        self.open_sftp_stream_with_cancel(&self.cancel).await
+    }
+
+    pub async fn open_sftp_stream_with_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<ChannelStream<client::Msg>, SshError> {
+        let open_channel_fut = async {
             let guard = self.handle.lock().await;
             guard
                 .channel_open_session()
                 .await
-                .map_err(|e| SshError::Channel(format!("无法打开 SFTP 通道: {e}")))?
+                .map_err(|e| SshError::Channel(format!("无法打开 SFTP 通道: {e}")))
         };
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| SshError::Channel(format!("服务器拒绝 SFTP 子系统: {e}")))?;
+        let channel = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = cancel.cancelled() => return Err(SshError::Cancelled),
+            res = tokio::time::timeout(SFTP_OPEN_BUDGET, open_channel_fut) => {
+                match res {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(SshError::Channel(
+                            "打开 SFTP 会话通道超时（15 秒），SSH 连接可能已中断或无响应".into(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = cancel.cancelled() => return Err(SshError::Cancelled),
+            res = tokio::time::timeout(SFTP_OPEN_BUDGET, channel.request_subsystem(true, "sftp")) => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return Err(SshError::Channel(format!(
+                            "服务器拒绝启动 SFTP 子系统（请确认远端 sshd_config 已启用 Subsystem sftp）: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(SshError::Channel(
+                            "请求 SFTP 子系统超时（15 秒），请检查远端服务器是否已启用 SFTP 服务".into(),
+                        ));
+                    }
+                }
+            }
+        }
         Ok(channel.into_stream())
     }
 
@@ -265,6 +385,244 @@ impl LiveSshSession {
 }
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(15);
+const AUTH_BUDGET: Duration = Duration::from_secs(20);
+const SFTP_OPEN_BUDGET: Duration = Duration::from_secs(15);
+const PROBE_HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+const PROBE_AUTH_BUDGET: Duration = Duration::from_secs(12);
+
+pub struct ProbeSshParams {
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthKind,
+    pub password: Option<String>,
+    pub trust_fingerprint: Option<String>,
+    pub cancel: CancellationToken,
+}
+
+pub struct NodeProbeOutcome {
+    pub tcp_reachable: bool,
+    pub node_ok: bool,
+    pub node_latency_ms: u64,
+    pub node_message: String,
+    pub host_key_status: String,
+    pub trust_challenge: Option<HostTrustChallenge>,
+    pub session: Option<Arc<LiveSshSession>>,
+}
+
+pub async fn probe_ssh_node(
+    params: ProbeSshParams,
+    db: Arc<OrbitDb>,
+    diagnostics: Arc<DiagnosticLog>,
+) -> Result<NodeProbeOutcome, SshError> {
+    if params.cancel.is_cancelled() {
+        return Err(SshError::Cancelled);
+    }
+    let address = normalize_ssh_host(&params.address);
+    let port = params.port;
+    let username = params.username.trim().to_string();
+    let started = Instant::now();
+
+    let mut config = client::Config {
+        client_id: SshId::Standard(Cow::Borrowed("SSH-2.0-GraphiteOrbit_2.0")),
+        nodelay: true,
+        window_size: 2 * 1024 * 1024,
+        maximum_packet_size: 65536,
+        keepalive_interval: None,
+        keepalive_max: 0,
+        ..Default::default()
+    };
+    config.inactivity_timeout = None;
+
+    let observed = Arc::new(Mutex::new(None::<ProbeHostKeyStatus>));
+    let handler = OrbitSshHandler {
+        address: address.clone(),
+        port,
+        db: Arc::clone(&db),
+        policy: HostKeyPolicy::Probe {
+            trust_fingerprint: params.trust_fingerprint.clone(),
+            observed: Arc::clone(&observed),
+        },
+    };
+
+    let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
+    let mut handle = tokio::select! {
+        biased;
+        _ = params.cancel.cancelled() => return Err(SshError::Cancelled),
+        res = tokio::time::timeout(PROBE_HANDSHAKE_BUDGET, connect_fut) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match res {
+                Ok(Ok(h)) => h,
+                Ok(Err(e)) => {
+                    if params.cancel.is_cancelled() {
+                        return Err(SshError::Cancelled);
+                    }
+                    let obs = observed.lock().clone();
+                    match obs {
+                        Some(ProbeHostKeyStatus::Untrusted(challenge)) => {
+                            return Ok(NodeProbeOutcome {
+                                tcp_reachable: true,
+                                node_ok: false,
+                                node_latency_ms: latency_ms,
+                                node_message: "节点 SSH 端口可达，等待确认首次连接的主机指纹".into(),
+                                host_key_status: "untrusted".into(),
+                                trust_challenge: Some(challenge),
+                                session: None,
+                            });
+                        }
+                        Some(ProbeHostKeyStatus::Mismatch(challenge)) => {
+                            return Ok(NodeProbeOutcome {
+                                tcp_reachable: true,
+                                node_ok: false,
+                                node_latency_ms: latency_ms,
+                                node_message: "服务器主机指纹与已知记录不匹配，已中止身份认证".into(),
+                                host_key_status: "mismatch".into(),
+                                trust_challenge: Some(challenge),
+                                session: None,
+                            });
+                        }
+                        _ => {
+                            return Ok(NodeProbeOutcome {
+                                tcp_reachable: false,
+                                node_ok: false,
+                                node_latency_ms: latency_ms,
+                                node_message: format!("无法连接节点 {address}:{port}: {e}"),
+                                host_key_status: "unknown".into(),
+                                trust_challenge: None,
+                                session: None,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    if params.cancel.is_cancelled() {
+                        return Err(SshError::Cancelled);
+                    }
+                    return Ok(NodeProbeOutcome {
+                        tcp_reachable: false,
+                        node_ok: false,
+                        node_latency_ms: latency_ms,
+                        node_message: format!(
+                            "连接节点 {address}:{port} 超时（{} 秒），请检查主机地址、端口或防火墙策略",
+                            PROBE_HANDSHAKE_BUDGET.as_secs()
+                        ),
+                        host_key_status: "unknown".into(),
+                        trust_challenge: None,
+                        session: None,
+                    });
+                }
+            }
+        }
+    };
+
+    if params.auth == AuthKind::Password && params.password.as_deref().is_none_or(str::is_empty) {
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.disconnect(russh::Disconnect::ByApplication, "probe-done", "en"),
+        )
+        .await;
+        return Ok(NodeProbeOutcome {
+            tcp_reachable: true,
+            node_ok: false,
+            node_latency_ms: latency_ms,
+            node_message: "节点 SSH 握手成功，但未提供登录密码，无法验证身份认证".into(),
+            host_key_status: "trusted".into(),
+            trust_challenge: None,
+            session: None,
+        });
+    }
+
+    let auth_res = tokio::select! {
+        biased;
+        _ = params.cancel.cancelled() => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.disconnect(russh::Disconnect::ByApplication, "cancelled", "en"),
+            )
+            .await;
+            return Err(SshError::Cancelled);
+        }
+        res = tokio::time::timeout(
+            PROBE_AUTH_BUDGET,
+            authenticate_handle(
+                &mut handle,
+                &username,
+                params.auth,
+                params.password.as_deref(),
+                &diagnostics,
+            ),
+        ) => res,
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match auth_res {
+        Ok(Ok(())) => {
+            let session = Arc::new(LiveSshSession {
+                info: SessionInfo {
+                    id: format!("probe-{}", Uuid::new_v4()),
+                    host_id: None,
+                    title: format!("{username}@{address}"),
+                    address,
+                    port,
+                    username,
+                    mode: "probe".into(),
+                },
+                vt: None,
+                handle: Arc::new(AsyncMutex::new(handle)),
+                cmd_tx: None,
+                cancel: params.cancel,
+                frame_interval_ns: Arc::new(std::sync::atomic::AtomicU64::new(
+                    frame_interval_ns(60),
+                )),
+            });
+            Ok(NodeProbeOutcome {
+                tcp_reachable: true,
+                node_ok: true,
+                node_latency_ms: latency_ms,
+                node_message: "SSH 握手与身份认证通过".into(),
+                host_key_status: "trusted".into(),
+                trust_challenge: None,
+                session: Some(session),
+            })
+        }
+        Ok(Err(err)) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.disconnect(russh::Disconnect::ByApplication, "probe-auth-failed", "en"),
+            )
+            .await;
+            Ok(NodeProbeOutcome {
+                tcp_reachable: true,
+                node_ok: false,
+                node_latency_ms: latency_ms,
+                node_message: format!("节点可达，但身份认证失败：{err}"),
+                host_key_status: "trusted".into(),
+                trust_challenge: None,
+                session: None,
+            })
+        }
+        Err(_) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.disconnect(russh::Disconnect::ByApplication, "probe-auth-timeout", "en"),
+            )
+            .await;
+            Ok(NodeProbeOutcome {
+                tcp_reachable: true,
+                node_ok: false,
+                node_latency_ms: latency_ms,
+                node_message: format!(
+                    "节点可达，但 SSH 身份认证超时（{} 秒）",
+                    PROBE_AUTH_BUDGET.as_secs()
+                ),
+                host_key_status: "trusted".into(),
+                trust_challenge: None,
+                session: None,
+            })
+        }
+    }
+}
 
 async fn with_handshake_deadline<F: std::future::Future>(
     connect: F,
@@ -340,17 +698,18 @@ pub async fn connect_ssh_session(
 
     let (handshake_deadline, deadlines) = watch::channel(tokio::time::Instant::now() + HANDSHAKE_BUDGET);
     let handler = OrbitSshHandler {
-        handshake_deadline,
-        session_id: session_id.clone(),
         address: address.clone(),
         port,
         db: Arc::clone(&db),
-        trust_broker: Arc::clone(&trust_broker),
-        events: Arc::clone(&events),
+        policy: HostKeyPolicy::Interactive {
+            session_id: session_id.clone(),
+            trust_broker: Arc::clone(&trust_broker),
+            events: Arc::clone(&events),
+            handshake_deadline,
+        },
     };
 
-    let target = format!("{address}:{port}");
-    let connect_fut = client::connect(Arc::new(config), target.as_str(), handler);
+    let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
     let mut handle = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -365,19 +724,21 @@ pub async fn connect_ssh_session(
                     if cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
                     }
-                    let msg = format!("SSH 连接失败: {e}");
+                    let detail = e.to_string();
+                    let msg = format!("SSH 连接失败: {detail}");
                     diagnostics.write("ssh", &msg);
-                    emit_state(&events, &session_id, SessionState::Error, Some(msg.clone()), None, None);
-                    return Err(SshError::Connect(msg));
+                    emit_state(&events, &session_id, SessionState::Error, Some(msg), None, None);
+                    return Err(SshError::Connect(detail));
                 }
                 Err(_) => {
                     trust_broker.cancel(&session_id);
                     if cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
                     }
-                    let msg = "SSH 连接或握手超时（15 秒），请检查网络与端口。".to_string();
-                    emit_state(&events, &session_id, SessionState::Error, Some(msg.clone()), None, None);
-                    return Err(SshError::Connect(msg));
+                    let detail = "连接或握手超时（15 秒），请检查网络与端口。".to_string();
+                    let msg = format!("SSH {detail}");
+                    emit_state(&events, &session_id, SessionState::Error, Some(msg), None, None);
+                    return Err(SshError::Connect(detail));
                 }
             }
         }
@@ -395,25 +756,47 @@ pub async fn connect_ssh_session(
     let auth_ok = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "cancelled", "en")
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.disconnect(russh::Disconnect::ByApplication, "cancelled", "en"),
+            )
+            .await;
             return Err(SshError::Cancelled);
         }
-        res = authenticate_handle(
-            &mut handle,
-            &username,
-            params.host.auth,
-            params.password.as_deref(),
-            &diagnostics,
-        ) => res,
+        res = tokio::time::timeout(
+            AUTH_BUDGET,
+            authenticate_handle(
+                &mut handle,
+                &username,
+                params.host.auth,
+                params.password.as_deref(),
+                &diagnostics,
+            ),
+        ) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        handle.disconnect(russh::Disconnect::ByApplication, "auth-timeout", "en"),
+                    )
+                    .await;
+                    let detail = "身份认证超时（20 秒），请检查服务器响应或认证方式。".to_string();
+                    let msg = format!("SSH {detail}");
+                    emit_state(&events, &session_id, SessionState::Error, Some(msg), None, None);
+                    return Err(SshError::Connect(detail));
+                }
+            }
+        }
     };
 
     if let Err(err) = auth_ok {
         if cancel.is_cancelled() {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "cancelled", "en")
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                handle.disconnect(russh::Disconnect::ByApplication, "cancelled", "en"),
+            )
+            .await;
             return Err(SshError::Cancelled);
         }
         let msg = err.to_string();
@@ -520,11 +903,20 @@ pub async fn connect_ssh_session(
     let pty_reply: PtyReplyCallback = Arc::new(move |reply: String| {
         let _ = reply_tx.try_send(ShellCmd::Input(reply.into_bytes(), None));
     });
-    let vt = Arc::new(HeadlessTerminal::new(
+    let events_clipboard = Arc::clone(&events);
+    let sid_clipboard = session_id.clone();
+    let clipboard_store: ClipboardStoreCallback = Arc::new(move |text: String| {
+        (events_clipboard)(CoreEvent::TerminalClipboard {
+            session_id: sid_clipboard.clone(),
+            text,
+        });
+    });
+    let vt = Arc::new(HeadlessTerminal::new_with_callbacks(
         params.cols,
         params.rows,
         params.appearance,
         Some(pty_reply),
+        Some(clipboard_store),
     ));
 
     let banner = format!(
@@ -911,6 +1303,87 @@ mod tests {
             db,
             trust,
             events,
+            diagnostics,
+        )
+        .await;
+
+        assert!(matches!(res, Err(SshError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_ssh_node_reports_unreachable_port_with_clear_reason() {
+        let dir = std::env::temp_dir().join(format!("orbit_ssh_probe_refused_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(
+            OrbitDb::open(&dir.join("orbit.sqlite"), Arc::new(TestVault)).unwrap(),
+        );
+        let diagnostics = Arc::new(DiagnosticLog::new(&dir));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let outcome = probe_ssh_node(
+            ProbeSshParams {
+                address: "127.0.0.1".into(),
+                port: closed_port,
+                username: "root".into(),
+                auth: AuthKind::Password,
+                password: Some("secret".into()),
+                trust_fingerprint: None,
+                cancel: CancellationToken::new(),
+            },
+            db,
+            diagnostics,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.tcp_reachable);
+        assert!(!outcome.node_ok);
+        assert!(outcome.session.is_none());
+        assert!(outcome.node_message.contains("无法连接节点"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn probe_ssh_node_cancels_stalled_handshake_immediately() {
+        let dir = std::env::temp_dir().join(format!("orbit_ssh_probe_cancel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(
+            OrbitDb::open(&dir.join("orbit.sqlite"), Arc::new(TestVault)).unwrap(),
+        );
+        let diagnostics = Arc::new(DiagnosticLog::new(&dir));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = probe_ssh_node(
+            ProbeSshParams {
+                address: "127.0.0.1".into(),
+                port,
+                username: "root".into(),
+                auth: AuthKind::Password,
+                password: Some("secret".into()),
+                trust_fingerprint: None,
+                cancel,
+            },
+            db,
             diagnostics,
         )
         .await;

@@ -467,6 +467,11 @@ pub enum CoreEvent {
         session_id: String,
         generation: u64,
     },
+    TerminalClipboard {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        text: String,
+    },
     SessionState(SessionStateEvent),
     HostTrust(HostTrustChallenge),
     SftpProgress(SftpProgressEvent),

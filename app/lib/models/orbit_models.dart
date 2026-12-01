@@ -360,6 +360,56 @@ class HostTrustChallengeModel {
       );
 }
 
+class HostConnectivityTestResult {
+  const HostConnectivityTestResult({
+    required this.probeId,
+    required this.tcpReachable,
+    required this.nodeOk,
+    this.nodeLatencyMs,
+    required this.nodeMessage,
+    required this.hostKeyStatus,
+    this.trustChallenge,
+    required this.sftpChecked,
+    required this.sftpOk,
+    this.sftpLatencyMs,
+    this.sftpHome,
+    required this.sftpMessage,
+  });
+
+  final String probeId;
+  final bool tcpReachable;
+  final bool nodeOk;
+  final int? nodeLatencyMs;
+  final String nodeMessage;
+  final String hostKeyStatus; // 'trusted' | 'untrusted' | 'mismatch' | 'unknown'
+  final HostTrustChallengeModel? trustChallenge;
+
+  final bool sftpChecked;
+  final bool sftpOk;
+  final int? sftpLatencyMs;
+  final String? sftpHome;
+  final String sftpMessage;
+
+  factory HostConnectivityTestResult.fromJson(Map<String, dynamic> j) {
+    final rawChallenge = j['trustChallenge'];
+    return HostConnectivityTestResult(
+      probeId: j['probeId'] as String? ?? '',
+      tcpReachable: j['tcpReachable'] as bool? ?? false,
+      nodeOk: j['nodeOk'] as bool? ?? false,
+      nodeLatencyMs: (j['nodeLatencyMs'] as num?)?.toInt(),
+      nodeMessage: j['nodeMessage'] as String? ?? '',
+      hostKeyStatus: j['hostKeyStatus'] as String? ?? 'unknown',
+      trustChallenge:
+          rawChallenge is Map<String, dynamic> ? HostTrustChallengeModel.fromJson(rawChallenge) : null,
+      sftpChecked: j['sftpChecked'] as bool? ?? false,
+      sftpOk: j['sftpOk'] as bool? ?? false,
+      sftpLatencyMs: (j['sftpLatencyMs'] as num?)?.toInt(),
+      sftpHome: j['sftpHome'] as String?,
+      sftpMessage: j['sftpMessage'] as String? ?? '',
+    );
+  }
+}
+
 class SftpEntryModel {
   const SftpEntryModel({
     required this.name,
@@ -627,6 +677,12 @@ class ViewportSnapshot {
   static const int modeBracketedPaste = 1 << 1;
   static const int modeAppCursor = 1 << 2;
   static const int modeMouseReport = 1 << 3;
+  static const int modeMouseSgr = 1 << 4;
+  static const int modeMouseUtf8 = 1 << 5;
+  static const int modeMouseDrag = 1 << 6;
+  static const int modeMouseMotion = 1 << 7;
+  static const int modeAlternateScroll = 1 << 8;
+  static const int modeHasSelection = 1 << 9;
 
   static const int flagBold = 1 << 0;
   static const int flagItalic = 1 << 1;
@@ -718,6 +774,13 @@ class ViewportSnapshot {
   bool get bracketedPaste => (modeFlags & modeBracketedPaste) != 0;
   bool get appCursor => (modeFlags & modeAppCursor) != 0;
   bool get altScreen => (modeFlags & modeAltScreen) != 0;
+  bool get mouseReport => (modeFlags & modeMouseReport) != 0;
+  bool get mouseSgr => (modeFlags & modeMouseSgr) != 0;
+  bool get mouseUtf8 => (modeFlags & modeMouseUtf8) != 0;
+  bool get mouseDrag => (modeFlags & modeMouseDrag) != 0;
+  bool get mouseMotion => (modeFlags & modeMouseMotion) != 0;
+  bool get alternateScroll => (modeFlags & modeAlternateScroll) != 0;
+  bool get hasSelection => (modeFlags & modeHasSelection) != 0;
 
   @pragma('vm:prefer-inline')
   int codepointAt(int index) {

@@ -2520,3 +2520,141 @@ class _OrbitDialogFieldState extends State<OrbitDialogField> {
     );
   }
 }
+
+/// Clickable single-line label (such as a transfer queue file name) that copies
+/// [text] on tap with hover/copied visual feedback and a full-text tooltip.
+class OrbitCopyableLabel extends StatefulWidget {
+  const OrbitCopyableLabel({
+    super.key,
+    required this.text,
+    required this.copyTooltip,
+    required this.copiedTooltip,
+    required this.onCopy,
+    this.fontSize = 12,
+  });
+
+  final String text;
+  final String copyTooltip;
+  final String copiedTooltip;
+  final Future<void> Function(String text) onCopy;
+  final double fontSize;
+
+  @override
+  State<OrbitCopyableLabel> createState() => _OrbitCopyableLabelState();
+}
+
+class _OrbitCopyableLabelState extends State<OrbitCopyableLabel> {
+  bool _copied = false;
+  Timer? _copiedTimer;
+
+  @override
+  void didUpdateWidget(covariant OrbitCopyableLabel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _copiedTimer?.cancel();
+      _copied = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _handleTap() async {
+    final text = widget.text;
+    if (text.isEmpty) return;
+    await widget.onCopy(text);
+    if (!mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    if (widget.text.isEmpty) {
+      return Text(
+        '',
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(color: c.textPrimary, fontSize: widget.fontSize),
+      );
+    }
+
+    final tooltip = _copied
+        ? widget.copiedTooltip
+        : '${widget.text}\n${widget.copyTooltip}';
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SelectionContainer.disabled(
+        child: Tooltip(
+          message: tooltip,
+          waitDuration: const Duration(milliseconds: 400),
+          child: Semantics(
+            button: true,
+            label: '${widget.text}, ${widget.copyTooltip}',
+            child: OrbitPressable(
+              pressScale: 0.985,
+              haptic: OrbitHaptic.selection,
+              onTap: () => unawaited(_handleTap()),
+              builder: (context, hovered, press) {
+                final lit = hovered || press > 0.12;
+                final bg = _copied
+                    ? c.accentSecondarySoft
+                    : (lit ? c.accentPrimarySoft : Colors.transparent);
+                final textColor = _copied
+                    ? c.accentSecondary
+                    : (lit ? c.accentPrimary : c.textPrimary);
+                final iconColor = _copied
+                    ? c.accentSecondary
+                    : (lit
+                        ? c.accentPrimary
+                        : c.textMuted.withValues(alpha: 0.72));
+
+                return AnimatedContainer(
+                  duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                  curve: OrbitMotion.out,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bg,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          widget.text,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: textColor,
+                            fontSize: widget.fontSize,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        _copied ? LucideIcons.check : LucideIcons.copy,
+                        size: widget.fontSize - 1,
+                        color: iconColor,
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

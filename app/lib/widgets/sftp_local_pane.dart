@@ -13,6 +13,7 @@ import '../utils/platform_file_io.dart';
 import '../utils/sftp_paths.dart';
 import 'orbit_ui.dart';
 import 'sftp_editor_dialog.dart';
+import 'ssh_connecting_3d.dart';
 
 /// Drag payload carried when dragging remote entries into the Dual-Pane Local Explorer.
 class SftpRemoteDragPayload {
@@ -742,7 +743,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                   axis: Axis.vertical,
                   distance: 6.0,
                   child: _showLoadingIndicator
-                      ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                      ? const Center(child: Orbit3dLoadingIndicator(size: 64))
                       : visible.isEmpty
                           ? Center(
                               child: Text(

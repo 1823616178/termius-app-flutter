@@ -8,7 +8,7 @@ use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags as CellFlags;
-use alacritty_terminal::term::{Config as TermConfig, Term, TermDamage, TermMode};
+use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use parking_lot::Mutex;
 use regex::Regex;
@@ -23,6 +23,12 @@ pub const MODE_ALT_SCREEN: u16 = 1 << 0;
 pub const MODE_BRACKETED_PASTE: u16 = 1 << 1;
 pub const MODE_APP_CURSOR: u16 = 1 << 2;
 pub const MODE_MOUSE_REPORT: u16 = 1 << 3;
+pub const MODE_MOUSE_SGR: u16 = 1 << 4;
+pub const MODE_MOUSE_UTF8: u16 = 1 << 5;
+pub const MODE_MOUSE_DRAG: u16 = 1 << 6;
+pub const MODE_MOUSE_MOTION: u16 = 1 << 7;
+pub const MODE_ALTERNATE_SCROLL: u16 = 1 << 8;
+pub const MODE_HAS_SELECTION: u16 = 1 << 9;
 
 pub const FLAG_BOLD: u16 = 1 << 0;
 pub const FLAG_ITALIC: u16 = 1 << 1;
@@ -144,18 +150,32 @@ impl Dimensions for TermSize {
 }
 
 pub type PtyReplyCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type ClipboardStoreCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+const MAX_OSC52_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct OrbitEventProxy {
     pty_reply: Option<PtyReplyCallback>,
+    clipboard_store: Option<ClipboardStoreCallback>,
 }
 
 impl EventListener for OrbitEventProxy {
     fn send_event(&self, event: TermEvent) {
-        if let TermEvent::PtyWrite(reply) = event {
-            if let Some(cb) = &self.pty_reply {
-                cb(reply);
+        match event {
+            TermEvent::PtyWrite(reply) => {
+                if let Some(cb) = &self.pty_reply {
+                    cb(reply);
+                }
             }
+            TermEvent::ClipboardStore(_, text) => {
+                if !text.is_empty() && text.len() <= MAX_OSC52_BYTES {
+                    if let Some(cb) = &self.clipboard_store {
+                        cb(text);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -361,13 +381,31 @@ impl HeadlessTerminal {
         appearance: TerminalAppearance,
         pty_reply: Option<PtyReplyCallback>,
     ) -> Self {
+        Self::new_with_callbacks(cols, rows, appearance, pty_reply, None)
+    }
+
+    pub fn new_with_callbacks(
+        cols: u16,
+        rows: u16,
+        appearance: TerminalAppearance,
+        pty_reply: Option<PtyReplyCallback>,
+        clipboard_store: Option<ClipboardStoreCallback>,
+    ) -> Self {
         let size = TermSize {
             cols: usize::from(cols.max(2)),
             rows: usize::from(rows.max(1)),
         };
         let mut config = TermConfig::default();
         config.scrolling_history = 10_000;
-        let term = Term::new(config, &size, OrbitEventProxy { pty_reply });
+        config.osc52 = Osc52::OnlyCopy;
+        let term = Term::new(
+            config,
+            &size,
+            OrbitEventProxy {
+                pty_reply,
+                clipboard_store,
+            },
+        );
         Self {
             inner: Mutex::new(InnerState {
                 term,
@@ -586,7 +624,7 @@ impl HeadlessTerminal {
         processor.stop_sync(term);
         processor.advance(
             term,
-            b"\x1b[!p\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0 q",
+            b"\x1b[!p\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0 q",
         );
         term.scroll_display(Scroll::Bottom);
         state.selection = None;
@@ -1055,6 +1093,24 @@ impl HeadlessTerminal {
         }
         if mode.intersects(TermMode::MOUSE_MODE) {
             mode_flags |= MODE_MOUSE_REPORT;
+        }
+        if mode.contains(TermMode::SGR_MOUSE) {
+            mode_flags |= MODE_MOUSE_SGR;
+        }
+        if mode.contains(TermMode::UTF8_MOUSE) {
+            mode_flags |= MODE_MOUSE_UTF8;
+        }
+        if mode.contains(TermMode::MOUSE_DRAG) {
+            mode_flags |= MODE_MOUSE_DRAG;
+        }
+        if mode.contains(TermMode::MOUSE_MOTION) {
+            mode_flags |= MODE_MOUSE_MOTION;
+        }
+        if mode.contains(TermMode::ALTERNATE_SCROLL) {
+            mode_flags |= MODE_ALTERNATE_SCROLL;
+        }
+        if state.selection.is_some() {
+            mode_flags |= MODE_HAS_SELECTION;
         }
 
         out[0..8].copy_from_slice(&current_gen.to_le_bytes());
@@ -1951,6 +2007,28 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_exposes_mouse_protocol_and_alternate_scroll_modes() {
+        let vt = HeadlessTerminal::new(80, 24, TerminalAppearance::from_theme("orbit-vivid"), None);
+        vt.advance(b"\x1b[?1002h\x1b[?1006h\x1b[?1007h\x1b[?1049h");
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let flags = u16::from_le_bytes(snap[26..28].try_into().unwrap());
+        assert_ne!(flags & MODE_MOUSE_REPORT, 0);
+        assert_ne!(flags & MODE_MOUSE_DRAG, 0);
+        assert_ne!(flags & MODE_MOUSE_SGR, 0);
+        assert_ne!(flags & MODE_ALTERNATE_SCROLL, 0);
+        assert_ne!(flags & MODE_ALT_SCREEN, 0);
+
+        vt.advance(b"\x1b[?1002l\x1b[?1003h\x1b[?1006l\x1b[?1005h\x1b[?1007l");
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let flags = u16::from_le_bytes(snap[26..28].try_into().unwrap());
+        assert_eq!(flags & MODE_MOUSE_DRAG, 0);
+        assert_ne!(flags & MODE_MOUSE_MOTION, 0);
+        assert_eq!(flags & MODE_MOUSE_SGR, 0);
+        assert_ne!(flags & MODE_MOUSE_UTF8, 0);
+        assert_eq!(flags & MODE_ALTERNATE_SCROLL, 0);
+    }
+
+    #[test]
     fn clear_and_reset_terminal_restore_hidden_cursor_and_stuck_tui_modes() {
         let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("obsidian-gold"), None);
         vt.advance(b"hello\x1b[?25l");
@@ -1977,5 +2055,66 @@ mod tests {
         assert_eq!(restored_flags & MODE_ALT_SCREEN, 0);
         assert_eq!(restored_flags & MODE_MOUSE_REPORT, 0);
         assert_eq!(restored_flags & MODE_BRACKETED_PASTE, 0);
+    }
+
+    #[test]
+    fn osc52_clipboard_store_decodes_utf8_and_blocks_reads_or_oversized_payloads() {
+        let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+        let pty_replies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let copied_cb = Arc::clone(&copied);
+        let replies_cb = Arc::clone(&pty_replies);
+
+        let vt = HeadlessTerminal::new_with_callbacks(
+            80,
+            24,
+            TerminalAppearance::from_theme("obsidian-gold"),
+            Some(Arc::new(move |reply| replies_cb.lock().push(reply))),
+            Some(Arc::new(move |text| copied_cb.lock().push(text))),
+        );
+
+        // BEL-terminated UTF-8 OSC 52 copy to system clipboard (`c`).
+        vt.advance(b"\x1b]52;c;aGVsbG8g5L2g5aW9\x07");
+        // ST-terminated OSC 52 copy to selection (`s`, emitted by tmux on some configs).
+        vt.advance(b"\x1b]52;s;dG11eA==\x1b\\");
+        // Empty payload must NOT wipe local clipboard.
+        vt.advance(b"\x1b]52;c;\x07");
+        // Read query (`?`) must be rejected (Osc52::OnlyCopy) with zero PTY replies.
+        vt.advance(b"\x1b]52;c;?\x07");
+        // Oversized (> 1 MiB decoded) payload must be dropped.
+        let mut oversized = Vec::with_capacity(1_400_010);
+        oversized.extend_from_slice(b"\x1b]52;c;");
+        oversized.resize(oversized.len() + 1_400_000, b'A');
+        oversized.push(0x07);
+        vt.advance(&oversized);
+
+        assert_eq!(*copied.lock(), vec!["hello 你好".to_string(), "tmux".to_string()]);
+        assert!(pty_replies.lock().is_empty());
+    }
+
+    #[test]
+    fn snapshot_exposes_has_selection_mode_flag() {
+        let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("obsidian-gold"), None);
+        vt.advance(b"hello tmux\r\n");
+
+        let read_flags = |snap: &[u8]| u16::from_le_bytes(snap[26..28].try_into().unwrap());
+
+        let initial = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(read_flags(&initial) & MODE_HAS_SELECTION, 0);
+
+        vt.set_viewport_selection(0, 0, 0, 4);
+        let selected = vt.encode_viewport_snapshot(0).unwrap();
+        assert_ne!(read_flags(&selected) & MODE_HAS_SELECTION, 0);
+
+        vt.clear_selection();
+        let cleared = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(read_flags(&cleared) & MODE_HAS_SELECTION, 0);
+
+        vt.select_all();
+        let all_selected = vt.encode_viewport_snapshot(0).unwrap();
+        assert_ne!(read_flags(&all_selected) & MODE_HAS_SELECTION, 0);
+
+        assert!(vt.prepare_for_input(true, false).is_some());
+        let after_input = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(read_flags(&after_input) & MODE_HAS_SELECTION, 0);
     }
 }

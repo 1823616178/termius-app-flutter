@@ -184,6 +184,27 @@ void main() {
         throwsA(isA<Exception>()),
       );
 
+      // Verify testHostConnectivity reports unreachable node & skipped SFTP cleanly via real FFI.
+      final closedServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final closedPort = closedServer.port;
+      await closedServer.close();
+      final probeRaw = await bridge.invoke('testHostConnectivity', {
+        'probeId': 'ffi-probe-closed-port',
+        'address': '127.0.0.1',
+        'port': closedPort,
+        'username': 'root',
+        'auth': 'password',
+        'password': 'secret',
+        'checkSftp': true,
+      }) as Map<String, dynamic>;
+      final probeRes = HostConnectivityTestResult.fromJson(probeRaw);
+      expect(probeRes.tcpReachable, isFalse);
+      expect(probeRes.nodeOk, isFalse);
+      expect(probeRes.nodeMessage, contains('无法连接节点'));
+      expect(probeRes.sftpChecked, isTrue);
+      expect(probeRes.sftpOk, isFalse);
+      expect(probeRes.sftpMessage, contains('节点未连通'));
+
       // Verify closing a tab mid-handshake cancels openSshSession immediately via FFI
       final stalledServer = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final acceptedSockets = <Socket>[];

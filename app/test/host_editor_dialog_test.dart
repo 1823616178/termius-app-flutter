@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphite_orbit/models/orbit_models.dart';
 import 'package:graphite_orbit/theme/flutter_material.dart';
 import 'package:graphite_orbit/theme/orbit_theme.dart';
 import 'package:graphite_orbit/widgets/dialogs.dart';
+import 'package:graphite_orbit/widgets/ssh_connecting_3d.dart';
 
 void main() {
   testWidgets('HostEditorDialog uses spacious 680px desktop layout and submits full payload', (
@@ -116,5 +119,163 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('新建 SSH 主机'), findsOneWidget);
     expect(find.text('保存主机'), findsOneWidget);
+  });
+
+  testWidgets('HostEditorDialog tests node connectivity, SFTP connectivity, TOFU trust, and cancel', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final requests = <Map<String, dynamic>>[];
+    final cancelledIds = <String>[];
+    var pendingProbe = Completer<HostConnectivityTestResult>();
+
+    final initialHost = const HostModel(
+      id: 'host-42',
+      name: 'Edge Gateway',
+      address: '10.10.0.42',
+      port: 2222,
+      username: 'ops',
+      auth: 'password',
+      keepalive: 30,
+      group: 'Prod',
+      notes: '',
+      favorite: false,
+      hasPassword: true,
+      updatedAt: '',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: HostEditorDialog(
+            initial: initialHost,
+            groups: const [
+              HostGroupModel(id: 'g1', name: 'Prod', color: '#D4AF63', updatedAt: ''),
+            ],
+            encryptionAvailable: true,
+            onSave: (_) async {},
+            onTestConnectivity: (input) {
+              requests.add(Map<String, dynamic>.from(input));
+              return pendingProbe.future;
+            },
+            onCancelTestConnectivity: (probeId) async => cancelledIds.add(probeId),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Node connectivity test shows 3D indicator while running and displays latency + ok message.
+    await tester.ensureVisible(find.byKey(const ValueKey('host-test-node-btn')));
+    await tester.tap(find.byKey(const ValueKey('host-test-node-btn')));
+    await tester.pump();
+    expect(requests, hasLength(1));
+    expect(requests.last['hostId'], 'host-42');
+    expect(requests.last['address'], '10.10.0.42');
+    expect(requests.last['port'], 2222);
+    expect(requests.last['checkSftp'], isFalse);
+    expect(find.byType(OrbitMini3dIndicator), findsWidgets);
+
+    pendingProbe.complete(
+      const HostConnectivityTestResult(
+        probeId: 'p1',
+        tcpReachable: true,
+        nodeOk: true,
+        nodeLatencyMs: 18,
+        nodeMessage: 'SSH 握手与身份认证通过',
+        hostKeyStatus: 'trusted',
+        sftpChecked: false,
+        sftpOk: false,
+        sftpMessage: '',
+      ),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(find.text('已连通 · 18 ms'), findsOneWidget);
+    expect(find.text('SSH 握手与身份认证通过'), findsOneWidget);
+
+    // 2. SFTP connectivity test handles untrusted host key TOFU dialog and retries with fingerprint.
+    pendingProbe = Completer<HostConnectivityTestResult>();
+    await tester.tap(find.byKey(const ValueKey('host-test-sftp-btn')));
+    await tester.pump();
+    expect(requests.last['checkSftp'], isTrue);
+    expect(requests.last['trustFingerprint'], isNull);
+
+    pendingProbe.complete(
+      const HostConnectivityTestResult(
+        probeId: 'p2',
+        tcpReachable: true,
+        nodeOk: false,
+        nodeLatencyMs: 12,
+        nodeMessage: '节点 SSH 端口可达，等待确认首次连接的主机指纹',
+        hostKeyStatus: 'untrusted',
+        trustChallenge: HostTrustChallengeModel(
+          sessionId: '',
+          address: '10.10.0.42',
+          port: 2222,
+          algorithm: 'ssh-ed25519',
+          fingerprint: 'SHA256:testfingerprint123',
+        ),
+        sftpChecked: true,
+        sftpOk: false,
+        sftpMessage: '等待确认主机指纹后继续检测 SFTP',
+      ),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    // HostTrustDialog appears on top of HostEditorDialog.
+    expect(find.byType(HostTrustDialog), findsOneWidget);
+    expect(find.text('SHA256:testfingerprint123'), findsOneWidget);
+
+    // Accept fingerprint -> automatically retries with trustFingerprint and reports SFTP error clearly.
+    pendingProbe = Completer<HostConnectivityTestResult>();
+    await tester.tap(find.text('信任并继续'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(requests, hasLength(3));
+    expect(requests.last['trustFingerprint'], 'SHA256:testfingerprint123');
+    expect(requests.last['checkSftp'], isTrue);
+
+    pendingProbe.complete(
+      const HostConnectivityTestResult(
+        probeId: 'p3',
+        tcpReachable: true,
+        nodeOk: true,
+        nodeLatencyMs: 21,
+        nodeMessage: 'SSH 握手与身份认证通过',
+        hostKeyStatus: 'trusted',
+        sftpChecked: true,
+        sftpOk: false,
+        sftpLatencyMs: 15,
+        sftpMessage: '服务器拒绝启动 SFTP 子系统（请确认远端 sshd_config 已启用 Subsystem sftp）',
+      ),
+    );
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(find.text('已连通 · 21 ms'), findsOneWidget);
+    expect(find.text('不可用'), findsOneWidget);
+    expect(
+      find.text('服务器拒绝启动 SFTP 子系统（请确认远端 sshd_config 已启用 Subsystem sftp）'),
+      findsOneWidget,
+    );
+
+    // 3. Cancelling an in-flight test calls onCancelTestConnectivity cleanly.
+    pendingProbe = Completer<HostConnectivityTestResult>();
+    await tester.tap(find.byKey(const ValueKey('host-test-sftp-btn')));
+    await tester.pump();
+    final activeId = requests.last['probeId'] as String;
+    await tester.tap(find.byKey(const ValueKey('host-test-cancel-btn')));
+    await tester.pumpAndSettle();
+
+    expect(cancelledIds, contains(activeId));
+    expect(find.byType(OrbitMini3dIndicator), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

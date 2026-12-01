@@ -2609,7 +2609,7 @@ void main() {
     pendingRoot = Completer<Map<String, dynamic>>();
     await tester.tap(find.byTooltip(controller.strings.t('sftp.up')));
     await tester.pump();
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.byType(Orbit3dLoadingIndicator), findsOneWidget);
     expect(tester.state(entrance), same(entranceState));
 
     pendingRoot.complete(rootList);
@@ -3843,4 +3843,387 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'Clicking a transfer queue file name copies it in both SftpDrawer and SftpPage',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final copiedTexts = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            final text = (call.arguments as Map)['text'] as String?;
+            if (text != null) copiedTexts.add(text);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final bridge = _FakeOrbitBridge();
+      bridge.handler = (method, payload) async => switch (method) {
+        'openSftp' => {'sftpSessionId': 'drawer-sftp-copy', 'cwd': '/srv'},
+        'sftpListDir' => {'cwd': '/srv', 'entries': <dynamic>[]},
+        'sftpStatFs' => {'supported': false},
+        'listHosts' || 'listGroups' || 'listKnownHosts' => [],
+        _ => <String, dynamic>{},
+      };
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // Enable SelectionArea copyOnSelect to ensure click-to-copy works cleanly under it.
+      await controller.updatePreferences(
+        controller.preferences.copyWith(
+          panelTypography: controller.preferences.panelTypography.copyWith(copyOnSelect: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _openTerminal(controller, 'copy-tx-term');
+      await tester.pumpAndSettle();
+      await controller.toggleSftpDrawer();
+      await tester.pumpAndSettle();
+
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-copy-1',
+        'sessionId': 'drawer-sftp-copy',
+        'direction': 'upload',
+        'name': 'release-bundle-2026-12-01.tar.gz',
+        'localPath': 'C:\\tmp\\release-bundle-2026-12-01.tar.gz',
+        'remotePath': '/srv/release-bundle-2026-12-01.tar.gz',
+        'totalBytes': 4096,
+        'transferredBytes': 2048,
+        'speedBps': 1024,
+        'status': 'running',
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
+
+      final drawerName1 = find.byKey(const ValueKey('drawer-tx-name-tx-copy-1'));
+      expect(drawerName1, findsOneWidget);
+      final tooltipBefore = tester.widget<Tooltip>(
+        find.descendant(of: drawerName1, matching: find.byType(Tooltip)),
+      );
+      expect(tooltipBefore.message, contains('release-bundle-2026-12-01.tar.gz'));
+      expect(tooltipBefore.message, contains('点击复制文件名'));
+
+      await tester.tap(find.descendant(of: drawerName1, matching: find.byType(Text)));
+      await tester.pump();
+      expect(copiedTexts, ['release-bundle-2026-12-01.tar.gz']);
+      expect(controller.noticeMessage, '已复制文件名：release-bundle-2026-12-01.tar.gz');
+
+      final tooltipCopied = tester.widget<Tooltip>(
+        find.descendant(of: drawerName1, matching: find.byType(Tooltip)),
+      );
+      expect(tooltipCopied.message, '已复制文件名');
+
+      // Add a newer transfer at index 0; verify copied state stays with tx-copy-1, not tx-copy-2.
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-copy-2',
+        'sessionId': 'drawer-sftp-copy',
+        'direction': 'download',
+        'name': 'nginx.conf',
+        'localPath': 'C:\\tmp\\nginx.conf',
+        'remotePath': '/etc/nginx/nginx.conf',
+        'totalBytes': 512,
+        'transferredBytes': 512,
+        'speedBps': 0,
+        'status': 'completed',
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final drawerName2 = find.byKey(const ValueKey('drawer-tx-name-tx-copy-2'));
+      expect(drawerName2, findsOneWidget);
+      final tooltip2 = tester.widget<Tooltip>(
+        find.descendant(of: drawerName2, matching: find.byType(Tooltip)),
+      );
+      expect(tooltip2.message, contains('点击复制文件名'));
+
+      // After the copied feedback timer elapses, tx-copy-1 reverts cleanly.
+      await tester.pump(const Duration(milliseconds: 1500));
+      final tooltipReverted = tester.widget<Tooltip>(
+        find.descendant(of: drawerName1, matching: find.byType(Tooltip)),
+      );
+      expect(tooltipReverted.message, contains('点击复制文件名'));
+
+      // Switch to SftpPage and verify click-to-copy there as well.
+      controller.setPage(OrbitPage.sftp);
+      await tester.pumpAndSettle();
+
+      final pageName2 = find.byKey(const ValueKey('page-tx-name-tx-copy-2'));
+      expect(pageName2, findsOneWidget);
+      await tester.tap(find.descendant(of: pageName2, matching: find.byType(Text)));
+      await tester.pump();
+      expect(copiedTexts.last, 'nginx.conf');
+      expect(controller.noticeMessage, '已复制文件名：nginx.conf');
+
+      // Verify English locale notice & copy.
+      await controller.updatePreferences(controller.preferences.copyWith(locale: 'en-US'));
+      await tester.pumpAndSettle();
+
+      final pageName1 = find.byKey(const ValueKey('page-tx-name-tx-copy-1'));
+      expect(pageName1, findsOneWidget);
+      await tester.tap(find.descendant(of: pageName1, matching: find.byType(Text)));
+      await tester.pump();
+      expect(copiedTexts.last, 'release-bundle-2026-12-01.tar.gz');
+      expect(controller.noticeMessage, 'File name copied: release-bundle-2026-12-01.tar.gz');
+
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'SFTP shows 3D connecting animation and displays failure reason with reconnect on error',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final host = const HostModel(
+        id: 'h-sftp-err',
+        name: 'No-SFTP-Node',
+        address: '10.0.0.88',
+        port: 22,
+        username: 'ops',
+        auth: 'agent',
+        keepalive: 30,
+        group: '',
+        notes: '',
+        favorite: false,
+        hasPassword: false,
+        updatedAt: '',
+      );
+
+      var drawerOpenAttempt = 0;
+      var pageOpenAttempt = 0;
+      var drawerOpenCompleter = Completer<Map<String, dynamic>>();
+      var pageSshCompleter = Completer<Map<String, dynamic>>();
+      var pageSftpCompleter = Completer<Map<String, dynamic>>();
+
+      final bridge = _FakeOrbitBridge();
+      bridge.handler = (method, payload) async {
+        switch (method) {
+          case 'listHosts':
+            return [
+              {
+                'id': host.id,
+                'name': host.name,
+                'address': host.address,
+                'port': host.port,
+                'username': host.username,
+                'auth': host.auth,
+                'keepalive': host.keepalive,
+                'group': host.group,
+                'notes': host.notes,
+                'favorite': host.favorite,
+                'hasPassword': host.hasPassword,
+                'updatedAt': host.updatedAt,
+              },
+            ];
+          case 'listGroups':
+          case 'listKnownHosts':
+            return <dynamic>[];
+          case 'openSshSession':
+            if (payload['mode'] == 'sftp') {
+              pageOpenAttempt++;
+              return pageSshCompleter.future;
+            }
+            return {'id': payload['sessionId']};
+          case 'openSftp':
+            final sid = payload['sshSessionId'] as String;
+            if (sid.startsWith('sftp-page-ssh')) {
+              return pageSftpCompleter.future;
+            }
+            drawerOpenAttempt++;
+            return drawerOpenCompleter.future;
+          case 'sftpList':
+            return {'path': '/home/ops', 'parentPath': '/home', 'entries': <dynamic>[]};
+          case 'sftpStatFs':
+            return {'supported': false};
+          default:
+            return <String, dynamic>{};
+        }
+      };
+
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. SftpDrawer: shows 3D connecting overlay while openSftp is pending.
+      await _openTerminal(controller, 'drawer-3d-term');
+      await tester.pumpAndSettle();
+      unawaited(controller.toggleSftpDrawer());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(controller.sftpLoading, isTrue);
+      expect(find.byKey(const ValueKey('sftp-drawer-connecting-3d')), findsOneWidget);
+      final drawerOverlay = tester.widget<SshConnecting3dOverlay>(
+        find.byKey(const ValueKey('sftp-drawer-connecting-3d')),
+      );
+      expect(drawerOverlay.protocol, 'SFTP');
+      expect(
+        find.descendant(of: find.byType(SftpDrawer), matching: find.byType(OrbitMini3dIndicator)),
+        findsOneWidget,
+      );
+
+      // Fail openSftp -> must stop loading and show clear error reason + reconnect button.
+      const drawerReason = '服务器拒绝启动 SFTP 子系统（请确认远端 sshd_config 已启用 Subsystem sftp）';
+      drawerOpenCompleter.completeError(Exception(drawerReason));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(controller.sftpLoading, isFalse);
+      expect(find.byKey(const ValueKey('sftp-drawer-connecting-3d')), findsNothing);
+      expect(find.text('无法连接到 SFTP'), findsOneWidget);
+      expect(find.text(drawerReason), findsOneWidget);
+
+      // Reconnecting from the drawer error state retries and succeeds.
+      drawerOpenCompleter = Completer<Map<String, dynamic>>();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(SftpDrawer),
+          matching: find.text(controller.strings.t('terminal.reconnect')),
+        ),
+      );
+      await tester.pump();
+      expect(drawerOpenAttempt, 2);
+      expect(find.byKey(const ValueKey('sftp-drawer-connecting-3d')), findsOneWidget);
+
+      drawerOpenCompleter.complete({'sftpSessionId': 'sftp-drawer-ok', 'home': '/home/ops'});
+      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(controller.activeSftpSessionId, 'sftp-drawer-ok');
+      expect(controller.sftpLoading, isFalse);
+
+      // 2. SftpPage: shows 3D connecting overlay + tab mini 3D indicator while connecting.
+      unawaited(controller.openSftpHostTab(host));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final pageTabId = controller.activeSftpTabId!;
+      expect(find.byKey(ValueKey('sftp-page-connecting-3d-$pageTabId')), findsOneWidget);
+      expect(
+        find.descendant(of: find.byType(SftpPage), matching: find.byType(OrbitMini3dIndicator)),
+        findsOneWidget,
+      );
+
+      // SSH connects, then SFTP subsystem fails -> stops loading and displays failure reason.
+      const pageReason = 'SFTP 协议握手超时（15 秒），请检查远端 sftp-server 是否正常';
+      pageSshCompleter.complete({'id': controller.activeSftpTab!.sshSessionId});
+      await tester.pump();
+      pageSftpCompleter.completeError(Exception(pageReason));
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(controller.activeSftpTab!.state, 'error');
+      expect(controller.activeSftpTab!.loading, isFalse);
+      expect(find.byKey(ValueKey('sftp-page-connecting-3d-$pageTabId')), findsNothing);
+      expect(find.text('无法连接到 SFTP'), findsOneWidget);
+      expect(find.text(pageReason), findsOneWidget);
+
+      // Clicking reconnect retries SFTP and enters running state cleanly.
+      pageSshCompleter = Completer<Map<String, dynamic>>();
+      pageSftpCompleter = Completer<Map<String, dynamic>>();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(SftpPage),
+          matching: find.text(controller.strings.t('terminal.reconnect')),
+        ),
+      );
+      await tester.pump();
+      expect(pageOpenAttempt, 2);
+      expect(find.byKey(ValueKey('sftp-page-connecting-3d-$pageTabId')), findsOneWidget);
+
+      pageSshCompleter.complete({'id': controller.activeSftpTab!.sshSessionId});
+      await tester.pump();
+      pageSftpCompleter.complete({'sftpSessionId': 'sftp-page-ok', 'home': '/home/ops'});
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(controller.activeSftpTab!.state, 'running');
+      expect(controller.activeSftpTab!.loading, isFalse);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('OSC 52 terminalClipboard event copies active session text and ignores unknown sessions', (
+    tester,
+  ) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1340, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final copied = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          final text = (call.arguments as Map)['text'] as String?;
+          if (text != null) copied.add(text);
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final tab = await _openTerminal(controller, 'osc52-tmux');
+    await tester.pumpAndSettle();
+    final activeSid = tab.focusedPane.sessionId;
+
+    // Unknown/closed session must be ignored.
+    bridge._events.add({
+      'type': 'terminalClipboard',
+      'sessionId': 'stale-session-id',
+      'text': 'should-not-copy',
+    });
+    await tester.pump();
+    expect(copied, isEmpty);
+
+    // Active terminal session OSC 52 event writes to system clipboard and shows notice.
+    bridge._events.add({
+      'type': 'terminalClipboard',
+      'sessionId': activeSid,
+      'text': 'tmux osc52 你好',
+    });
+    await tester.pump();
+    await tester.pump();
+    expect(copied, ['tmux osc52 你好']);
+    expect(controller.noticeMessage, '已复制 ${'tmux osc52 你好'.length} 个字符');
+
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
@@ -14,8 +15,10 @@ import 'package:graphite_orbit/widgets/terminal_viewport.dart';
 class _InputTestBridge implements OrbitBridge {
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final List<String> sentInputs = [];
+  final List<List<int>> sentByteInputs = [];
   final List<Map<String, dynamic>> sentInputPayloads = [];
   final List<Map<String, dynamic>> scrollPayloads = [];
+  final List<String> methods = [];
   ViewportSnapshot? snapshot;
 
   @override
@@ -29,8 +32,14 @@ class _InputTestBridge implements OrbitBridge {
 
   @override
   Future<dynamic> invoke(String method, Map<String, dynamic> payload) async {
+    methods.add(method);
     if (method == 'sendTerminalInput') {
-      sentInputs.add(payload['data'] as String? ?? '');
+      final bytes = payload['dataBytes'];
+      if (bytes is List) {
+        sentByteInputs.add(List<int>.from(bytes));
+      } else {
+        sentInputs.add(payload['data'] as String? ?? '');
+      }
       sentInputPayloads.add(Map<String, dynamic>.from(payload));
     } else if (method == 'scrollTerminal') {
       scrollPayloads.add(Map<String, dynamic>.from(payload));
@@ -66,6 +75,7 @@ ViewportSnapshot _emptySnapshot({
   int rows = 10,
   int generation = 1,
   int displayOffset = 0,
+  int modeFlags = 0,
 }) {
   final bytes = Uint8List(ViewportSnapshot.headerBytes + cols * rows * ViewportSnapshot.cellBytes);
   final bd = ByteData.sublistView(bytes);
@@ -78,19 +88,45 @@ ViewportSnapshot _emptySnapshot({
   bd.setInt16(22, 0, Endian.little);
   bd.setUint8(24, 0);
   bd.setUint8(25, 1);
-  bd.setUint16(26, 0, Endian.little);
+  bd.setUint16(26, modeFlags, Endian.little);
   bd.setUint32(28, cols * rows, Endian.little);
   return ViewportSnapshot(bytes);
 }
 
 Future<({WorkbenchController ctrl, TerminalPaneState pane, _InputTestBridge bridge})>
-    _createSession() async {
-  final bridge = _InputTestBridge()..snapshot = _emptySnapshot();
+    _createSession({int modeFlags = 0}) async {
+  final bridge = _InputTestBridge()..snapshot = _emptySnapshot(modeFlags: modeFlags);
   final ctrl = WorkbenchController(bridge);
   await ctrl.openQuickConnect(username: 'dev', address: 'example.test');
   final pane = ctrl.activeTab!.panes.single;
   pane.state = 'running';
   return (ctrl: ctrl, pane: pane, bridge: bridge);
+}
+
+Future<void> _pumpMouseViewport(
+  WidgetTester tester,
+  ({WorkbenchController ctrl, TerminalPaneState pane, _InputTestBridge bridge}) env, {
+  GestureTapDownCallback? onSecondaryTapDown,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildOrbitTheme(highContrast: false),
+      home: Scaffold(
+        body: SizedBox(
+          width: 500,
+          height: 260,
+          child: TerminalViewport(
+            controller: env.ctrl,
+            pane: env.pane,
+            focused: true,
+            onRequestFocus: () {},
+            onSecondaryTapDown: onSecondaryTapDown,
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pump();
 }
 
 void main() {
@@ -817,6 +853,523 @@ void main() {
     expect(find.text(env.ctrl.strings.t('terminal.scrollToBottom')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('tmux SGR wheel and modifiers are sent to SSH instead of local scrollback', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, 20)));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, 20)));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(-20, 0)));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(20, 0)));
+    await tester.pump();
+
+    expect(env.bridge.sentByteInputs.map(ascii.decode), [
+      '\x1b[<64;1;1M',
+      '\x1b[<65;1;1M',
+      '\x1b[<80;1;1M',
+      '\x1b[<73;1;1M',
+      '\x1b[<66;1;1M',
+      '\x1b[<67;1;1M',
+    ]);
+    expect(env.bridge.scrollPayloads, isEmpty);
+    expect(env.bridge.sentInputPayloads.every((p) => p['scrollToBottom'] == false), isTrue);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('ordinary wheel preserves local directions and ignores horizontal or zero deltas', (tester) async {
+    final env = await _createSession();
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, 20)));
+    await tester.sendEventToBinding(mouse.scroll(Offset.zero));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(20, 0)));
+    await tester.pump();
+
+    expect(env.bridge.scrollPayloads.map((p) => p['deltaLines']), [3, -3]);
+    expect(env.bridge.sentInputs, isEmpty);
+    expect(env.bridge.sentByteInputs, isEmpty);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('alternate screen wheel uses application cursor arrow keys', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeAltScreen |
+          ViewportSnapshot.modeAlternateScroll |
+          ViewportSnapshot.modeAppCursor,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, 20)));
+    await tester.pump();
+
+    expect(env.bridge.sentInputs, ['\x1bOA' * 3, '\x1bOB' * 3]);
+    expect(env.bridge.scrollPayloads, isEmpty);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('mouse press drag and release bypass local selection', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeMouseReport |
+          ViewportSnapshot.modeMouseSgr |
+          ViewportSnapshot.modeMouseDrag,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+    env.bridge.methods.clear();
+
+    await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+    await tester.sendEventToBinding(mouse.move(origin));
+    await tester.pump();
+    expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<0;1;1M']);
+
+    await tester.sendEventToBinding(mouse.move(origin + const Offset(120, 0)));
+    await tester.sendEventToBinding(mouse.up());
+    await tester.pumpAndSettle();
+
+    final sequences = env.bridge.sentByteInputs.map(ascii.decode).toList();
+    expect(sequences, hasLength(3));
+    expect(sequences[1], matches(RegExp(r'^\x1b\[<32;\d+;1M$')));
+    expect(sequences[2], matches(RegExp(r'^\x1b\[<0;\d+;1m$')));
+    expect(env.bridge.methods, isNot(contains('setTerminalSelection')));
+    expect(env.bridge.methods, isNot(contains('clearTerminalSelection')));
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('1003 reports deduplicated hover motion while 1000 ignores it', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeMouseReport |
+          ViewportSnapshot.modeMouseSgr |
+          ViewportSnapshot.modeMouseMotion,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendEventToBinding(mouse.hover(origin));
+    await tester.sendEventToBinding(mouse.hover(origin));
+    await tester.sendEventToBinding(mouse.hover(origin + const Offset(120, 0)));
+    await tester.pump();
+    expect(env.bridge.sentByteInputs, hasLength(2));
+    expect(ascii.decode(env.bridge.sentByteInputs.first), '\x1b[<35;1;1M');
+    await tester.sendEventToBinding(mouse.removePointer());
+
+    env.bridge.snapshot = _emptySnapshot(
+      generation: 2,
+      modeFlags: ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+    );
+    env.pane.frameTick.value = 2;
+    await tester.pump();
+    env.bridge.sentByteInputs.clear();
+    final clickOnlyMouse = TestPointer(2, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(clickOnlyMouse.addPointer(location: origin));
+    await tester.sendEventToBinding(clickOnlyMouse.hover(origin + const Offset(80, 0)));
+    await tester.pump();
+    expect(env.bridge.sentByteInputs, isEmpty);
+    await tester.sendEventToBinding(clickOnlyMouse.removePointer());
+  });
+
+  testWidgets('mouse reporting preserves right click and Shift local bypass', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+    );
+    var contextMenuRequests = 0;
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env, onSecondaryTapDown: (_) => contextMenuRequests++);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendEventToBinding(mouse.down(origin, buttons: kSecondaryMouseButton));
+    await tester.sendEventToBinding(mouse.up());
+    await tester.pumpAndSettle();
+    expect(contextMenuRequests, 0);
+    expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<2;1;1M', '\x1b[<2;1;1m']);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendEventToBinding(mouse.down(origin, buttons: kSecondaryMouseButton));
+    await tester.sendEventToBinding(mouse.up());
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+
+    expect(contextMenuRequests, 1);
+    expect(env.bridge.sentByteInputs, hasLength(2));
+    expect(env.bridge.scrollPayloads.map((p) => p['deltaLines']), [3]);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets(
+    'tmux long-press left click, mid-drag Shift, and side buttons do not leak local gestures',
+    (tester) async {
+      final env = await _createSession(
+        modeFlags: ViewportSnapshot.modeMouseReport |
+            ViewportSnapshot.modeMouseSgr |
+            ViewportSnapshot.modeMouseDrag,
+      );
+      var contextMenuRequests = 0;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        env.ctrl.dispose();
+      });
+      await _pumpMouseViewport(tester, env, onSecondaryTapDown: (_) => contextMenuRequests++);
+      final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+      final mouse = TestPointer(1, PointerDeviceKind.mouse);
+      await tester.sendEventToBinding(mouse.addPointer(location: origin));
+      env.bridge.methods.clear();
+
+      // 1. Holding primary button > 500ms must NOT fire onLongPressStart context menu.
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.pump(const Duration(milliseconds: 650));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+      expect(contextMenuRequests, 0);
+      expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<0;1;1M', '\x1b[<0;1;1m']);
+
+      // 2. Pressing Shift mid-drag must NOT start local selection while remote drag is active.
+      env.bridge.sentByteInputs.clear();
+      env.bridge.methods.clear();
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.sendEventToBinding(mouse.move(origin + const Offset(40, 0)));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendEventToBinding(mouse.move(origin + const Offset(120, 0)));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(env.bridge.methods, isNot(contains('setTerminalSelection')));
+      expect(ascii.decode(env.bridge.sentByteInputs.last), matches(RegExp(r'^\x1b\[<0;\d+;1m$')));
+
+      // 3. Mouse side button click must not leave _reportedMouseGesture wedged.
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kBackMouseButton));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kSecondaryMouseButton));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      expect(contextMenuRequests, 1);
+
+      await tester.sendEventToBinding(mouse.removePointer());
+    },
+  );
+
+  testWidgets('MouseRegion cursor updates automatically when mouseReport toggles on and off', (
+    tester,
+  ) async {
+    final env = await _createSession(modeFlags: 0);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+
+    MouseRegion viewportRegion() => tester.widget<MouseRegion>(
+          find.descendant(
+            of: find.byType(TerminalViewport),
+            matching: find.byType(MouseRegion),
+          ).first,
+        );
+
+    expect(viewportRegion().cursor, SystemMouseCursors.text);
+
+    env.bridge.snapshot = _emptySnapshot(
+      generation: 2,
+      modeFlags: ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+    );
+    env.pane.frameTick.value = 2;
+    await tester.pump();
+    await tester.pump();
+    expect(viewportRegion().cursor, SystemMouseCursors.basic);
+
+    env.bridge.snapshot = _emptySnapshot(generation: 3, modeFlags: 0);
+    env.pane.frameTick.value = 3;
+    await tester.pump();
+    await tester.pump();
+    expect(viewportRegion().cursor, SystemMouseCursors.text);
+  });
+
+  testWidgets('Shift+scroll bypasses alternateScroll arrow injection on altScreen (tmux)', (
+    tester,
+  ) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeAltScreen |
+          ViewportSnapshot.modeAlternateScroll |
+          ViewportSnapshot.modeAppCursor |
+          ViewportSnapshot.modeMouseReport |
+          ViewportSnapshot.modeMouseSgr,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+
+    expect(env.bridge.sentInputs, isEmpty);
+    expect(env.bridge.sentByteInputs, isEmpty);
+    expect(env.bridge.scrollPayloads.map((p) => p['deltaLines']), [3]);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('smooth wheel sub-pixel deltas accumulate and trackpad panZoom scrolls tmux', (
+    tester,
+  ) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+
+    // Five tiny smooth wheel ticks (-4px each = -20px) emit exactly one wheel event, not five.
+    for (var i = 0; i < 4; i++) {
+      await tester.sendEventToBinding(mouse.scroll(const Offset(0, -4)));
+    }
+    await tester.pump();
+    expect(env.bridge.sentByteInputs, isEmpty);
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -4)));
+    await tester.pump();
+    expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<64;1;1M']);
+    await tester.sendEventToBinding(mouse.removePointer());
+
+    // Trackpad two-finger panZoom scrolling sends wheel events to tmux as well.
+    env.bridge.sentByteInputs.clear();
+    final trackpad = TestPointer(2, PointerDeviceKind.trackpad);
+    await tester.sendEventToBinding(trackpad.panZoomStart(origin));
+    await tester.sendEventToBinding(trackpad.panZoomUpdate(origin, pan: const Offset(0, 28)));
+    await tester.sendEventToBinding(trackpad.panZoomEnd());
+    await tester.pump();
+    expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<64;1;1M']);
+  });
+
+  testWidgets('link hover preview is suppressed under mouseReport until Shift is held', (
+    tester,
+  ) async {
+    ViewportSnapshot urlSnapshot(int modeFlags, int gen) {
+      const cols = 48;
+      const rows = 10;
+      final bytes = Uint8List(ViewportSnapshot.headerBytes + cols * rows * ViewportSnapshot.cellBytes);
+      final bd = ByteData.sublistView(bytes);
+      bd.setUint64(0, gen, Endian.little);
+      bd.setUint16(8, cols, Endian.little);
+      bd.setUint16(10, rows, Endian.little);
+      bd.setUint16(26, modeFlags, Endian.little);
+      bd.setUint32(28, cols * rows, Endian.little);
+      const url = 'https://example.com';
+      for (var c = 0; c < url.length; c++) {
+        final off = ViewportSnapshot.headerBytes + c * ViewportSnapshot.cellBytes;
+        bd.setUint32(off, url.codeUnitAt(c), Endian.little);
+      }
+      return ViewportSnapshot(bytes);
+    }
+
+    final bridge = _InputTestBridge()
+      ..snapshot = urlSnapshot(
+        ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr,
+        1,
+      );
+    final ctrl = WorkbenchController(bridge);
+    await ctrl.openQuickConnect(username: 'dev', address: 'example.test');
+    final pane = ctrl.activeTab!.panes.single;
+    bridge.sentInputs.clear();
+    bridge.sentByteInputs.clear();
+    final env = (ctrl: ctrl, pane: pane, bridge: bridge);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+
+    final urlPos = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(28, 12);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: urlPos));
+    await tester.sendEventToBinding(mouse.hover(urlPos));
+    await tester.pump();
+
+    expect(find.text('https://example.com'), findsNothing);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(find.text('https://example.com'), findsOneWidget);
+    expect(find.textContaining('Shift + '), findsOneWidget);
+
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pump();
+    expect(find.text('https://example.com'), findsNothing);
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets(
+    'tmux Shift-selection dismiss click clears highlight without forwarding click to tmux',
+    (tester) async {
+      final modeFlags = ViewportSnapshot.modeMouseReport |
+          ViewportSnapshot.modeMouseSgr |
+          ViewportSnapshot.modeMouseDrag |
+          ViewportSnapshot.modeMouseMotion;
+      final env = await _createSession(modeFlags: modeFlags);
+      var contextMenuRequests = 0;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        env.ctrl.dispose();
+      });
+      await _pumpMouseViewport(tester, env, onSecondaryTapDown: (_) => contextMenuRequests++);
+
+      final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+      final mouse = TestPointer(1, PointerDeviceKind.mouse);
+      await tester.sendEventToBinding(mouse.addPointer(location: origin));
+      env.bridge.methods.clear();
+      env.bridge.sentByteInputs.clear();
+
+      // 1. Shift + drag creates a local selection without sending mouse events to tmux.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.sendEventToBinding(mouse.move(origin + const Offset(60, 0)));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+
+      expect(env.bridge.methods, contains('setTerminalSelection'));
+      expect(env.bridge.sentByteInputs, isEmpty);
+
+      // Simulate Rust snapshot reflecting active selection.
+      env.bridge.snapshot = _emptySnapshot(
+        generation: 2,
+        modeFlags: modeFlags | ViewportSnapshot.modeHasSelection,
+      );
+      env.pane.frameTick.value = 2;
+      await tester.pump();
+      await tester.pump();
+
+      // 2. Right-click while local selection is active (without Shift) opens local context menu
+      //    and does NOT forward right-click to tmux.
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kSecondaryMouseButton));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+      expect(contextMenuRequests, 1);
+      expect(env.bridge.sentByteInputs, isEmpty);
+
+      // 3. First left-click (even with slight jitter before release) clears the local selection
+      //    and is absorbed without sending press/move/release to tmux (stays in copy-mode).
+      env.bridge.methods.clear();
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.sendEventToBinding(mouse.move(origin + const Offset(18, 0)));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+      expect(env.bridge.methods, contains('clearTerminalSelection'));
+      expect(env.bridge.sentByteInputs, isEmpty);
+
+      // Snapshot reflects selection cleared.
+      env.bridge.snapshot = _emptySnapshot(generation: 3, modeFlags: modeFlags);
+      env.pane.frameTick.value = 3;
+      await tester.pump();
+      await tester.pump();
+
+      // 4. Subsequent left-click forwards normally to tmux.
+      env.bridge.methods.clear();
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+      expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<0;1;1M', '\x1b[<0;1;1m']);
+      expect(env.bridge.methods, isNot(contains('clearTerminalSelection')));
+
+      // 5. Wheel scroll while local selection is active (e.g. from selectAllTerminal) clears
+      //    the stale local selection AND forwards wheel event to tmux.
+      env.bridge.snapshot = _emptySnapshot(
+        generation: 4,
+        modeFlags: modeFlags | ViewportSnapshot.modeHasSelection,
+      );
+      env.pane.frameTick.value = 4;
+      await tester.pump();
+      await tester.pump();
+
+      env.bridge.methods.clear();
+      env.bridge.sentByteInputs.clear();
+      await tester.sendEventToBinding(mouse.scroll(const Offset(0, -20)));
+      await tester.pumpAndSettle();
+      expect(env.bridge.methods, contains('clearTerminalSelection'));
+      expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<64;1;1M']);
+
+      // 6. External selection clear in snapshot (e.g. reset/resize) clears local tracking so
+      //    the next click forwards directly to tmux.
+      env.bridge.snapshot = _emptySnapshot(
+        generation: 5,
+        modeFlags: modeFlags | ViewportSnapshot.modeHasSelection,
+      );
+      env.pane.frameTick.value = 5;
+      await tester.pump();
+      await tester.pump();
+      env.bridge.snapshot = _emptySnapshot(generation: 6, modeFlags: modeFlags);
+      env.pane.frameTick.value = 6;
+      await tester.pump();
+      await tester.pump();
+
+      env.bridge.sentByteInputs.clear();
+      await tester.sendEventToBinding(mouse.down(origin, buttons: kPrimaryMouseButton));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+      expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<0;1;1M', '\x1b[<0;1;1m']);
+
+      await tester.sendEventToBinding(mouse.removePointer());
+    },
+  );
 }
 
 /// Mirrors Flutter Windows engine's `TextInputModel` + `TextInputPlugin` state machine

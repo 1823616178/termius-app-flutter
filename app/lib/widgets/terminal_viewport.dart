@@ -16,6 +16,7 @@ import '../theme/orbit_fonts.dart' show typographyColor;
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
+import '../utils/terminal_mouse.dart';
 import 'dialogs.dart';
 import 'orbit_ui.dart';
 import 'terminal_glyph_atlas.dart';
@@ -101,7 +102,23 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   bool _draggingSelection = false;
   bool _dragSelectionUpdated = false;
   bool _draggingTouchSelection = false;
+  bool _hasLocalSelection = false;
+  bool _pendingClearSelection = false;
+  int _clearSelectionSeq = 0;
+  int? _absorbedSelectionPointer;
   (int, int)? _pointerDownCell;
+  final Map<int, int> _reportedMouseButtons = {};
+  final Map<int, (int, int)> _reportedMouseCells = {};
+  bool _reportedMouseGesture = false;
+  bool _shiftModifierPressed = false;
+  PointerDeviceKind? _lastPointerDownKind;
+  (int, int)? _lastPointerHoverCell;
+  static const double _wheelStepPx = 20.0;
+  double _wheelAccumY = 0.0;
+  double _wheelAccumX = 0.0;
+  int _lastWheelMicros = 0;
+  double _panZoomAccumY = 0.0;
+  double _panZoomAccumX = 0.0;
 
   // Multi-click (double-click word / triple-click line) tracking without delaying single clicks.
   static const int _multiClickWindowMicros = 380000;
@@ -195,8 +212,22 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         _imeConnection!.setEditingState(_idleImeValue);
       }
       _clearHoverLinkState();
+      _lastPointerHoverCell = null;
       _visibleLinks = const [];
       _clickCount = 0;
+      _reportedMouseButtons.clear();
+      _reportedMouseCells.clear();
+      _reportedMouseGesture = false;
+      _hasLocalSelection = false;
+      _pendingClearSelection = false;
+      _clearSelectionSeq++;
+      _absorbedSelectionPointer = null;
+      _lastPointerDownKind = null;
+      _wheelAccumY = 0.0;
+      _wheelAccumX = 0.0;
+      _lastWheelMicros = 0;
+      _panZoomAccumY = 0.0;
+      _panZoomAccumX = 0.0;
       _pullSnapshot();
     }
     if (!widget.controller.preferences.terminalLinkSniffing &&
@@ -277,10 +308,16 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _lastGeneration = 0;
       _snapshot = null;
       _scrollbackOffset.value = 0;
+      _hasLocalSelection = false;
+      _pendingClearSelection = false;
+      _clearSelectionSeq++;
+      _absorbedSelectionPointer = null;
     }
     final previousGeneration = _lastGeneration;
     final prevCursorRow = _snapshot?.cursorRow;
     final prevCursorCol = _snapshot?.cursorCol;
+    final prevMouseReport = _snapshot?.mouseReport ?? false;
+    final prevHasSelection = _snapshot?.hasSelection ?? false;
     final snap = widget.controller.bridge.getViewportSnapshot(
       widget.pane.sessionId,
       _lastGeneration,
@@ -291,11 +328,22 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (snap != null) {
       _snapshot = snap;
       _lastGeneration = snap.generation;
+      if (!snap.hasSelection) {
+        _pendingClearSelection = false;
+        if (prevHasSelection) {
+          _hasLocalSelection = false;
+        }
+      }
       _scrollbackOffset.value = snap.displayOffset;
       _syncImeCaretRect();
       if (!mounted) return;
-      if (_hoveredCell != null && _hoveredLink != null) {
+      final mouseReportChanged = prevMouseReport != snap.mouseReport;
+      if (mouseReportChanged && snap.mouseReport && !_shiftModifierPressed && _hoveredLink != null) {
+        _clearHoverLinkState();
+      } else if (_hoveredCell != null && _hoveredLink != null) {
         _refreshHoverLink(_hoveredCell!.$1, _hoveredCell!.$2);
+      } else if (mouseReportChanged && !snap.mouseReport && _lastPointerHoverCell != null) {
+        _refreshHoverLink(_lastPointerHoverCell!.$1, _lastPointerHoverCell!.$2);
       }
       if (isMobilePlatform && widget.controller.preferences.terminalLinkSniffing) {
         _scheduleVisibleLinksScan();
@@ -306,8 +354,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       } else {
         _rowPictures.advanceCursor(previousGeneration, snap.generation);
       }
-      if (_composingText.isNotEmpty &&
-          (prevCursorRow != snap.cursorRow || prevCursorCol != snap.cursorCol)) {
+      if (mouseReportChanged ||
+          (_composingText.isNotEmpty &&
+              (prevCursorRow != snap.cursorRow || prevCursorCol != snap.cursorCol))) {
         setState(() {});
       }
     }
@@ -391,7 +440,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         _imeConnection!.setEditingState(_idleImeValue);
       }
     }
-    unawaited(widget.controller.sendInput(widget.pane.sessionId, raw, clearSelection: true));
+    unawaited(_sendInputClearingSelection(widget.pane.sessionId, raw));
   }
 
   void _openIme({bool forceShow = false}) {
@@ -568,7 +617,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       final normalized = committed.replaceAll('\r\n', '\r').replaceAll('\n', '\r');
       final payload = _applyVirtualModifiers(normalized);
       unawaited(
-        widget.controller.sendInput(widget.pane.sessionId, payload, clearSelection: true),
+        _sendInputClearingSelection(widget.pane.sessionId, payload),
       );
     }
   }
@@ -748,7 +797,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
       if (widget.pane.state == 'running') {
         final payload = pending.isNotEmpty ? '${_applyVirtualModifiers(pending)}\r' : '\r';
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, payload, clearSelection: true));
+        unawaited(_sendInputClearingSelection(widget.pane.sessionId, payload));
       }
       if (_useSentinelIme && _imeConnection?.attached == true) {
         _imeConnection!.setEditingState(_mobileIdleImeValue);
@@ -819,7 +868,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         ? normalized.replaceAll('\x1b[200~', '').replaceAll('\x1b[201~', '')
         : normalized;
     final payload = bracketed ? '\x1b[200~$sanitized\x1b[201~' : sanitized;
-    await widget.controller.sendInput(sessionId, payload, clearSelection: true);
+    await _sendInputClearingSelection(sessionId, payload);
   }
 
   Future<void> copySelection() => _handleCopy();
@@ -837,14 +886,28 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   bool _onHardwareModifierKey(KeyEvent event) {
+    final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
+    final mouseReport = _snapshot?.mouseReport ?? false;
+    final shiftChanged = shiftPressed != _shiftModifierPressed;
+    var needsRebuild = shiftChanged && mouseReport;
+    _shiftModifierPressed = shiftPressed;
     final pressed = _isLinkOpenModifierPressed();
     if (pressed != _linkModifierPressed) {
       _linkModifierPressed = pressed;
-      if (_hoveredLink != null && mounted) {
+      if (_hoveredLink != null) {
         _overlayTick.value++;
-        setState(() {});
+        needsRebuild = true;
       }
     }
+    if (shiftChanged && mouseReport) {
+      if (!shiftPressed && _hoveredLink != null) {
+        _clearHoverLinkState();
+        needsRebuild = true;
+      } else if (shiftPressed && _lastPointerHoverCell != null) {
+        _refreshHoverLink(_lastPointerHoverCell!.$1, _lastPointerHoverCell!.$2);
+      }
+    }
+    if (needsRebuild && mounted) setState(() {});
     return false;
   }
 
@@ -874,6 +937,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   void _refreshHoverLink(int row, int col) {
+    _lastPointerHoverCell = (row, col);
     if (!widget.controller.preferences.terminalLinkSniffing) {
       if (_hoveredLink != null) {
         _clearHoverLinkState();
@@ -882,8 +946,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return;
     }
     final snap = _snapshot;
-    if (snap == null) {
-      if (_hoveredLink != null) {
+    if (snap == null || (snap.mouseReport && !HardwareKeyboard.instance.isShiftPressed)) {
+      if (_hoveredLink != null || _hoveredCell != null) {
         _clearHoverLinkState();
         if (mounted) setState(() {});
       }
@@ -1032,7 +1096,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       if (widget.virtualCtrl || widget.virtualAlt) {
         widget.onConsumeVirtualModifiers?.call();
       }
-      unawaited(widget.controller.sendInput(widget.pane.sessionId, seq, clearSelection: true));
+      unawaited(_sendInputClearingSelection(widget.pane.sessionId, seq));
       return KeyEventResult.handled;
     }
 
@@ -1047,7 +1111,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         pressedKeys.contains(LogicalKeyboardKey.altRight) &&
         !pressedKeys.contains(LogicalKeyboardKey.altLeft);
     if (isAltGr && hasPrintableChar && ch.toLowerCase() != key.keyLabel.toLowerCase()) {
-      unawaited(widget.controller.sendInput(widget.pane.sessionId, ch, clearSelection: true));
+      unawaited(_sendInputClearingSelection(widget.pane.sessionId, ch));
       return KeyEventResult.handled;
     }
 
@@ -1059,7 +1123,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
           widget.onConsumeVirtualModifiers?.call();
         }
         final out = alt ? '\x1b$ctrlByte' : ctrlByte;
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
+        unawaited(_sendInputClearingSelection(widget.pane.sessionId, out));
         return KeyEventResult.handled;
       }
     }
@@ -1070,7 +1134,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       if (widget.virtualAlt) {
         widget.onConsumeVirtualModifiers?.call();
       }
-      unawaited(widget.controller.sendInput(widget.pane.sessionId, out, clearSelection: true));
+      unawaited(_sendInputClearingSelection(widget.pane.sessionId, out));
       return KeyEventResult.handled;
     }
 
@@ -1082,9 +1146,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         if (widget.virtualAlt) {
           widget.onConsumeVirtualModifiers?.call();
         }
-        unawaited(
-          widget.controller.sendInput(widget.pane.sessionId, '\x1b$fallback', clearSelection: true),
-        );
+        unawaited(_sendInputClearingSelection(widget.pane.sessionId, '\x1b$fallback'));
         return KeyEventResult.handled;
       }
     }
@@ -1183,6 +1245,46 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   // ---- Mouse selection & scrolling ----
 
+  bool get _hasActiveLocalSelection {
+    if (_hasLocalSelection) return true;
+    if (_pendingClearSelection) return false;
+    return _snapshot?.hasSelection ?? false;
+  }
+
+  void _markLocalSelectionActive() {
+    _hasLocalSelection = true;
+    _pendingClearSelection = false;
+    _clearSelectionSeq++;
+  }
+
+  void _clearLocalSelection() {
+    final hadSelection = _hasLocalSelection || (_snapshot?.hasSelection ?? false);
+    _hasLocalSelection = false;
+    final seq = ++_clearSelectionSeq;
+    _pendingClearSelection = hadSelection;
+    unawaited(
+      widget.controller.clearSelection(widget.pane.sessionId).whenComplete(() {
+        if (mounted && _clearSelectionSeq == seq && !(_snapshot?.hasSelection ?? false)) {
+          _pendingClearSelection = false;
+        }
+      }),
+    );
+  }
+
+  Future<void> _sendInputClearingSelection(String sessionId, String data) {
+    final hadSelection = _hasLocalSelection || (_snapshot?.hasSelection ?? false);
+    _hasLocalSelection = false;
+    final seq = hadSelection ? ++_clearSelectionSeq : _clearSelectionSeq;
+    if (hadSelection) {
+      _pendingClearSelection = true;
+    }
+    return widget.controller.sendInput(sessionId, data, clearSelection: true).whenComplete(() {
+      if (mounted && _clearSelectionSeq == seq && !(_snapshot?.hasSelection ?? false)) {
+        _pendingClearSelection = false;
+      }
+    });
+  }
+
   (int row, int col) _posToCell(Offset local) {
     final snap = _snapshot;
     final maxRow = (snap?.rows ?? widget.pane.rows) - 1;
@@ -1190,6 +1292,319 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final col = ((local.dx - 8.0) / _cellWidth).floor().clamp(0, maxCol.clamp(0, 500));
     final row = ((local.dy - 6.0) / _cellHeight).floor().clamp(0, maxRow.clamp(0, 300));
     return (row, col);
+  }
+
+  bool _isDesktopPointer(PointerDeviceKind? kind) =>
+      kind == PointerDeviceKind.mouse || kind == PointerDeviceKind.trackpad;
+
+  bool _shouldReportMouse(PointerDeviceKind? kind) {
+    return _isDesktopPointer(kind) &&
+        widget.pane.state == 'running' &&
+        (_snapshot?.mouseReport ?? false) &&
+        !HardwareKeyboard.instance.isShiftPressed;
+  }
+
+  bool _blockLocalMouseGesture(PointerDeviceKind? kind) {
+    return _isDesktopPointer(kind) &&
+        (_reportedMouseButtons.isNotEmpty ||
+            _absorbedSelectionPointer != null ||
+            _reportedMouseGesture ||
+            _shouldReportMouse(kind));
+  }
+
+  int? _mouseButtonFromMask(int buttons) {
+    if ((buttons & kPrimaryMouseButton) != 0) return 0;
+    if ((buttons & kMiddleMouseButton) != 0) return 1;
+    if ((buttons & kSecondaryMouseButton) != 0) return 2;
+    return null;
+  }
+
+  int _mouseModifiers(int button) {
+    final hw = HardwareKeyboard.instance;
+    if (hw.isAltPressed || widget.virtualAlt) button |= 8;
+    if (hw.isControlPressed || widget.virtualCtrl) button |= 16;
+    return button;
+  }
+
+  void _sendMouseEvent(int button, int row, int col, {bool release = false}) {
+    final snap = _snapshot;
+    if (snap == null || !snap.mouseReport) return;
+    final encoding = snap.mouseSgr
+        ? TerminalMouseEncoding.sgr
+        : snap.mouseUtf8
+            ? TerminalMouseEncoding.utf8
+            : TerminalMouseEncoding.normal;
+    final bytes = encodeTerminalMouse(
+      button: _mouseModifiers(button),
+      column: col + 1,
+      row: row + 1,
+      encoding: encoding,
+      release: release,
+    );
+    if (bytes == null) return;
+    unawaited(widget.controller.sendInputBytes(widget.pane.sessionId, bytes));
+  }
+
+  void _focusReportedMouse() {
+    _keyboardDismissed = false;
+    widget.onRequestFocus();
+    if (_focusNode.hasFocus) {
+      _openIme(forceShow: true);
+    } else {
+      _focusNode.requestFocus();
+    }
+  }
+
+  void _handleTerminalPointerDown(PointerDownEvent event) {
+    _lastPointerDownKind = event.kind;
+    if (_shouldReportMouse(event.kind)) {
+      _focusReportedMouse();
+      final button = _mouseButtonFromMask(event.buttons);
+      if (button == null) {
+        if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+          _reportedMouseGesture = false;
+        }
+        return;
+      }
+      if (_hasActiveLocalSelection) {
+        if (button == 0) {
+          // Clicking once after a local Shift-selection dismisses the highlight without
+          // forwarding a click to the remote TUI (e.g. tmux copy-mode).
+          _clearLocalSelection();
+          _absorbedSelectionPointer = event.pointer;
+          _reportedMouseGesture = true;
+          return;
+        }
+        if (button == 2 && widget.onSecondaryTapDown != null) {
+          if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+            _reportedMouseGesture = false;
+          }
+          return;
+        }
+      }
+      _reportedMouseGesture = true;
+      final cell = _posToCell(event.localPosition);
+      _reportedMouseButtons[event.pointer] = button;
+      _reportedMouseCells[event.pointer] = cell;
+      _sendMouseEvent(button, cell.$1, cell.$2);
+      return;
+    }
+    if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+      _reportedMouseGesture = false;
+    }
+    if (event.kind == PointerDeviceKind.touch || (event.buttons & kPrimaryButton) != 0) {
+      _pointerDownCell = _posToCell(event.localPosition);
+    }
+  }
+
+  void _handleTerminalPointerMotion(PointerEvent event) {
+    if (!_isDesktopPointer(event.kind)) return;
+    if (_draggingSelection || event.pointer == _absorbedSelectionPointer) return;
+    final snap = _snapshot;
+    if (snap == null) return;
+    final button = _reportedMouseButtons[event.pointer];
+    if (button != null) {
+      if (!snap.mouseDrag && !snap.mouseMotion) return;
+    } else if (!_shouldReportMouse(event.kind) || !snap.mouseMotion) {
+      return;
+    }
+    final cell = _posToCell(event.localPosition);
+    if (_reportedMouseCells[event.pointer] == cell) return;
+    _reportedMouseCells[event.pointer] = cell;
+    _sendMouseEvent((button ?? 3) + 32, cell.$1, cell.$2);
+  }
+
+  void _handleTerminalPointerRelease(PointerEvent event) {
+    if (_absorbedSelectionPointer == event.pointer) {
+      _absorbedSelectionPointer = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+          _reportedMouseGesture = false;
+        }
+      });
+      return;
+    }
+    final button = _reportedMouseButtons.remove(event.pointer);
+    if (button == null) {
+      if (_reportedMouseButtons.isEmpty &&
+          _absorbedSelectionPointer == null &&
+          _reportedMouseGesture) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+            _reportedMouseGesture = false;
+          }
+        });
+      }
+      return;
+    }
+    final cell = _posToCell(event.localPosition);
+    _reportedMouseCells.remove(event.pointer);
+    _sendMouseEvent(button, cell.$1, cell.$2, release: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+        _reportedMouseGesture = false;
+      }
+    });
+  }
+
+  void _dispatchScrollStep({
+    required PointerDeviceKind kind,
+    required Offset localPosition,
+    required double dy,
+    required double dx,
+  }) {
+    if (_shouldReportMouse(kind)) {
+      final button = dy < 0
+          ? 64
+          : dy > 0
+              ? 65
+              : dx < 0
+                  ? 66
+                  : dx > 0
+                      ? 67
+                      : null;
+      if (button == null) return;
+      if (_hasActiveLocalSelection) {
+        _clearLocalSelection();
+      }
+      final (row, col) = _posToCell(localPosition);
+      _sendMouseEvent(button, row, col);
+      return;
+    }
+    if (dy == 0) return;
+    final lines = dy > 0 ? -3 : 3;
+    final snap = _snapshot;
+    final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
+    if (snap != null && snap.altScreen && snap.alternateScroll && !shiftPressed) {
+      final key = dy < 0 ? 'A' : 'B';
+      final sequence = snap.appCursor ? '\x1bO$key' : '\x1b[$key';
+      unawaited(
+        widget.controller.sendInput(
+          widget.pane.sessionId,
+          sequence * 3,
+          scrollToBottom: false,
+        ),
+      );
+      return;
+    }
+    unawaited(widget.controller.scrollTerminal(widget.pane.sessionId, lines));
+  }
+
+  void _handleTerminalPointerSignal(PointerSignalEvent signal) {
+    if (signal is! PointerScrollEvent) return;
+    final delta = signal.scrollDelta;
+    if (delta.dy == 0 && delta.dx == 0) return;
+    final nowMicros = DateTime.now().microsecondsSinceEpoch;
+    if (_lastWheelMicros != 0 && (nowMicros - _lastWheelMicros) > 250000) {
+      _wheelAccumY = 0.0;
+      _wheelAccumX = 0.0;
+    }
+    _lastWheelMicros = nowMicros;
+
+    if (delta.dy != 0) {
+      _wheelAccumX = 0.0;
+      if (delta.dy.abs() >= _wheelStepPx) {
+        _wheelAccumY = 0.0;
+        _dispatchScrollStep(
+          kind: signal.kind,
+          localPosition: signal.localPosition,
+          dy: delta.dy,
+          dx: 0,
+        );
+        return;
+      }
+      if (_wheelAccumY != 0.0 && (_wheelAccumY > 0) != (delta.dy > 0)) {
+        _wheelAccumY = 0.0;
+      }
+      _wheelAccumY += delta.dy;
+      if (_wheelAccumY.abs() >= _wheelStepPx) {
+        final dir = _wheelAccumY.sign;
+        _wheelAccumY -= dir * _wheelStepPx;
+        _dispatchScrollStep(
+          kind: signal.kind,
+          localPosition: signal.localPosition,
+          dy: dir * _wheelStepPx,
+          dx: 0,
+        );
+      }
+      return;
+    }
+
+    _wheelAccumY = 0.0;
+    if (delta.dx.abs() >= _wheelStepPx) {
+      _wheelAccumX = 0.0;
+      _dispatchScrollStep(
+        kind: signal.kind,
+        localPosition: signal.localPosition,
+        dy: 0,
+        dx: delta.dx,
+      );
+      return;
+    }
+    if (_wheelAccumX != 0.0 && (_wheelAccumX > 0) != (delta.dx > 0)) {
+      _wheelAccumX = 0.0;
+    }
+    _wheelAccumX += delta.dx;
+    if (_wheelAccumX.abs() >= _wheelStepPx) {
+      final dir = _wheelAccumX.sign;
+      _wheelAccumX -= dir * _wheelStepPx;
+      _dispatchScrollStep(
+        kind: signal.kind,
+        localPosition: signal.localPosition,
+        dy: 0,
+        dx: dir * _wheelStepPx,
+      );
+    }
+  }
+
+  void _handleTerminalPointerPanZoomStart(PointerPanZoomStartEvent event) {
+    _panZoomAccumY = 0.0;
+    _panZoomAccumX = 0.0;
+  }
+
+  void _handleTerminalPointerPanZoomUpdate(PointerPanZoomUpdateEvent event) {
+    if ((event.scale - 1.0).abs() > 0.02) return;
+    final delta = -event.panDelta;
+    if (delta.dy == 0 && delta.dx == 0) return;
+    final step = _cellHeight.clamp(_wheelStepPx, 48.0);
+    if (delta.dy.abs() >= delta.dx.abs()) {
+      _panZoomAccumX = 0.0;
+      if (_panZoomAccumY != 0.0 && (_panZoomAccumY > 0) != (delta.dy > 0)) {
+        _panZoomAccumY = 0.0;
+      }
+      _panZoomAccumY += delta.dy;
+      while (_panZoomAccumY.abs() >= step) {
+        final dir = _panZoomAccumY.sign;
+        _panZoomAccumY -= dir * step;
+        _dispatchScrollStep(
+          kind: event.kind,
+          localPosition: event.localPosition,
+          dy: dir * step,
+          dx: 0,
+        );
+      }
+    } else {
+      _panZoomAccumY = 0.0;
+      if (_panZoomAccumX != 0.0 && (_panZoomAccumX > 0) != (delta.dx > 0)) {
+        _panZoomAccumX = 0.0;
+      }
+      _panZoomAccumX += delta.dx;
+      while (_panZoomAccumX.abs() >= step) {
+        final dir = _panZoomAccumX.sign;
+        _panZoomAccumX -= dir * step;
+        _dispatchScrollStep(
+          kind: event.kind,
+          localPosition: event.localPosition,
+          dy: 0,
+          dx: dir * step,
+        );
+      }
+    }
+  }
+
+  void _handleTerminalPointerPanZoomEnd(PointerPanZoomEndEvent event) {
+    _panZoomAccumY = 0.0;
+    _panZoomAccumX = 0.0;
   }
 
   void _scheduleResize(Size size) {
@@ -1236,23 +1651,21 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
             focusNode: _focusNode,
             onKeyEvent: _onKeyEvent,
             child: Listener(
-            onPointerDown: (event) {
-              if (event.kind == PointerDeviceKind.touch ||
-                  (event.buttons & kPrimaryButton) != 0) {
-                _pointerDownCell = _posToCell(event.localPosition);
-              }
-            },
-            onPointerSignal: (signal) {
-              if (signal is PointerScrollEvent) {
-                final lines = signal.scrollDelta.dy > 0 ? -3 : 3;
-                unawaited(widget.controller.scrollTerminal(widget.pane.sessionId, lines));
-              }
-            },
+            onPointerDown: _handleTerminalPointerDown,
+            onPointerMove: _handleTerminalPointerMotion,
+            onPointerHover: _handleTerminalPointerMotion,
+            onPointerUp: _handleTerminalPointerRelease,
+            onPointerCancel: _handleTerminalPointerRelease,
+            onPointerSignal: _handleTerminalPointerSignal,
+            onPointerPanZoomStart: _handleTerminalPointerPanZoomStart,
+            onPointerPanZoomUpdate: _handleTerminalPointerPanZoomUpdate,
+            onPointerPanZoomEnd: _handleTerminalPointerPanZoomEnd,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapDown: (details) {
                 final isTouch = isMobilePlatform || details.kind == PointerDeviceKind.touch;
                 if (isTouch) return;
+                if (_blockLocalMouseGesture(details.kind)) return;
                 _keyboardDismissed = false;
                 widget.onRequestFocus();
                 if (_focusNode.hasFocus) {
@@ -1278,24 +1691,33 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 final count = _advanceClickCount(row, col);
                 if (count == 1) {
                   _multiClickSelectionPending = false;
-                  unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                  _clearLocalSelection();
                 } else if (count == 2) {
                   _multiClickSelectionPending = true;
+                  _markLocalSelectionActive();
                   unawaited(widget.controller.selectTerminalWord(widget.pane.sessionId, row, col));
                 } else {
                   _multiClickSelectionPending = true;
+                  _markLocalSelectionActive();
                   unawaited(widget.controller.selectTerminalLine(widget.pane.sessionId, row));
                 }
               },
               onTapUp: (details) {
+                if (_blockLocalMouseGesture(details.kind)) {
+                  if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+                    _reportedMouseGesture = false;
+                  }
+                  return;
+                }
                 final isTouch = isMobilePlatform || details.kind == PointerDeviceKind.touch;
                 final (row, col) = _posToCell(details.localPosition);
                 if (isTouch) {
                   if (widget.touchSelectMode) {
                     final count = _advanceClickCount(row, col);
                     if (count == 1) {
-                      unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                      _clearLocalSelection();
                     } else {
+                      _markLocalSelectionActive();
                       if (count == 2) {
                         unawaited(
                           widget.controller.selectTerminalWord(widget.pane.sessionId, row, col),
@@ -1325,7 +1747,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                   if (isMobilePlatform) {
                     showKeyboard();
                   }
-                  unawaited(widget.controller.clearSelection(widget.pane.sessionId));
+                  _clearLocalSelection();
                   return;
                 }
                 if (_pendingLinkClick) {
@@ -1344,20 +1766,44 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
               onTapCancel: () {
                 _pendingLinkClick = false;
                 _multiClickSelectionPending = false;
+                if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+                  _reportedMouseGesture = false;
+                }
               },
-              onSecondaryTapDown: widget.onSecondaryTapDown,
+              onSecondaryTapDown: widget.onSecondaryTapDown == null
+                  ? null
+                  : (details) {
+                      if (_hasActiveLocalSelection &&
+                          _isDesktopPointer(details.kind) &&
+                          _reportedMouseButtons.isEmpty &&
+                          _absorbedSelectionPointer == null) {
+                        widget.onSecondaryTapDown!(details);
+                        return;
+                      }
+                      if (_blockLocalMouseGesture(details.kind)) return;
+                      widget.onSecondaryTapDown!(details);
+                    },
               onLongPressStart: widget.onSecondaryTapDown == null
                   ? null
-                  : (details) => widget.onSecondaryTapDown!(
+                  : (details) {
+                      if (_reportedMouseButtons.isNotEmpty ||
+                          _absorbedSelectionPointer != null ||
+                          _reportedMouseGesture ||
+                          _blockLocalMouseGesture(_lastPointerDownKind)) {
+                        return;
+                      }
+                      widget.onSecondaryTapDown!(
                         TapDownDetails(
                           globalPosition: details.globalPosition,
                           localPosition: details.localPosition,
                         ),
-                      ),
+                      );
+                    },
               onPanStart: (details) {
                 _pendingLinkClick = false;
                 _multiClickSelectionPending = false;
                 final isTouch = details.kind == PointerDeviceKind.touch;
+                if (!isTouch && _blockLocalMouseGesture(details.kind)) return;
                 if (isTouch && !widget.touchSelectMode) {
                   _touchScrolling = true;
                   _touchScrollAccum = 0.0;
@@ -1380,6 +1826,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 _dragSelectionUpdated = true;
                 _draggingTouchSelection = isTouch;
                 _touchScrolling = false;
+                _markLocalSelectionActive();
                 unawaited(
                   widget.controller.setSelection(
                     widget.pane.sessionId,
@@ -1391,6 +1838,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 );
               },
               onPanUpdate: (details) {
+                if (_reportedMouseButtons.isNotEmpty ||
+                    _absorbedSelectionPointer != null ||
+                    _reportedMouseGesture) {
+                  return;
+                }
                 if (_touchScrolling) {
                   _touchScrollAccum += details.delta.dy;
                   final lines = (_touchScrollAccum / _cellHeight).truncate();
@@ -1406,6 +1858,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 _selLastRow = r;
                 _selLastCol = col;
                 _dragSelectionUpdated = true;
+                _markLocalSelectionActive();
                 unawaited(
                   widget.controller.setSelection(
                     widget.pane.sessionId,
@@ -1417,6 +1870,14 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 );
               },
               onPanEnd: (_) {
+                if (_reportedMouseButtons.isNotEmpty ||
+                    _absorbedSelectionPointer != null ||
+                    _reportedMouseGesture) {
+                  if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+                    _reportedMouseGesture = false;
+                  }
+                  return;
+                }
                 if (_touchScrolling) {
                   _touchScrolling = false;
                   _touchScrollAccum = 0.0;
@@ -1435,6 +1896,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                 }
               },
               onPanCancel: () {
+                if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
+                  _reportedMouseGesture = false;
+                }
                 _touchScrolling = false;
                 _touchScrollAccum = 0.0;
                 _draggingSelection = false;
@@ -1612,11 +2076,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
-                                  widget.controller.strings.t(
+                                  '${(_snapshot?.mouseReport ?? false) ? 'Shift + ' : ''}${widget.controller.strings.t(
                                     Platform.isMacOS
                                         ? 'terminal.linkHintMac'
                                         : 'terminal.linkHintDesktop',
-                                  ),
+                                  )}',
                                   style: TextStyle(
                                     color: _linkModifierPressed ? c.accentPrimary : c.textMuted,
                                     fontSize: 10.5,
@@ -1686,13 +2150,19 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     );
     return SelectionContainer.disabled(
       child: MouseRegion(
-        cursor: showClickableCursor ? SystemMouseCursors.click : SystemMouseCursors.text,
+        cursor: (_snapshot?.mouseReport ?? false) && !_shiftModifierPressed
+            ? SystemMouseCursors.basic
+            : showClickableCursor
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.text,
         onHover: (event) {
           if (!widget.controller.preferences.terminalLinkSniffing) return;
           final (row, col) = _posToCell(event.localPosition);
           _refreshHoverLink(row, col);
         },
-        onExit: (_) {
+        onExit: (event) {
+          _reportedMouseCells.remove(event.pointer);
+          _lastPointerHoverCell = null;
           if (_hoveredLink != null || _hoveredCell != null) {
             _clearHoverLinkState();
             if (mounted) setState(() {});

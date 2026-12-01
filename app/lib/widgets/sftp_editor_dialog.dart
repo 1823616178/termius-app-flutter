@@ -8,6 +8,7 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 
 const _binaryArchiveExts = <String>{
   'zip',
@@ -1024,7 +1025,12 @@ class _SftpPreviewEditorDialogState extends State<SftpPreviewEditorDialog> {
               // Main body
               Expanded(
                 child: _loading
-                    ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                    ? const Center(
+                        child: Orbit3dLoadingIndicator(
+                          size: 72,
+                          label: '正在加载文件预览...',
+                        ),
+                      )
                     : p == null
                         ? Center(
                             child: Text(
