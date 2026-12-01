@@ -505,12 +505,31 @@ ThemeData buildOrbitTheme({
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: tokens.appBg,
-      hoverColor: tokens.surface2.withValues(alpha: 0.45),
+      fillColor: WidgetStateColor.resolveWith((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return tokens.surface1.withValues(alpha: 0.65);
+        }
+        if (states.contains(WidgetState.focused)) {
+          return Color.lerp(tokens.appBg, tokens.surfaceChrome, 0.55)!;
+        }
+        if (states.contains(WidgetState.hovered)) {
+          return Color.lerp(tokens.appBg, tokens.surface1, 0.55)!;
+        }
+        return tokens.appBg;
+      }),
+      hoverColor: Colors.transparent,
       isDense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
-      hintStyle: TextStyle(color: tokens.textMuted, fontSize: 12.5, fontWeight: FontWeight.w400),
-      labelStyle: TextStyle(color: tokens.textSecondary, fontSize: 12.5),
+      hintStyle: TextStyle(
+        color: tokens.textMuted.withValues(alpha: 0.85),
+        fontSize: 12.5,
+        fontWeight: FontWeight.w400,
+      ),
+      labelStyle: TextStyle(
+        color: tokens.textSecondary,
+        fontSize: 12.5,
+        fontWeight: FontWeight.w500,
+      ),
       floatingLabelStyle: TextStyle(
         color: tokens.accentPrimary,
         fontSize: 12,
@@ -519,6 +538,7 @@ ThemeData buildOrbitTheme({
       errorStyle: TextStyle(color: tokens.error, fontSize: 11.5),
       prefixIconColor: WidgetStateColor.resolveWith((states) {
         if (states.contains(WidgetState.focused)) return tokens.accentPrimary;
+        if (states.contains(WidgetState.hovered)) return tokens.textSecondary;
         return tokens.textMuted;
       }),
       suffixIconColor: WidgetStateColor.resolveWith((states) {
@@ -526,28 +546,28 @@ ThemeData buildOrbitTheme({
         return tokens.textSecondary;
       }),
       border: OutlineInputBorder(
-        borderRadius: controlRadius,
+        borderRadius: BorderRadius.circular(7),
         borderSide: BorderSide(color: tokens.borderControl),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: controlRadius,
+        borderRadius: BorderRadius.circular(7),
         borderSide: BorderSide(color: tokens.borderControl),
       ),
       disabledBorder: OutlineInputBorder(
-        borderRadius: controlRadius,
+        borderRadius: BorderRadius.circular(7),
         borderSide: BorderSide(color: tokens.borderSubtle),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: controlRadius,
-        borderSide: BorderSide(color: tokens.accentPrimary, width: 1.3),
+        borderRadius: BorderRadius.circular(7),
+        borderSide: BorderSide(color: tokens.accentPrimary, width: 1.5),
       ),
       errorBorder: OutlineInputBorder(
-        borderRadius: controlRadius,
-        borderSide: BorderSide(color: tokens.seal),
+        borderRadius: BorderRadius.circular(7),
+        borderSide: BorderSide(color: tokens.seal, width: 1.2),
       ),
       focusedErrorBorder: OutlineInputBorder(
-        borderRadius: controlRadius,
-        borderSide: BorderSide(color: tokens.error, width: 1.4),
+        borderRadius: BorderRadius.circular(7),
+        borderSide: BorderSide(color: tokens.error, width: 1.5),
       ),
     ),
     chipTheme: ChipThemeData(
@@ -639,25 +659,29 @@ ThemeData buildOrbitTheme({
       overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
     ),
     popupMenuTheme: PopupMenuThemeData(
-      color: tokens.surface2,
+      color: Color.lerp(tokens.surface1, tokens.surface2, 0.68),
       surfaceTintColor: Colors.transparent,
-      elevation: 14,
-      shadowColor: Colors.black87,
+      elevation: 18,
+      shadowColor: Colors.black.withValues(alpha: 0.78),
+      enableFeedback: false,
+      menuPadding: const EdgeInsets.symmetric(vertical: 6, horizontal: 5),
       textStyle: bodyStyle.copyWith(fontSize: 12.5, color: tokens.textPrimary),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(6),
-        side: BorderSide(color: tokens.borderControl),
+        borderRadius: BorderRadius.circular(9),
+        side: BorderSide(
+          color: Color.lerp(tokens.borderControl, tokens.accentPrimaryRing, 0.35)!,
+        ),
       ),
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: tokens.surface1,
       surfaceTintColor: Colors.transparent,
-      elevation: 20,
+      elevation: 22,
       shadowColor: Colors.black87,
-      titleTextStyle: headingStyle.copyWith(fontSize: 16.5),
+      titleTextStyle: headingStyle.copyWith(fontSize: 16),
       contentTextStyle: bodyStyle.copyWith(fontSize: 13, color: tokens.textSecondary),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         side: BorderSide(color: tokens.accentPrimaryRing),
       ),
     ),

@@ -105,7 +105,9 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         drag: widget.drag,
         tab: tab,
         pane: pane,
-        focused: tabActive && tab.focusedPane == pane,
+        focused: widget.controller.page == OrbitPage.workspace &&
+            tabActive &&
+            tab.focusedPane == pane,
         canClosePane: !tab.canAddPane,
       );
 

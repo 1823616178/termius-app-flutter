@@ -345,6 +345,9 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
       title: '新建本机文件夹',
       hint: '输入文件夹名称',
       confirmLabel: '创建',
+      icon: LucideIcons.folderPlus,
+      subtitle: _currentPath,
+      fieldLabel: '文件夹名称',
     );
     if (name == null || name.trim().isEmpty) return;
     try {
@@ -498,9 +501,17 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                             popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
                             tooltip: '切换本机盘符',
                             onSelected: (drive) => refresh(path: drive),
+                            constraints: const BoxConstraints(minWidth: 168, maxWidth: 220),
                             itemBuilder: (_) => [
+                              const OrbitPopupMenuHeader('切换本机磁盘'),
                               for (final d in _windowsDrives)
-                                PopupMenuItem(value: d, child: Text('磁盘 $d')),
+                                OrbitPopupMenuItem(
+                                  value: d,
+                                  icon: LucideIcons.hardDrive,
+                                  label: '磁盘 $d',
+                                  mono: true,
+                                  selected: _currentPath.toUpperCase().startsWith(d.toUpperCase()),
+                                ),
                             ],
                             child: Container(
                               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
@@ -561,17 +572,36 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                         Expanded(
                           child: _editingPath
                               ? SizedBox(
-                                  height: 28,
-                                  child: OrbitFocusRing(
-                                    child: TextField(
-                                      controller: _pathCtrl,
-                                      autofocus: true,
-                                      style: TextStyle(
-                                        color: c.textPrimary,
-                                        fontSize: 11.5,
-                                        fontFamily: 'JetBrains Mono',
+                                  height: 30,
+                                  child: Focus(
+                                    canRequestFocus: false,
+                                    onKeyEvent: (_, ev) {
+                                      if (ev is KeyDownEvent &&
+                                          ev.logicalKey == LogicalKeyboardKey.escape) {
+                                        setState(() => _editingPath = false);
+                                        return KeyEventResult.handled;
+                                      }
+                                      return KeyEventResult.ignored;
+                                    },
+                                    child: OrbitFocusRing(
+                                      child: TextField(
+                                        controller: _pathCtrl,
+                                        autofocus: true,
+                                        textAlignVertical: TextAlignVertical.center,
+                                        style: TextStyle(
+                                          color: c.textPrimary,
+                                          fontSize: 11.5,
+                                          fontFamily: 'JetBrains Mono',
+                                        ),
+                                        decoration: const InputDecoration(
+                                          prefixIcon: Icon(LucideIcons.folder, size: 12.5),
+                                          prefixIconConstraints:
+                                              BoxConstraints(minWidth: 26, minHeight: 30),
+                                          contentPadding:
+                                              EdgeInsets.symmetric(horizontal: 7, vertical: 0),
+                                        ),
+                                        onSubmitted: (v) => refresh(path: v),
                                       ),
-                                      onSubmitted: (v) => refresh(path: v),
                                     ),
                                   ),
                                 )
@@ -581,12 +611,12 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                                     setState(() => _editingPath = true);
                                   },
                                   child: Container(
-                                    height: 28,
+                                    height: 30,
                                     padding: const EdgeInsets.symmetric(horizontal: 8),
                                     alignment: Alignment.centerLeft,
                                     decoration: BoxDecoration(
                                       color: c.appBg,
-                                      borderRadius: BorderRadius.circular(4),
+                                      borderRadius: BorderRadius.circular(6),
                                       border: Border.all(color: c.borderControl),
                                     ),
                                     child: Text(
@@ -603,18 +633,35 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                         ),
                         const SizedBox(width: 6),
                         SizedBox(
-                          width: 120,
-                          height: 28,
+                          width: 132,
+                          height: 30,
                           child: OrbitFocusRing(
                             child: TextField(
                               controller: _filterCtrl,
                               onChanged: (v) => setState(() => _filter = v),
+                              textAlignVertical: TextAlignVertical.center,
                               style: TextStyle(color: c.textPrimary, fontSize: 11.5),
                               decoration: InputDecoration(
                                 hintText: '筛选本机...',
+                                prefixIcon: const Icon(LucideIcons.search, size: 12.5),
+                                prefixIconConstraints:
+                                    const BoxConstraints(minWidth: 26, minHeight: 30),
+                                suffixIcon: _filter.isNotEmpty
+                                    ? Center(
+                                        widthFactor: 1.0,
+                                        child: OrbitClearButton(
+                                          onTap: () {
+                                            _filterCtrl.clear();
+                                            setState(() => _filter = '');
+                                          },
+                                        ),
+                                      )
+                                    : null,
+                                suffixIconConstraints:
+                                    const BoxConstraints(minWidth: 24, minHeight: 30),
                                 contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 4,
+                                  horizontal: 6,
+                                  vertical: 0,
                                 ),
                               ),
                             ),

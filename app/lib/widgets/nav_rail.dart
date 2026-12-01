@@ -45,6 +45,12 @@ class OrbitNavRail extends StatelessWidget {
               onTap: () => controller.setPage(OrbitPage.sftp),
             ),
           ),
+          _NavItem(
+            icon: LucideIcons.bookOpen,
+            label: s.t('nav.handbook'),
+            active: controller.page == OrbitPage.handbook,
+            onTap: () => controller.setPage(OrbitPage.handbook),
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Divider(height: 1, color: c.borderSubtle),

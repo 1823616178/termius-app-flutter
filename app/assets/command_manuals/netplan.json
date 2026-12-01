@@ -1,0 +1,31 @@
+{
+  "command": "netplan",
+  "summary": "查看、验证和试用主机的网络配置。",
+  "category": "网络配置",
+  "platform": "使用 Netplan 管理网络的 Linux 主机",
+  "syntax": "netplan [全局选项] 子命令 [子命令选项]",
+  "options": [
+    { "flag": "get", "description": "读取合并后的 Netplan 配置，可用点分隔的键查询其中一段。" },
+    { "flag": "generate", "description": "解析 YAML 并生成网络后端所需的配置文件。" },
+    { "flag": "try --timeout 秒数", "description": "限时试用配置，在倒计时内等待确认。" },
+    { "flag": "apply", "description": "立即应用配置，可能中断当前 SSH 连接。" }
+  ],
+  "examples": [
+    {
+      "title": "查看配置文件中定义的以太网接口",
+      "code": "sudo netplan get ethernets",
+      "explanation": "在接口定义下查看 dhcp4、addresses 和 routes。这些值来自配置文件；要确认运行中的接口地址，可再查看 ip address。"
+    },
+    {
+      "title": "应用前检查 YAML",
+      "code": "sudo netplan generate",
+      "explanation": "在运行中的主机上生成后端配置。若提示缩进、字段或地址错误，先修正相应 YAML 文件，再重新生成。生成成功后仍需验证实际连通性。"
+    },
+    {
+      "title": "在两分钟内验证网络变更",
+      "code": "sudo netplan try --timeout 120",
+      "explanation": "配置会立即试用。用另一个 SSH 窗口重新连接主机，验证地址和路由后，回到原窗口按 Enter 确认。",
+      "note": "更改网卡、地址或路由可能使 SSH 断开。远程操作前准备控制台入口。超时或取消后，核实实际网络状态和磁盘上的 YAML。"
+    }
+  ]
+}

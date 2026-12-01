@@ -9,6 +9,7 @@ import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 import 'terminal_viewport.dart';
 import 'workspace_drag.dart';
 
@@ -83,9 +84,15 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
     }
   }
 
+  void _restoreTerminalFocus() {
+    if (mounted && !isMobilePlatform && widget.focused) {
+      _viewportKey.currentState?.focusTerminal();
+    }
+  }
+
   void _closeSearch() {
     widget.controller.setPaneSearchOpen(widget.pane, false);
-    if (!isMobilePlatform && widget.focused) _viewportKey.currentState?.showKeyboard();
+    _restoreTerminalFocus();
   }
 
   KeyEventResult _onSearchKey(FocusNode node, KeyEvent event) {
@@ -117,34 +124,80 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   Future<void> _openContextMenu(TapDownDetails details) async {
     final s = widget.controller.strings;
     final pos = details.globalPosition;
+    final isMac = Theme.of(context).platform == TargetPlatform.macOS;
     final link = await _viewportKey.currentState?.resolveLinkAtLocalPosition(details.localPosition);
     if (!mounted) return;
-    final choice = await showMenu<String>(
+    final choice = await showOrbitContextMenu<String>(
       context: context,
-      popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
-      position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
+      position: pos,
+      minWidth: 214,
       items: [
         if (link != null) ...[
-          PopupMenuItem(value: 'openLink', child: Text(s.t('terminal.openLink'))),
-          PopupMenuItem(value: 'copyLink', child: Text(s.t('terminal.copyLink'))),
-          const PopupMenuDivider(),
+          OrbitPopupMenuItem(
+            value: 'openLink',
+            icon: LucideIcons.externalLink,
+            label: s.t('terminal.openLink'),
+            accent: true,
+          ),
+          OrbitPopupMenuItem(
+            value: 'copyLink',
+            icon: LucideIcons.link2,
+            label: s.t('terminal.copyLink'),
+          ),
+          const OrbitPopupMenuDivider(),
         ],
-        PopupMenuItem(value: 'copy', child: Text(s.t('terminal.copy'))),
-        PopupMenuItem(value: 'paste', child: Text(s.t('terminal.paste'))),
-        PopupMenuItem(value: 'selectAll', child: Text(s.t('terminal.selectAll'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(value: 'clear', child: Text(s.t('terminal.clear'))),
-        PopupMenuItem(value: 'sftp', child: Text(s.t('terminal.sftp'))),
-        PopupMenuItem(value: 'reconnect', child: Text(s.t('terminal.reconnect'))),
+        OrbitPopupMenuItem(
+          value: 'copy',
+          icon: LucideIcons.copy,
+          label: s.t('terminal.copy'),
+          shortcut: isMac ? '⌘C' : 'Ctrl+Shift+C',
+        ),
+        OrbitPopupMenuItem(
+          value: 'paste',
+          icon: LucideIcons.clipboardPaste,
+          label: s.t('terminal.paste'),
+          shortcut: isMac ? '⌘V' : 'Ctrl+Shift+V',
+        ),
+        OrbitPopupMenuItem(
+          value: 'selectAll',
+          icon: LucideIcons.textSelect,
+          label: s.t('terminal.selectAll'),
+        ),
+        const OrbitPopupMenuDivider(),
+        OrbitPopupMenuItem(
+          value: 'clear',
+          icon: LucideIcons.eraser,
+          label: s.t('terminal.clear'),
+        ),
+        OrbitPopupMenuItem(
+          value: 'reset',
+          icon: LucideIcons.rotateCcw,
+          label: s.t('terminal.reset'),
+        ),
+        OrbitPopupMenuItem(
+          value: 'sftp',
+          icon: LucideIcons.folderOpen,
+          label: s.t('terminal.sftp'),
+          shortcut: 'Ctrl+Shift+E',
+        ),
+        OrbitPopupMenuItem(
+          value: 'reconnect',
+          icon: LucideIcons.refreshCw,
+          label: s.t('terminal.reconnect'),
+        ),
       ],
     );
-    if (!mounted || choice == null) return;
+    if (!mounted) return;
+    if (choice == null) {
+      _restoreTerminalFocus();
+      return;
+    }
     switch (choice) {
       case 'openLink':
         if (link != null) {
           await widget.controller.openExternalLink(link.url);
         }
-        break;
+        return;
       case 'copyLink':
         if (link != null) {
           await Clipboard.setData(ClipboardData(text: link.url));
@@ -163,13 +216,17 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
       case 'clear':
         await widget.controller.clearTerminal(widget.pane.sessionId);
         break;
+      case 'reset':
+        await widget.controller.resetTerminal(widget.pane.sessionId);
+        break;
       case 'sftp':
         await widget.controller.toggleSftpDrawer(pane: widget.pane);
-        break;
+        return;
       case 'reconnect':
         await widget.controller.reconnectPane(widget.pane);
         break;
     }
+    _restoreTerminalFocus();
   }
 
   @override
@@ -177,9 +234,14 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
     final c = context.orbit;
     final s = widget.controller.strings;
     final pane = widget.pane;
+    final drawerShowsPane = widget.controller.sftpDrawerOpen &&
+        widget.controller.activeSftpSshSessionId == pane.sessionId;
+    final pendingSftpConflict = !drawerShowsPane && widget.controller.hasTerminalSftpConflict(pane.sessionId);
     final reduced = OrbitMotion.reduced(context);
     final overlayDuration = OrbitMotion.durationOf(context, OrbitMotion.normal);
     final overlayLayout = OrbitMotion.switcherLayoutOf(context);
+    final isConnecting =
+        pane.state == 'connecting' || pane.state == 'authenticating';
     final statusColor = switch (pane.state) {
       'running' => c.accentSecondary,
       'error' => c.error,
@@ -232,23 +294,29 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                                 children: [
                                   Icon(LucideIcons.gripVertical, size: 13, color: c.textMuted),
                                   const SizedBox(width: 5),
-                                  AnimatedContainer(
-                                    duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                                    width: 7,
-                                    height: 7,
-                                    decoration: BoxDecoration(
-                                      color: statusColor,
-                                      shape: BoxShape.circle,
-                                      boxShadow: pane.state == 'running'
-                                          ? [
-                                              BoxShadow(
-                                                color: statusColor.withValues(alpha: 0.45),
-                                                blurRadius: 5,
-                                              ),
-                                            ]
-                                          : const [],
+                                  if (isConnecting)
+                                    OrbitMini3dIndicator(
+                                      size: 13,
+                                      authenticating: pane.state == 'authenticating',
+                                    )
+                                  else
+                                    AnimatedContainer(
+                                      duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+                                      width: 7,
+                                      height: 7,
+                                      decoration: BoxDecoration(
+                                        color: statusColor,
+                                        shape: BoxShape.circle,
+                                        boxShadow: pane.state == 'running'
+                                            ? [
+                                                BoxShadow(
+                                                  color: statusColor.withValues(alpha: 0.45),
+                                                  blurRadius: 5,
+                                                ),
+                                              ]
+                                            : const [],
+                                      ),
                                     ),
-                                  ),
                                   const SizedBox(width: 7),
                                   Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
@@ -310,20 +378,11 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     ),
                     _HeaderBtn(
                       icon: LucideIcons.folderOpen,
-                      tooltip: !widget.controller.sftpDrawerOpen &&
-                              widget.controller.activeSftpSshSessionId == pane.sessionId &&
-                              widget.controller.hasConflictsForSession(
-                                widget.controller.activeSftpSessionId,
-                              )
+                      tooltip: pendingSftpConflict
                           ? '${s.t('terminal.sftp')}（有文件冲突待确认）'
                           : s.t('terminal.sftp'),
-                      active: widget.controller.sftpDrawerOpen &&
-                          widget.controller.activeSftpSshSessionId == pane.sessionId,
-                      badge: !widget.controller.sftpDrawerOpen &&
-                          widget.controller.activeSftpSshSessionId == pane.sessionId &&
-                          widget.controller.hasConflictsForSession(
-                            widget.controller.activeSftpSessionId,
-                          ),
+                      active: drawerShowsPane,
+                      badge: pendingSftpConflict,
                       onTap: () => widget.controller.toggleSftpDrawer(pane: pane),
                     ),
                     _HeaderBtn(
@@ -354,12 +413,18 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     _HeaderBtn(
                       icon: LucideIcons.eraser,
                       tooltip: s.t('terminal.clear'),
-                      onTap: () => widget.controller.clearTerminal(pane.sessionId),
+                      onTap: () {
+                        widget.controller.clearTerminal(pane.sessionId);
+                        _restoreTerminalFocus();
+                      },
                     ),
                     _HeaderBtn(
                       icon: LucideIcons.rotateCw,
                       tooltip: s.t('terminal.reconnect'),
-                      onTap: () => widget.controller.reconnectPane(pane),
+                      onTap: () {
+                        widget.controller.reconnectPane(pane);
+                        _restoreTerminalFocus();
+                      },
                     ),
                     if (widget.canClosePane)
                       _HeaderBtn(
@@ -387,6 +452,37 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         onConsumeVirtualModifiers: _consumeVirtualModifiers,
                         onRequestFocus: () => widget.controller.focusPane(widget.tab, pane.paneId),
                         onSecondaryTapDown: _openContextMenu,
+                      ),
+                    ),
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: !isConnecting,
+                        child: AnimatedSwitcher(
+                          duration: overlayDuration,
+                          reverseDuration: reduced ? Duration.zero : const Duration(milliseconds: 180),
+                          layoutBuilder: overlayLayout,
+                          switchInCurve: OrbitMotion.out,
+                          switchOutCurve: OrbitMotion.inCurve,
+                          transitionBuilder: (child, animation) {
+                            final progress = reduced ? kAlwaysCompleteAnimation : animation;
+                            return FadeTransition(
+                              opacity: progress,
+                              child: ScaleTransition(
+                                scale: Tween<double>(begin: 0.96, end: 1.0).animate(progress),
+                                child: child,
+                              ),
+                            );
+                          },
+                          child: isConnecting
+                              ? SshConnecting3dOverlay(
+                                  key: const ValueKey('pane-connecting-3d'),
+                                  title: pane.title,
+                                  endpoint: '${pane.username}@${pane.address}:${pane.port}',
+                                  state: pane.state,
+                                  statusMessage: pane.statusMessage,
+                                )
+                              : const SizedBox.shrink(key: ValueKey('pane-connecting-none')),
+                        ),
                       ),
                     ),
                     Positioned(
@@ -437,21 +533,49 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                                 child: Row(
                                   children: [
                                     Expanded(
-                                      child: OrbitFocusRing(
-                                        child: Focus(
-                                          canRequestFocus: false,
-                                          onKeyEvent: _onSearchKey,
-                                          child: TextField(
-                                            controller: _searchCtrl,
-                                            autofocus: true,
-                                            onChanged: (_) => _runSearch(debounce: true),
-                                            onSubmitted: (_) => _runSearch(delta: 1),
-                                            style: TextStyle(color: c.textPrimary, fontSize: 12),
-                                            decoration: InputDecoration(
-                                              hintText: s.t('terminal.searchHint'),
-                                              contentPadding: const EdgeInsets.symmetric(
-                                                horizontal: 8,
-                                                vertical: 6,
+                                      child: SizedBox(
+                                        height: 30,
+                                        child: ListenableBuilder(
+                                          listenable: _searchCtrl,
+                                          builder: (_, _) => OrbitFocusRing(
+                                            child: Focus(
+                                              canRequestFocus: false,
+                                              onKeyEvent: _onSearchKey,
+                                              child: TextField(
+                                                controller: _searchCtrl,
+                                                autofocus: true,
+                                                onChanged: (_) => _runSearch(debounce: true),
+                                                onSubmitted: (_) => _runSearch(delta: 1),
+                                                textAlignVertical: TextAlignVertical.center,
+                                                style: TextStyle(color: c.textPrimary, fontSize: 12),
+                                                decoration: InputDecoration(
+                                                  hintText: s.t('terminal.searchHint'),
+                                                  prefixIcon:
+                                                      const Icon(LucideIcons.search, size: 13),
+                                                  prefixIconConstraints: const BoxConstraints(
+                                                    minWidth: 28,
+                                                    minHeight: 30,
+                                                  ),
+                                                  suffixIcon: _searchCtrl.text.isNotEmpty
+                                                      ? Center(
+                                                          widthFactor: 1.0,
+                                                          child: OrbitClearButton(
+                                                            onTap: () {
+                                                              _searchCtrl.clear();
+                                                              _runSearch();
+                                                            },
+                                                          ),
+                                                        )
+                                                      : null,
+                                                  suffixIconConstraints: const BoxConstraints(
+                                                    minWidth: 26,
+                                                    minHeight: 30,
+                                                  ),
+                                                  contentPadding: const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 0,
+                                                  ),
+                                                ),
                                               ),
                                             ),
                                           ),

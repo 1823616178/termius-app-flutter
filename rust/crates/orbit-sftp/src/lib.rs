@@ -2,6 +2,7 @@ pub mod preview;
 pub mod rate_limiter;
 mod transfer_slots;
 
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use transfer_slots::TransferSlots;
 pub use transfer_slots::MAX_CONCURRENT_FILES;
 
@@ -28,7 +29,7 @@ use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
 use thiserror::Error;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -120,9 +121,15 @@ struct TransferRecord {
     direction: SftpTransferDirection,
     local_path: PathBuf,
     remote_path: String,
-    total_bytes: u64,
+    size: Option<u64>,
     source_mtime: Option<i64>,
     preserve_mtime: bool,
+}
+
+impl TransferRecord {
+    fn total_bytes(&self) -> u64 {
+        self.size.unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +154,8 @@ pub struct LiveSftpSession {
     pub id: String,
     pub ssh_session_id: String,
     pub sftp: Arc<SftpSession>,
+    ssh: Option<Weak<LiveSshSession>>,
+    download_channel: AsyncMutex<Weak<SftpSession>>,
     session_cancel: CancellationToken,
     leases: Mutex<HashMap<String, CancellationToken>>,
     file_slots: TransferSlots,
@@ -156,7 +165,12 @@ pub struct LiveSftpSession {
 }
 
 impl LiveSftpSession {
-    pub async fn open_from_ssh(ssh: &LiveSshSession) -> Result<Arc<Self>, SftpError> {
+    pub async fn open_from_ssh(ssh: &Arc<LiveSshSession>) -> Result<Arc<Self>, SftpError> {
+        let sftp = Self::open_channel(ssh).await?;
+        Ok(Self::from_session(sftp, ssh.info.id.clone(), Some(Arc::downgrade(ssh))))
+    }
+
+    async fn open_channel(ssh: &LiveSshSession) -> Result<SftpSession, SftpError> {
         let stream = ssh
             .open_sftp_stream()
             .await
@@ -170,18 +184,44 @@ impl LiveSftpSession {
             max_write_packet_len: 131_072,
             request_timeout_secs: 45,
         };
-        let sftp = SftpSession::new_with_config(stream, cfg)
+        SftpSession::new_with_config(stream, cfg)
             .await
-            .map_err(|e| SftpError::Protocol(format!("初始化 SFTP 会话失败: {e}")))?;
-
-        Ok(Self::from_session(sftp, ssh.info.id.clone()))
+            .map_err(|e| SftpError::Protocol(format!("初始化 SFTP 会话失败: {e}")))
     }
 
-    fn from_session(sftp: SftpSession, ssh_session_id: String) -> Arc<Self> {
+    // Overlapping downloads share one auxiliary SSH channel. Its last user closes
+    // it by dropping the session, so a later batch can open a fresh channel.
+    async fn download_transport(&self, cancel: &CancellationToken) -> Result<Arc<SftpSession>, SftpError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SftpError::Cancelled),
+            transport = async {
+                let mut channel = self.download_channel.lock().await;
+                if let Some(active) = channel.upgrade() {
+                    return active;
+                }
+                let transport = if let Some(ssh) = self.ssh.as_ref().and_then(Weak::upgrade) {
+                    match tokio::time::timeout(Duration::from_secs(10), Self::open_channel(&ssh)).await {
+                        Ok(Ok(sftp)) => Arc::new(sftp),
+                        // Some servers permit only one subsystem per connection.
+                        _ => Arc::clone(&self.sftp),
+                    }
+                } else {
+                    Arc::clone(&self.sftp)
+                };
+                *channel = Arc::downgrade(&transport);
+                transport
+            } => Ok(transport),
+        }
+    }
+
+    fn from_session(sftp: SftpSession, ssh_session_id: String, ssh: Option<Weak<LiveSshSession>>) -> Arc<Self> {
         Arc::new(Self {
             id: Uuid::new_v4().to_string(),
             ssh_session_id,
             sftp: Arc::new(sftp),
+            ssh,
+            download_channel: AsyncMutex::new(Weak::new()),
             session_cancel: CancellationToken::new(),
             leases: Mutex::new(HashMap::new()),
             file_slots: TransferSlots::new(orbit_core::models::default_sftp_concurrency().into()),
@@ -278,43 +318,18 @@ impl LiveSftpSession {
         }
 
         // Resolve symlinks with bounded 24-way pipelined concurrency + fetch statvfs in parallel.
-        let sftp_ref = Arc::clone(&self.sftp);
-        let symlink_fut = async move {
-            if symlink_indices.is_empty() {
-                return Vec::new();
-            }
-            let sem = Arc::new(Semaphore::new(SYMLINK_RESOLVE_CONCURRENCY));
-            let mut join_set = JoinSet::new();
-            for (idx, sym_path) in symlink_indices {
-                let sem_cl = Arc::clone(&sem);
-                let sftp_cl = Arc::clone(&sftp_ref);
-                join_set.spawn(async move {
-                    let _permit = sem_cl.acquire_owned().await.ok()?;
-                    let (link_res, meta_res) = tokio::join!(
-                        sftp_cl.read_link(sym_path.as_str()),
-                        sftp_cl.metadata(sym_path.as_str())
-                    );
-                    let target_kind = meta_res.ok().map(|m| map_file_type(m.file_type()));
-                    let target_size = None::<u64>;
-                    Some((idx, link_res.ok(), target_kind, target_size))
-                });
-            }
-            let mut resolved_links = Vec::new();
-            while let Some(joined) = join_set.join_next().await {
-                if let Ok(Some(item)) = joined {
-                    resolved_links.push(item);
-                }
-            }
-            resolved_links
-        };
-
-        let (resolved_links, fs_info) = tokio::join!(symlink_fut, self.stat_dir_fs_info(&resolved));
-        for (idx, link_target, target_kind, _) in resolved_links {
-            if let Some(entry) = entries.get_mut(idx) {
-                entry.link_target = link_target;
-                entry.target_kind = target_kind;
-            }
-        }
+        let symlinks = stream::iter(symlink_indices)
+            .map(|(idx, path)| async move {
+                let (link, meta) = tokio::join!(self.sftp.read_link(&path[..]), self.sftp.metadata(&path[..]));
+                (idx, link.ok(), meta.ok().map(|m| map_file_type(m.file_type())))
+            })
+            .buffer_unordered(SYMLINK_RESOLVE_CONCURRENCY)
+            .for_each(|(idx, link, kind)| {
+                entries[idx].link_target = link;
+                entries[idx].target_kind = kind;
+                std::future::ready(())
+            });
+        let ((), fs_info) = tokio::join!(symlinks, self.stat_dir_fs_info(&resolved));
 
         entries.sort_by(|a, b| {
             let a_dir = a.kind == SftpEntryKind::Directory
@@ -434,7 +449,6 @@ impl LiveSftpSession {
 
         let mut stack: Vec<(String, bool)> = vec![(normalized, false)];
         let mut visited = 0usize;
-        let sem = Arc::new(Semaphore::new(DELETE_FILE_CONCURRENCY));
 
         while let Some((cur, expanded)) = stack.pop() {
             if self.session_cancel.is_cancelled() {
@@ -471,36 +485,13 @@ impl LiveSftpSession {
                 }
             }
 
-            if !files_to_delete.is_empty() {
-                let mut set = JoinSet::new();
-                for fpath in files_to_delete {
-                    let sftp_cl = Arc::clone(&self.sftp);
-                    let sem_cl = Arc::clone(&sem);
-                    set.spawn(async move {
-                        let _permit = sem_cl
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| SftpError::Cancelled)?;
-                        sftp_cl
-                            .remove_file(fpath.as_str())
-                            .await
-                            .map_err(|e| SftpError::Protocol(format!("删除文件失败 ({fpath}): {e}")))
-                    });
-                }
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            set.abort_all();
-                            return Err(err);
-                        }
-                        Err(_) => {
-                            set.abort_all();
-                            return Err(SftpError::Cancelled);
-                        }
-                    }
-                }
-            }
+            stream::iter(files_to_delete)
+                .map(Ok)
+                .try_for_each_concurrent(DELETE_FILE_CONCURRENCY, |path| async move {
+                    self.sftp.remove_file(path.as_str()).await
+                        .map_err(|e| SftpError::Protocol(format!("删除文件失败 ({path}): {e}")))
+                })
+                .await?;
         }
         Ok(())
     }
@@ -636,7 +627,7 @@ impl LiveSftpSession {
             session
                 .run_queued(
                     task,
-                    resume,
+                    Some(resume),
                     &limiter,
                     &conflicts,
                     &Arc::new(Mutex::new(Some(decision))),
@@ -650,7 +641,7 @@ impl LiveSftpSession {
     async fn run_queued(
         self: &Arc<Self>,
         task: QueuedTransfer,
-        resume: bool,
+        retry_resume: Option<bool>,
         limiter: &Arc<AsyncRateLimiter>,
         conflicts: &Arc<ConflictBroker>,
         sticky: &Arc<Mutex<Option<SftpConflictDecision>>>,
@@ -683,13 +674,13 @@ impl LiveSftpSession {
         match record.direction {
             SftpTransferDirection::Upload => {
                 run_upload_record(
-                    self, record, resume, limiter, conflicts, sticky, events, cancel,
+                    self, record, retry_resume.unwrap_or(false), limiter, conflicts, sticky, events, cancel,
                 )
                 .await
             }
             SftpTransferDirection::Download => {
                 run_download_record(
-                    self, record, resume, limiter, conflicts, sticky, events, cancel,
+                    self, record, retry_resume, limiter, conflicts, sticky, events, cancel,
                 )
                 .await
             }
@@ -740,7 +731,7 @@ impl LiveSftpSession {
                     direction: SftpTransferDirection::Upload,
                     local_path: local_path.clone(),
                     remote_path: target.clone(),
-                    total_bytes: meta.len(),
+                    size: Some(meta.len()),
                     source_mtime: mtime,
                     preserve_mtime: opts.preserve_mtime,
                 };
@@ -782,7 +773,7 @@ impl LiveSftpSession {
                         };
                         let Some(record) = next else { break };
                         sess_cl
-                            .run_queued(record, false, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
+                            .run_queued(record, None, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
                             .await;
                     }
                 });
@@ -860,7 +851,7 @@ impl LiveSftpSession {
                             stack.push((entry.path(), child_remote, depth + 1));
                         } else if ft.is_file() {
                             let meta = entry.metadata().await.ok();
-                            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let size = meta.as_ref().map(|m| m.len());
                             let mtime = meta.as_ref().and_then(file_mtime_secs);
                             let id = Uuid::new_v4().to_string();
                             let rec = TransferRecord {
@@ -870,7 +861,7 @@ impl LiveSftpSession {
                                 direction: SftpTransferDirection::Upload,
                                 local_path: entry.path(),
                                 remote_path: child_remote,
-                                total_bytes: size,
+                                size,
                                 source_mtime: mtime,
                                 preserve_mtime: opts.preserve_mtime,
                             };
@@ -899,22 +890,28 @@ impl LiveSftpSession {
                     );
                 } else {
                     // Create remote directories level-by-level with 16-way concurrency.
-                    let mkdir_sem = Arc::new(Semaphore::new(MKDIR_LEVEL_CONCURRENCY));
-                    for (_, level_dirs) in dirs_by_depth {
-                        if lease.is_cancelled() {
-                            break;
-                        }
-                        let mut mkdir_set = JoinSet::new();
-                        for dir in level_dirs {
-                            let sftp_cl = Arc::clone(&session.sftp);
-                            let sem_cl = Arc::clone(&mkdir_sem);
-                            mkdir_set.spawn(async move {
-                                if let Ok(_p) = sem_cl.acquire_owned().await {
-                                    let _ = sftp_cl.create_dir(dir.as_str()).await;
+                    for dirs in dirs_by_depth.into_values() {
+                        let create_dirs = stream::iter(dirs).for_each_concurrent(MKDIR_LEVEL_CONCURRENCY, |path| {
+                            let sftp = &session.sftp;
+                            let events = &events;
+                            let session_id = &opts.emit_session_id;
+                            let batch_id = &batch_id_cl;
+                            async move {
+                                if let Err(err) = sftp.create_dir(path.as_str()).await {
+                                    // Existing destination directories can be merged.
+                                    if !sftp.metadata(path.as_str()).await.is_ok_and(|m| m.is_dir()) {
+                                        emit_progress(events, &Uuid::new_v4().to_string(), session_id,
+                                            SftpTransferDirection::Upload, "创建目录失败", "", &path,
+                                            0, 0, 0, None, Some(batch_id), false, SftpTransferStatus::Failed,
+                                            Some(format!("创建远端目录失败 ({path}): {err}")));
+                                    }
                                 }
-                            });
+                            }
+                        });
+                        tokio::select! {
+                            _ = lease.cancelled() => break,
+                            _ = create_dirs => {},
                         }
-                        while mkdir_set.join_next().await.is_some() {}
                     }
 
                     for rec in discovered_files {
@@ -950,6 +947,7 @@ impl LiveSftpSession {
         let local_root = PathBuf::from(&local_dir);
         fs::create_dir_all(&local_root).await?;
         let lease = self.lease_token(&opts.emit_session_id)?;
+        let download = self.download_transport(&lease).await?;
         let batch_id = Uuid::new_v4().to_string();
         let worker_count = opts.concurrency.clamp(1, MAX_CONCURRENT_FILES);
 
@@ -961,12 +959,14 @@ impl LiveSftpSession {
         for raw_remote in remote_paths {
             let norm = normalize_remote_posix_path(&raw_remote)
                 .map_err(|e| SftpError::Path(e.to_string()))?;
-            let sym_meta = self.sftp.symlink_metadata(norm.as_str()).await.ok();
-            let meta = self
-                .sftp
-                .metadata(norm.as_str())
-                .await
-                .map_err(|e| SftpError::Protocol(e.to_string()))?;
+            let (sym_meta, meta) = tokio::select! {
+                _ = lease.cancelled() => return Err(SftpError::Cancelled),
+                attrs = async {
+                    tokio::join!(download.symlink_metadata(norm.as_str()), download.metadata(norm.as_str()))
+                } => attrs,
+            };
+            let sym_meta = sym_meta.ok();
+            let meta = meta.map_err(|e| SftpError::Protocol(e.to_string()))?;
             if sym_meta.as_ref().is_some_and(|m| m.file_type() == FileType::Symlink)
                 && meta.file_type() == FileType::Dir
             {
@@ -983,7 +983,7 @@ impl LiveSftpSession {
                     direction: SftpTransferDirection::Download,
                     local_path: local_root.join(safe_name),
                     remote_path: norm,
-                    total_bytes: meta.size.unwrap_or(0),
+                    size: meta.size,
                     source_mtime: meta.mtime.map(i64::from),
                     preserve_mtime: opts.preserve_mtime,
                 };
@@ -1025,7 +1025,7 @@ impl LiveSftpSession {
                         };
                         let Some(record) = next else { break };
                         sess_cl
-                            .run_queued(record, false, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
+                            .run_queued(record, None, &lim_cl, &conf_cl, &sticky_cl, &ev_cl)
                             .await;
                     }
                 });
@@ -1045,7 +1045,11 @@ impl LiveSftpSession {
                     if lease.is_cancelled() {
                         break;
                     }
-                    let entries = match session.sftp.read_dir(rdir.as_str()).await {
+                    let listing = tokio::select! {
+                        _ = lease.cancelled() => break,
+                        result = download.read_dir(rdir.as_str()) => result,
+                    };
+                    let entries = match listing {
                         Ok(rd) => rd,
                         Err(err) => {
                             emit_progress(
@@ -1134,7 +1138,7 @@ impl LiveSftpSession {
                                 direction: SftpTransferDirection::Download,
                                 local_path: child_local,
                                 remote_path: child_remote,
-                                total_bytes: meta.size.unwrap_or(0),
+                                size: meta.size,
                                 source_mtime: meta.mtime.map(i64::from),
                                 preserve_mtime: opts.preserve_mtime,
                             };
@@ -1187,7 +1191,7 @@ async fn run_upload_record(
         &name,
         &record.local_path.to_string_lossy(),
         &record.remote_path,
-        record.total_bytes,
+        record.total_bytes(),
         0,
         0,
         None,
@@ -1204,7 +1208,7 @@ async fn run_upload_record(
         let target_size = remote_meta.size.unwrap_or(0);
         let target_mtime = remote_meta.mtime.map(i64::from);
         let can_resume =
-            remote_meta.file_type() == FileType::File && target_size > 0 && target_size < record.total_bytes;
+            remote_meta.file_type() == FileType::File && target_size > 0 && target_size < record.total_bytes();
 
         if force_resume && can_resume {
             resume_offset = target_size;
@@ -1225,7 +1229,7 @@ async fn run_upload_record(
                             name: name.clone(),
                             target_path: record.remote_path.clone(),
                             batch_id: record.batch_id.clone(),
-                            source_size: Some(record.total_bytes),
+                            source_size: Some(record.total_bytes()),
                             source_mtime: record.source_mtime,
                             target_size: Some(target_size),
                             target_mtime,
@@ -1243,7 +1247,7 @@ async fn run_upload_record(
                             &name,
                             &record.local_path.to_string_lossy(),
                             &record.remote_path,
-                            record.total_bytes,
+                            record.total_bytes(),
                             0,
                             0,
                             None,
@@ -1274,8 +1278,8 @@ async fn run_upload_record(
                         &name,
                         &record.local_path.to_string_lossy(),
                         &record.remote_path,
-                        record.total_bytes,
-                        record.total_bytes,
+                        record.total_bytes(),
+                        record.total_bytes(),
                         0,
                         Some(0),
                         record.batch_id.as_deref(),
@@ -1303,7 +1307,7 @@ async fn run_upload_record(
                                 &name,
                                 &record.local_path.to_string_lossy(),
                                 &record.remote_path,
-                                record.total_bytes,
+                                record.total_bytes(),
                                 0,
                                 0,
                                 None,
@@ -1343,7 +1347,7 @@ async fn run_upload_record(
             record.batch_id.as_deref(),
             &record.local_path,
             &record.remote_path,
-            record.total_bytes,
+            record.total_bytes(),
             if record.preserve_mtime {
                 record.source_mtime
             } else {
@@ -1375,7 +1379,7 @@ async fn run_upload_record(
             &name,
             &record.local_path.to_string_lossy(),
             &record.remote_path,
-            record.total_bytes,
+            record.total_bytes(),
             resume_offset,
             0,
             None,
@@ -1390,13 +1394,21 @@ async fn run_upload_record(
 async fn run_download_record(
     session: &Arc<LiveSftpSession>,
     mut record: TransferRecord,
-    force_resume: bool,
+    retry_resume: Option<bool>,
     limiter: &Arc<AsyncRateLimiter>,
     conflicts: &Arc<ConflictBroker>,
     sticky_decision: &Arc<Mutex<Option<SftpConflictDecision>>>,
     events: &EventSink,
     cancel: CancellationToken,
 ) {
+    let download = match session.download_transport(&cancel).await {
+        Ok(channel) => channel,
+        Err(_) => {
+            session.active_transfers.lock().remove(&record.transfer_id);
+            emit_record_status(events, &record, SftpTransferStatus::Cancelled, None);
+            return;
+        }
+    };
     let mut name = record
         .local_path
         .file_name()
@@ -1405,13 +1417,14 @@ async fn run_download_record(
         .to_string();
 
     let resumable_part = build_local_part_path(&record.local_path, &record.transfer_id);
-    if force_resume {
-        if let Err(err) = refresh_download_checkpoint(session, &mut record, &resumable_part).await {
+    let force_resume = retry_resume == Some(true);
+    if retry_resume.is_some() {
+        if let Err(err) = refresh_download_checkpoint(session, &download, &mut record, &resumable_part, &cancel).await {
             session.active_transfers.lock().remove(&record.transfer_id);
             emit_record_status(
                 events,
                 &record,
-                SftpTransferStatus::Failed,
+                if cancel.is_cancelled() { SftpTransferStatus::Cancelled } else { SftpTransferStatus::Failed },
                 Some(err.to_string()),
             );
             return;
@@ -1422,7 +1435,7 @@ async fn run_download_record(
         .ok()
         .map(|m| m.len())
         .unwrap_or(0);
-    let mut use_resume = force_resume && existing_part_len > 0 && existing_part_len < record.total_bytes;
+    let mut use_resume = force_resume && existing_part_len > 0 && existing_part_len < record.total_bytes();
 
     emit_progress(
         events,
@@ -1432,7 +1445,7 @@ async fn run_download_record(
         &name,
         &record.local_path.to_string_lossy(),
         &record.remote_path,
-        record.total_bytes,
+        record.total_bytes(),
         if use_resume { existing_part_len } else { 0 },
         0,
         None,
@@ -1446,11 +1459,11 @@ async fn run_download_record(
     if let Ok(local_meta) = fs::symlink_metadata(&record.local_path).await {
         let target_size = local_meta.len();
         let target_mtime = file_mtime_secs(&local_meta);
-        let can_resume_part = existing_part_len > 0 && existing_part_len < record.total_bytes;
+        let can_resume_part = existing_part_len > 0 && existing_part_len < record.total_bytes();
         let can_resume_target = !force_resume
             && local_meta.is_file()
             && target_size > 0
-            && target_size < record.total_bytes;
+            && target_size < record.total_bytes();
         let can_resume = can_resume_part || can_resume_target;
 
         // A previous attempt may have failed before another transfer replaced the target.
@@ -1474,7 +1487,7 @@ async fn run_download_record(
                         name: name.clone(),
                         target_path: record.local_path.to_string_lossy().to_string(),
                         batch_id: record.batch_id.clone(),
-                        source_size: Some(record.total_bytes),
+                        source_size: Some(record.total_bytes()),
                         source_mtime: record.source_mtime,
                         target_size: Some(target_size),
                         target_mtime,
@@ -1492,7 +1505,7 @@ async fn run_download_record(
                         &name,
                         &record.local_path.to_string_lossy(),
                         &record.remote_path,
-                        record.total_bytes,
+                        record.total_bytes(),
                         0,
                         0,
                         None,
@@ -1522,8 +1535,8 @@ async fn run_download_record(
                     &name,
                     &record.local_path.to_string_lossy(),
                     &record.remote_path,
-                    record.total_bytes,
-                    record.total_bytes,
+                    record.total_bytes(),
+                    record.total_bytes(),
                     0,
                     Some(0),
                     record.batch_id.as_deref(),
@@ -1556,7 +1569,7 @@ async fn run_download_record(
                             &name,
                             &record.local_path.to_string_lossy(),
                             &record.remote_path,
-                            record.total_bytes,
+                            record.total_bytes(),
                             0,
                             0,
                             None,
@@ -1591,7 +1604,7 @@ async fn run_download_record(
 
     let part_for_run = build_local_part_path(&record.local_path, &record.transfer_id);
     let res = download_single_file_ext(
-        &*session.sftp,
+        &*download,
         &record.transfer_id,
         &record.emit_session_id,
         record.batch_id.as_deref(),
@@ -1600,7 +1613,7 @@ async fn run_download_record(
         Some(&part_for_run),
         use_resume,
         true,
-        record.total_bytes,
+        record.size,
         if record.preserve_mtime {
             record.source_mtime
         } else {
@@ -1643,7 +1656,7 @@ async fn run_download_record(
             &name,
             &record.local_path.to_string_lossy(),
             &record.remote_path,
-            record.total_bytes,
+            record.total_bytes(),
             saved_bytes,
             0,
             None,
@@ -1721,7 +1734,7 @@ async fn resume_upload_in_place(
 
             if last_emit.elapsed() >= Duration::from_millis(PROGRESS_INTERVAL_MS) {
                 last_emit = Instant::now();
-                let (speed, eta) = speed_meter.sample(transferred, record.total_bytes);
+                let (speed, eta) = speed_meter.sample(transferred, record.total_bytes());
                 emit_progress(
                     events,
                     &record.transfer_id,
@@ -1730,7 +1743,7 @@ async fn resume_upload_in_place(
                     &name,
                     &record.local_path.to_string_lossy(),
                     &record.remote_path,
-                    record.total_bytes,
+                    record.total_bytes(),
                     transferred,
                     speed,
                     eta,
@@ -1769,7 +1782,7 @@ async fn resume_upload_in_place(
         .await
         .map_err(|e| SftpError::Protocol(format!("关闭远端续传文件失败: {e}")))?;
 
-    let (speed, _) = speed_meter.sample(transferred, record.total_bytes);
+    let (speed, _) = speed_meter.sample(transferred, record.total_bytes());
     emit_progress(
         events,
         &record.transfer_id,
@@ -1778,7 +1791,7 @@ async fn resume_upload_in_place(
         &name,
         &record.local_path.to_string_lossy(),
         &record.remote_path,
-        record.total_bytes,
+        record.total_bytes(),
         transferred,
         speed,
         Some(0),
@@ -2002,16 +2015,19 @@ async fn lock_download_target(path: &Path) -> OwnedMutexGuard<()> {
 
 async fn refresh_download_checkpoint(
     session: &LiveSftpSession,
+    download: &SftpSession,
     record: &mut TransferRecord,
     part: &Path,
+    cancel: &CancellationToken,
 ) -> Result<(), SftpError> {
-    let meta = session
-        .sftp
-        .metadata(record.remote_path.as_str())
-        .await
-        .map_err(|err| SftpError::Protocol(err.to_string()))?;
+    let meta = tokio::select! {
+        _ = cancel.cancelled() => return Err(SftpError::Cancelled),
+        result = download.metadata(record.remote_path.as_str()) => {
+            result.map_err(|err| SftpError::Protocol(err.to_string()))?
+        }
+    };
     let mtime = meta.mtime.map(i64::from);
-    if meta.size == Some(record.total_bytes) && mtime.is_some() && mtime == record.source_mtime {
+    if meta.size.is_some() && meta.size == record.size && mtime.is_some() && mtime == record.source_mtime {
         return Ok(());
     }
     match fs::remove_file(part).await {
@@ -2019,7 +2035,7 @@ async fn refresh_download_checkpoint(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    record.total_bytes = meta.size.unwrap_or(0);
+    record.size = meta.size;
     record.source_mtime = mtime;
     session.store_record(record.clone());
     Ok(())
@@ -2221,12 +2237,13 @@ async fn download_single_file_ext<R: RemoteDownloadOps>(
     custom_part_path: Option<&Path>,
     resume_from_part: bool,
     keep_part_on_error: bool,
-    total_bytes: u64,
+    expected_size: Option<u64>,
     preserve_mtime: Option<i64>,
     limiter: &AsyncRateLimiter,
     cancel: &CancellationToken,
     events: &EventSink,
 ) -> Result<(), SftpError> {
+    let total_bytes = expected_size.unwrap_or(0);
     let name = local_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2239,13 +2256,17 @@ async fn download_single_file_ext<R: RemoteDownloadOps>(
     let mut initial_offset = 0u64;
     if resume_from_part {
         if let Ok(meta) = fs::metadata(&part_path).await {
-            if meta.len() > 0 && (total_bytes == 0 || meta.len() < total_bytes) {
+            if meta.len() > 0 && expected_size.is_none_or(|size| meta.len() < size) {
                 initial_offset = meta.len();
             }
         }
     }
 
-    let mut remote_file = sftp.open_read(remote_path).await?;
+    let mut remote_file = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(SftpError::Cancelled),
+        result = sftp.open_read(remote_path) => result?,
+    };
     if initial_offset > 0 {
         if let Err(err) = remote_file.seek_to(initial_offset).await {
             remote_file.close_reader().await;
@@ -2289,9 +2310,16 @@ async fn download_single_file_ext<R: RemoteDownloadOps>(
             if cancel.is_cancelled() {
                 return Err(SftpError::Cancelled);
             }
-            let n = remote_file.read_chunk(&mut buf).await?;
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SftpError::Cancelled),
+                result = remote_file.read_chunk(&mut buf) => result?,
+            };
             if n == 0 {
                 break;
+            }
+            if expected_size.is_some_and(|size| transferred.saturating_add(n as u64) > size) {
+                return Err(SftpError::Conflict("远端文件已超过预期长度，请重新下载".into()));
             }
             limiter.consume(n, cancel).await?;
             local_file.write_all(&buf[..n]).await?;
@@ -2318,6 +2346,13 @@ async fn download_single_file_ext<R: RemoteDownloadOps>(
                 );
             }
         }
+        if let Some(expected) = expected_size {
+            if transferred != expected {
+                return Err(SftpError::Conflict(format!(
+                    "下载长度已变化：预期 {expected} 字节，实际 {transferred} 字节"
+                )));
+            }
+        }
         local_file.flush().await?;
         Ok(())
     }
@@ -2325,11 +2360,18 @@ async fn download_single_file_ext<R: RemoteDownloadOps>(
 
     let _ = local_file.flush().await;
     drop(local_file);
-    remote_file.close_reader().await;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {},
+        _ = remote_file.close_reader() => {},
+    }
+    let copy_res = copy_res.and_then(|()| {
+        if cancel.is_cancelled() { Err(SftpError::Cancelled) } else { Ok(()) }
+    });
 
     if let Err(err) = copy_res {
         let should_keep =
-            keep_part_on_error && !matches!(err, SftpError::Cancelled) && transferred > 0;
+            keep_part_on_error && !matches!(err, SftpError::Cancelled | SftpError::Conflict(_)) && transferred > 0;
         if !should_keep {
             let _ = fs::remove_file(&part_path).await;
         }
@@ -2531,7 +2573,7 @@ fn emit_record_status(
         &name,
         &rec.local_path.to_string_lossy(),
         &rec.remote_path,
-        rec.total_bytes,
+        rec.total_bytes(),
         0,
         0,
         None,
@@ -2612,6 +2654,23 @@ mod tests {
         cancel.cancel();
         let err = limiter.consume(64 * 1024, &cancel).await.unwrap_err();
         assert!(matches!(err, SftpError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn cancelling_second_limited_transfer_does_not_wait_for_the_first() {
+        let limiter = AsyncRateLimiter::new(1);
+        let first_cancel = CancellationToken::new();
+        let second_cancel = CancellationToken::new();
+        let first = limiter.consume(256 * 1024, &first_cancel);
+        let second = limiter.consume(32 * 1024, &second_cancel);
+        tokio::pin!(first, second);
+        assert!(futures_util::FutureExt::now_or_never(first.as_mut()).is_none());
+        assert!(futures_util::FutureExt::now_or_never(second.as_mut()).is_none());
+        second_cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), second).await.unwrap(),
+            Err(SftpError::Cancelled)
+        ));
     }
 
     #[tokio::test]
@@ -2907,7 +2966,7 @@ mod tests {
             Some(&resumable_part),
             false,
             true,
-            37,
+            Some(b"partial-chunk-AND-REMAINING-TAIL-DATA".len() as u64),
             None,
             &limiter,
             &CancellationToken::new(),
@@ -2935,7 +2994,7 @@ mod tests {
             Some(&resumable_part),
             true,
             true,
-            37,
+            Some(b"partial-chunk-AND-REMAINING-TAIL-DATA".len() as u64),
             None,
             &limiter,
             &CancellationToken::new(),
@@ -2949,6 +3008,29 @@ mod tests {
         );
         assert!(!resumable_part.exists());
         assert_eq!(fs::read(&user_part).await.unwrap(), b"UNRELATED_USER_PART_FILE");
+    }
+
+    #[tokio::test]
+    async fn download_validates_known_lengths_and_accepts_unknown_lengths() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let events: EventSink = Arc::new(|_| {});
+        for (expected, data, valid) in [
+            (Some(5), &b"abc"[..], false),
+            (Some(0), &b"abc"[..], false),
+            (Some(0), &b""[..], true),
+            (None, &b"abc"[..], true),
+        ] {
+            fs::write(&target, b"original").await.unwrap();
+            let remote = FakeRemoteDownload { full_bytes: Some(data.to_vec()), chunks: vec![] };
+            let result = download_single_file_ext(
+                &remote, "length", "session", None, "/file", &target, None, false, true,
+                expected, None, &AsyncRateLimiter::new(0), &CancellationToken::new(), &events,
+            ).await;
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(fs::read(&target).await.unwrap(), if valid { data } else { b"original" });
+            assert!(!build_local_part_path(&target, "length").exists());
+        }
     }
 
     #[tokio::test]

@@ -257,9 +257,7 @@ Future<String?> resolveSftpDownloadDirectory() async {
   baseDir ??= await getApplicationDocumentsDirectory();
 
   final targetDir = Directory(p.join(baseDir.path, 'GraphiteOrbit'));
-  if (!targetDir.existsSync()) {
-    targetDir.createSync(recursive: true);
-  }
+  await targetDir.create(recursive: true);
   return targetDir.path;
 }
 

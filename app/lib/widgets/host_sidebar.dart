@@ -110,27 +110,24 @@ class _HostSidebarState extends State<HostSidebar> {
               child: TextField(
                 controller: _searchCtrl,
                 onChanged: controller.setHostSearch,
+                textAlignVertical: TextAlignVertical.center,
                 style: TextStyle(color: c.textPrimary, fontSize: 12.5),
                 decoration: InputDecoration(
                   hintText: s.t('sidebar.search'),
-                  prefixIcon: Icon(LucideIcons.search, size: 14, color: c.textMuted),
-                  prefixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  prefixIcon: const Icon(LucideIcons.search, size: 14),
+                  prefixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
                   suffixIcon: controller.hostSearch.isNotEmpty
-                      ? OrbitPressable(
-                          pressScale: 0.86,
-                          haptic: OrbitHaptic.selection,
-                          onTap: () {
-                            _searchCtrl.clear();
-                            controller.setHostSearch('');
-                          },
-                          builder: (_, hovered, _) => Icon(
-                            LucideIcons.x,
-                            size: 13,
-                            color: hovered ? c.textPrimary : c.textMuted,
+                      ? Center(
+                          widthFactor: 1.0,
+                          child: OrbitClearButton(
+                            onTap: () {
+                              _searchCtrl.clear();
+                              controller.setHostSearch('');
+                            },
                           ),
                         )
                       : null,
-                  suffixIconConstraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  suffixIconConstraints: const BoxConstraints(minWidth: 30, minHeight: 34),
                 ),
               ),
             ),

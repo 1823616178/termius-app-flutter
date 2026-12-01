@@ -557,13 +557,13 @@ class _OrbitSharedAxisPageSwitcherState
   }
 }
 
-/// Wraps an input widget (e.g. [TextField]) and renders a subtle animated
-/// burnished-gold halo when any descendant gains keyboard focus.
+/// Wraps an input widget (e.g. [TextField]) and renders a tactile hover contour
+/// plus a dual-layer burnished-gold focus halo when any descendant has focus.
 class OrbitFocusRing extends StatefulWidget {
   const OrbitFocusRing({
     super.key,
     required this.child,
-    this.borderRadius = const BorderRadius.all(Radius.circular(5)),
+    this.borderRadius = const BorderRadius.all(Radius.circular(7)),
   });
 
   final Widget child;
@@ -575,32 +575,54 @@ class OrbitFocusRing extends StatefulWidget {
 
 class _OrbitFocusRingState extends State<OrbitFocusRing> {
   bool _focused = false;
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onFocusChange: (hasFocus) {
-        if (_focused != hasFocus) setState(() => _focused = hasFocus);
+    return MouseRegion(
+      onEnter: (_) {
+        if (!_hovered) setState(() => _hovered = true);
       },
-      child: AnimatedContainer(
-        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-        curve: OrbitMotion.out,
-        decoration: BoxDecoration(
-          borderRadius: widget.borderRadius,
-          boxShadow: _focused
-              ? [
-                  BoxShadow(
-                    color: c.accentPrimary.withValues(alpha: 0.20),
-                    blurRadius: 10,
-                    spreadRadius: 0.5,
-                  ),
-                ]
-              : const [],
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (hasFocus) {
+          if (_focused != hasFocus) setState(() => _focused = hasFocus);
+        },
+        child: AnimatedContainer(
+          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+          curve: OrbitMotion.out,
+          decoration: BoxDecoration(
+            borderRadius: widget.borderRadius,
+            boxShadow: _focused
+                ? [
+                    BoxShadow(
+                      color: c.accentPrimary.withValues(alpha: 0.24),
+                      blurRadius: 0,
+                      spreadRadius: 1.5,
+                    ),
+                    BoxShadow(
+                      color: c.accentPrimary.withValues(alpha: 0.14),
+                      blurRadius: 12,
+                      spreadRadius: 0.5,
+                    ),
+                  ]
+                : _hovered
+                    ? [
+                        BoxShadow(
+                          color: c.accentPrimary.withValues(alpha: 0.14),
+                          blurRadius: 0,
+                          spreadRadius: 1.0,
+                        ),
+                      ]
+                    : const [],
+          ),
+          child: widget.child,
         ),
-        child: widget.child,
       ),
     );
   }
@@ -1034,6 +1056,656 @@ class OrbitSegmentButton extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Compact circular clear button for input fields (search, filter, path, dialogs).
+class OrbitClearButton extends StatelessWidget {
+  const OrbitClearButton({
+    super.key,
+    required this.onTap,
+    this.tooltip = '清空',
+  });
+
+  final VoidCallback onTap;
+  final String tooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Tooltip(
+      message: tooltip,
+      child: OrbitPressable(
+        pressScale: 0.88,
+        haptic: OrbitHaptic.selection,
+        onTap: onTap,
+        builder: (context, hovered, _) => AnimatedContainer(
+          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+          curve: OrbitMotion.out,
+          width: 18,
+          height: 18,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: hovered ? c.surface2 : c.surface1.withValues(alpha: 0.8),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: hovered ? c.accentPrimaryRing : c.borderSubtle,
+            ),
+          ),
+          child: Icon(
+            LucideIcons.x,
+            size: 11,
+            color: hovered ? c.textPrimary : c.textMuted,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Shows an Obsidian Gold context menu at [position] with consistent sizing
+/// and motion curves.
+Future<T?> showOrbitContextMenu<T>({
+  required BuildContext context,
+  required Offset position,
+  required List<PopupMenuEntry<T>> items,
+  double minWidth = 204,
+  double maxWidth = 286,
+}) {
+  return showMenu<T>(
+    context: context,
+    popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
+    clipBehavior: Clip.antiAlias,
+    constraints: BoxConstraints(minWidth: minWidth, maxWidth: maxWidth),
+    position: RelativeRect.fromLTRB(
+      position.dx,
+      position.dy,
+      position.dx + 1,
+      position.dy + 1,
+    ),
+    items: items,
+  );
+}
+
+/// Tactile Obsidian Gold popup/context menu row with rounded pill hover fill,
+/// leading icon, optional badge, shortcut keycap, and selected checkmark.
+class OrbitPopupMenuItem<T> extends PopupMenuEntry<T> {
+  const OrbitPopupMenuItem({
+    super.key,
+    required this.value,
+    required this.label,
+    this.icon,
+    this.shortcut,
+    this.badge,
+    this.selected = false,
+    this.danger = false,
+    this.accent = false,
+    this.mono = false,
+    this.enabled = true,
+  });
+
+  final T value;
+  final String label;
+  final IconData? icon;
+  final String? shortcut;
+  final String? badge;
+  final bool selected;
+  final bool danger;
+  final bool accent;
+  final bool mono;
+  final bool enabled;
+
+  @override
+  double get height => 34;
+
+  @override
+  bool represents(T? value) => value == this.value;
+
+  @override
+  State<OrbitPopupMenuItem<T>> createState() => _OrbitPopupMenuItemState<T>();
+}
+
+class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final enabled = widget.enabled;
+    final activeColor = widget.danger
+        ? c.error
+        : widget.accent || widget.selected
+            ? c.accentPrimaryHover
+            : c.textPrimary;
+    final iconColor = !enabled
+        ? c.textDisabled
+        : widget.danger
+            ? c.error
+            : (widget.accent || widget.selected || _hovered)
+                ? c.accentPrimary
+                : c.textSecondary;
+    final bgColor = !enabled
+        ? Colors.transparent
+        : _hovered
+            ? (widget.danger ? c.sealSoft : c.accentPrimarySoft)
+            : widget.selected
+                ? c.accentPrimarySoft.withValues(alpha: 0.45)
+                : Colors.transparent;
+    final borderColor = !enabled
+        ? Colors.transparent
+        : _hovered
+            ? (widget.danger
+                ? c.seal.withValues(alpha: 0.5)
+                : c.accentPrimaryRing.withValues(alpha: 0.65))
+            : Colors.transparent;
+
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: (_) {
+        if (enabled && !_hovered) setState(() => _hovered = true);
+      },
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled ? () => Navigator.of(context).pop<T>(widget.value) : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 1),
+          child: AnimatedContainer(
+            duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+            curve: OrbitMotion.out,
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            decoration: BoxDecoration(
+              color: bgColor,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: borderColor),
+            ),
+            child: Row(
+              children: [
+                if (widget.icon != null) ...[
+                  Icon(widget.icon, size: 14, color: iconColor),
+                  const SizedBox(width: 9),
+                ],
+                Expanded(
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: !enabled ? c.textDisabled : activeColor,
+                      fontSize: 12.5,
+                      fontWeight: widget.selected || widget.accent
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                      fontFamily: widget.mono ? 'JetBrains Mono' : null,
+                    ),
+                  ),
+                ),
+                if (widget.badge != null && widget.badge!.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: widget.danger ? c.sealSoft : c.surface1,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: widget.danger
+                            ? c.seal.withValues(alpha: 0.45)
+                            : c.borderControl,
+                      ),
+                    ),
+                    child: Text(
+                      widget.badge!,
+                      style: TextStyle(
+                        color: widget.danger ? c.error : c.textSecondary,
+                        fontSize: 10.5,
+                        fontFamily: 'JetBrains Mono',
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+                if (widget.shortcut != null && widget.shortcut!.isNotEmpty) ...[
+                  const SizedBox(width: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                    decoration: BoxDecoration(
+                      color: c.appBg.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: c.borderSubtle),
+                    ),
+                    child: Text(
+                      widget.shortcut!,
+                      style: TextStyle(
+                        color: c.textMuted,
+                        fontSize: 10,
+                        fontFamily: 'JetBrains Mono',
+                      ),
+                    ),
+                  ),
+                ],
+                if (widget.selected) ...[
+                  const SizedBox(width: 8),
+                  Icon(LucideIcons.check, size: 13.5, color: c.accentPrimary),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Hairline horizontal divider inside Obsidian Gold context/popup menus.
+class OrbitPopupMenuDivider extends PopupMenuEntry<Never> {
+  const OrbitPopupMenuDivider({super.key});
+
+  @override
+  double get height => 9;
+
+  @override
+  bool represents(void value) => false;
+
+  @override
+  State<OrbitPopupMenuDivider> createState() => _OrbitPopupMenuDividerState();
+}
+
+class _OrbitPopupMenuDividerState extends State<OrbitPopupMenuDivider> {
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+      child: Divider(height: 1, thickness: 1, color: c.borderSubtle),
+    );
+  }
+}
+
+/// Compact muted section heading inside multi-section context/popup menus.
+class OrbitPopupMenuHeader extends PopupMenuEntry<Never> {
+  const OrbitPopupMenuHeader(this.title, {super.key});
+
+  final String title;
+
+  @override
+  double get height => 24;
+
+  @override
+  bool represents(void value) => false;
+
+  @override
+  State<OrbitPopupMenuHeader> createState() => _OrbitPopupMenuHeaderState();
+}
+
+class _OrbitPopupMenuHeaderState extends State<OrbitPopupMenuHeader> {
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      height: 24,
+      padding: const EdgeInsets.fromLTRB(9, 4, 9, 2),
+      alignment: Alignment.centerLeft,
+      child: Text(
+        widget.title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: c.textMuted,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.35,
+        ),
+      ),
+    );
+  }
+}
+
+/// Branded Obsidian Gold modal shell matching [HostEditorDialog]'s layered header,
+/// scrollable body, and crisp footer bar.
+class OrbitDialogShell extends StatelessWidget {
+  const OrbitDialogShell({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.subtitleMono = false,
+    this.headerBadge,
+    required this.body,
+    required this.actions,
+    this.footerHint,
+    this.maxWidth = 440,
+    this.danger = false,
+    this.onClose,
+    this.bodyPadding = const EdgeInsets.fromLTRB(20, 16, 20, 18),
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final bool subtitleMono;
+  final Widget? headerBadge;
+  final Widget body;
+  final List<Widget> actions;
+  final String? footerHint;
+  final double maxWidth;
+  final bool danger;
+  final VoidCallback? onClose;
+  final EdgeInsetsGeometry bodyPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final accentBg = danger ? c.sealSoft : c.accentPrimarySoft;
+    final accentBorder = danger ? c.seal.withValues(alpha: 0.55) : c.accentPrimaryRing;
+    final accentFg = danger ? c.error : c.accentPrimary;
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final compact = constraints.maxWidth < 380;
+            return Container(
+              decoration: BoxDecoration(
+                color: c.surface1,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: accentBorder),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.68),
+                    blurRadius: 28,
+                    offset: const Offset(0, 14),
+                  ),
+                ],
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Header
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(18, 14, 12, 14),
+                    decoration: BoxDecoration(
+                      color: c.surfaceChrome,
+                      border: Border(bottom: BorderSide(color: c.borderSubtle)),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 34,
+                          height: 34,
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: accentBg,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: accentBorder),
+                          ),
+                          child: Icon(icon, size: 16.5, color: accentFg),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                              if (subtitle != null && subtitle!.isNotEmpty) ...[
+                                const SizedBox(height: 2.5),
+                                Text(
+                                  subtitle!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: c.textMuted,
+                                    fontSize: 11.5,
+                                    fontFamily: subtitleMono ? 'JetBrains Mono' : null,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        if (headerBadge != null && !compact) ...[
+                          const SizedBox(width: 8),
+                          headerBadge!,
+                        ],
+                        if (onClose != null) ...[
+                          const SizedBox(width: 6),
+                          OrbitIconAction(
+                            icon: LucideIcons.x,
+                            tooltip: '关闭',
+                            danger: true,
+                            onTap: onClose!,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  // Body
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: bodyPadding,
+                      child: body,
+                    ),
+                  ),
+                  // Footer
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
+                    decoration: BoxDecoration(
+                      color: c.surfaceChrome,
+                      border: Border(top: BorderSide(color: c.borderSubtle)),
+                    ),
+                    child: Row(
+                      children: [
+                        if (footerHint != null && footerHint!.isNotEmpty && !compact)
+                          Expanded(
+                            child: Text(
+                              footerHint!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: c.textMuted,
+                                fontSize: 11,
+                                fontFamily: 'JetBrains Mono',
+                              ),
+                            ),
+                          )
+                        else
+                          const Spacer(),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.end,
+                          children: actions,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Above-field labeled Obsidian Gold input with icon, clear/obscure action,
+/// monospace option, and tactile focus ring.
+class OrbitDialogField extends StatefulWidget {
+  const OrbitDialogField({
+    super.key,
+    required this.label,
+    required this.controller,
+    this.hint,
+    this.prefixIcon,
+    this.trailingLabel,
+    this.suffixIcon,
+    this.required = false,
+    this.mono = false,
+    this.autofocus = false,
+    this.obscure = false,
+    this.allowClear = true,
+    this.maxLines = 1,
+    this.keyboardType,
+    this.inputFormatters,
+    this.onChanged,
+    this.onSubmitted,
+    this.errorText,
+  });
+
+  final String label;
+  final TextEditingController controller;
+  final String? hint;
+  final IconData? prefixIcon;
+  final Widget? trailingLabel;
+  final Widget? suffixIcon;
+  final bool required;
+  final bool mono;
+  final bool autofocus;
+  final bool obscure;
+  final bool allowClear;
+  final int maxLines;
+  final TextInputType? keyboardType;
+  final List<TextInputFormatter>? inputFormatters;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+  final String? errorText;
+
+  @override
+  State<OrbitDialogField> createState() => _OrbitDialogFieldState();
+}
+
+class _OrbitDialogFieldState extends State<OrbitDialogField> {
+  late bool _obscured;
+
+  @override
+  void initState() {
+    super.initState();
+    _obscured = widget.obscure;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  if (widget.required) ...[
+                    const SizedBox(width: 3),
+                    Text(
+                      '*',
+                      style: TextStyle(
+                        color: c.accentPrimary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (widget.trailingLabel != null) widget.trailingLabel!,
+          ],
+        ),
+        const SizedBox(height: 6),
+        ListenableBuilder(
+          listenable: widget.controller,
+          builder: (context, _) {
+            Widget? suffix = widget.suffixIcon;
+            if (suffix == null && widget.obscure) {
+              suffix = IconButton(
+                tooltip: _obscured ? '显示密码' : '隐藏密码',
+                icon: Icon(
+                  _obscured ? LucideIcons.eye : LucideIcons.eyeOff,
+                  size: 14.5,
+                ),
+                onPressed: () => setState(() => _obscured = !_obscured),
+              );
+            } else if (suffix == null &&
+                widget.allowClear &&
+                widget.controller.text.isNotEmpty) {
+              suffix = Center(
+                widthFactor: 1.0,
+                child: OrbitClearButton(
+                  onTap: () {
+                    widget.controller.clear();
+                    widget.onChanged?.call('');
+                  },
+                ),
+              );
+            }
+            return OrbitFocusRing(
+              child: TextField(
+                controller: widget.controller,
+                autofocus: widget.autofocus,
+                obscureText: _obscured,
+                maxLines: widget.obscure ? 1 : widget.maxLines,
+                keyboardType: widget.keyboardType,
+                inputFormatters: widget.inputFormatters,
+                onChanged: widget.onChanged,
+                onSubmitted: widget.onSubmitted,
+                textAlignVertical: TextAlignVertical.center,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 13,
+                  fontFamily: widget.mono ? 'JetBrains Mono' : null,
+                ),
+                decoration: InputDecoration(
+                  hintText: widget.hint,
+                  errorText: widget.errorText,
+                  prefixIcon: widget.prefixIcon != null
+                      ? Icon(widget.prefixIcon, size: 14.5)
+                      : null,
+                  prefixIconConstraints: widget.prefixIcon != null
+                      ? const BoxConstraints(minWidth: 36, minHeight: 36)
+                      : null,
+                  suffixIcon: suffix,
+                  suffixIconConstraints: suffix != null
+                      ? const BoxConstraints(minWidth: 34, minHeight: 34)
+                      : null,
+                ),
+              ),
+            );
+          },
+        ),
+      ],
     );
   }
 }

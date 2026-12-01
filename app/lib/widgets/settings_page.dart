@@ -643,6 +643,10 @@ class SettingsPage extends StatelessWidget {
       'embedded-lxgw-wenkai' => t('typography.wenkai'),
       'embedded-lxgw-wenkai-mono' => t('typography.wenkaiMono'),
       'embedded-smiley-sans' => t('typography.smileySans'),
+      'embedded-noto-sans-sc' => t('typography.notoSansSc'),
+      'embedded-noto-serif-sc' => t('typography.notoSerifSc'),
+      'embedded-zcool-xiaowei' => t('typography.zcoolXiaoWei'),
+      'embedded-ma-shan-zheng' => t('typography.maShanZheng'),
       'system-sarasa-term-sc' => t('typography.sarasaTermSc'),
       'system-microsoft-yahei' => t('typography.microsoftYaHei'),
       'system-stzhongsong' => t('typography.stZhongsong'),
@@ -785,45 +789,143 @@ class SettingsPage extends StatelessWidget {
     bool color = false,
   }) {
     final t = controller.strings.t;
-    final form = GlobalKey<FormState>();
-    var draft = value;
     return showDialog<String>(
       context: context,
       animationStyle: OrbitMotion.animationStyleOf(context),
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: Form(
-          key: form,
-          child: OrbitFocusRing(
-            child: TextFormField(
-              initialValue: value,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText: color ? '#d4af63' : t('typography.customHint'),
-              ),
-              onChanged: (text) => draft = text.trim(),
-              validator: (text) {
-                if (color && !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(draft)) {
-                  return t('typography.colorInvalid');
-                }
-                return null;
-              },
+      builder: (_) => _CustomValueDialog(
+        title: title,
+        initialValue: value,
+        color: color,
+        hintText: color ? '#d4af63' : t('typography.customHint'),
+        invalidColorText: t('typography.colorInvalid'),
+        cancelText: t('typography.cancel'),
+        applyText: t('typography.apply'),
+      ),
+    );
+  }
+}
+
+class _CustomValueDialog extends StatefulWidget {
+  const _CustomValueDialog({
+    required this.title,
+    required this.initialValue,
+    required this.color,
+    required this.hintText,
+    required this.invalidColorText,
+    required this.cancelText,
+    required this.applyText,
+  });
+
+  final String title;
+  final String initialValue;
+  final bool color;
+  final String hintText;
+  final String invalidColorText;
+  final String cancelText;
+  final String applyText;
+
+  @override
+  State<_CustomValueDialog> createState() => _CustomValueDialogState();
+}
+
+class _CustomValueDialogState extends State<_CustomValueDialog> {
+  final _form = GlobalKey<FormState>();
+  late final TextEditingController _ctrl;
+  late String _draft;
+
+  @override
+  void initState() {
+    super.initState();
+    _draft = widget.initialValue;
+    _ctrl = TextEditingController(text: widget.initialValue);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_form.currentState!.validate()) Navigator.pop(context, _draft);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final parsedColor = widget.color && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)
+        ? typographyColor(_draft)
+        : null;
+    return OrbitDialogShell(
+      icon: widget.color ? LucideIcons.palette : LucideIcons.type,
+      title: widget.title,
+      subtitle: widget.color ? '支持 6 位十六进制颜色值（如 #D4AF63）' : '输入系统或内置字体名称',
+      maxWidth: 420,
+      footerHint: 'Enter 应用 · Esc 取消',
+      onClose: () => Navigator.pop(context),
+      body: Form(
+        key: _form,
+        child: OrbitFocusRing(
+          child: TextFormField(
+            controller: _ctrl,
+            autofocus: true,
+            textAlignVertical: TextAlignVertical.center,
+            style: TextStyle(
+              color: c.textPrimary,
+              fontSize: 13,
+              fontFamily: widget.color ? 'JetBrains Mono' : null,
             ),
+            decoration: InputDecoration(
+              hintText: widget.hintText,
+              prefixIcon: widget.color
+                  ? Center(
+                      widthFactor: 1.0,
+                      child: Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: parsedColor ?? c.surface2,
+                          borderRadius: BorderRadius.circular(4),
+                          border: Border.all(color: c.borderControl),
+                        ),
+                      ),
+                    )
+                  : const Icon(LucideIcons.type, size: 14.5),
+              prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              suffixIcon: _ctrl.text.isNotEmpty
+                  ? Center(
+                      widthFactor: 1.0,
+                      child: OrbitClearButton(
+                        onTap: () {
+                          _ctrl.clear();
+                          setState(() => _draft = '');
+                        },
+                      ),
+                    )
+                  : null,
+              suffixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+            ),
+            onChanged: (text) => setState(() => _draft = text.trim()),
+            onFieldSubmitted: (_) => _submit(),
+            validator: (text) {
+              if (widget.color && !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)) {
+                return widget.invalidColorText;
+              }
+              return null;
+            },
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(t('typography.cancel')),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (form.currentState!.validate()) Navigator.pop(context, draft);
-            },
-            child: Text(t('typography.apply')),
-          ),
-        ],
       ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(widget.cancelText),
+        ),
+        ElevatedButton(
+          onPressed: _submit,
+          child: Text(widget.applyText),
+        ),
+      ],
     );
   }
 }

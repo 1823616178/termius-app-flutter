@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::SftpError;
@@ -13,7 +14,7 @@ const MAX_BUCKET_CAPACITY: f64 = 512.0 * 1024.0;
 /// Token-bucket async rate limiter supporting instant live reconfiguration and cancellation.
 pub struct AsyncRateLimiter {
     bytes_per_sec: AtomicU64,
-    state: AsyncMutex<(f64, Instant)>,
+    state: Mutex<(f64, Instant)>,
     changed: Notify,
 }
 
@@ -22,7 +23,7 @@ impl AsyncRateLimiter {
         let cap = bucket_capacity(bytes_per_sec);
         Self {
             bytes_per_sec: AtomicU64::new(bytes_per_sec),
-            state: AsyncMutex::new((cap, Instant::now())),
+            state: Mutex::new((cap, Instant::now())),
             changed: Notify::new(),
         }
     }
@@ -49,33 +50,36 @@ impl AsyncRateLimiter {
         }
 
         let mut remaining = bytes as f64;
-        let mut guard = self.state.lock().await;
         while remaining > 0.0 {
             if cancel.is_cancelled() {
                 return Err(SftpError::Cancelled);
             }
-            let rate = self.bytes_per_sec.load(Ordering::Acquire);
-            if rate == 0 {
-                guard.1 = Instant::now();
-                return Ok(());
-            }
-            let capacity = bucket_capacity(rate);
-            let now = Instant::now();
-            let elapsed = now.duration_since(guard.1).as_secs_f64();
-            guard.1 = now;
-            guard.0 = (guard.0 + elapsed * (rate as f64)).min(capacity);
-
-            if guard.0 >= remaining {
-                guard.0 -= remaining;
-                return Ok(());
-            }
-            if guard.0 > 0.0 {
-                remaining -= guard.0;
-                guard.0 = 0.0;
-            }
-            let wait_secs = remaining.min(capacity) / (rate as f64);
-            let wait_ms = (wait_secs * 1000.0).ceil().max(8.0) as u64;
+            // Register before reading the rate so a concurrent change wakes this wait.
             let notified = self.changed.notified();
+            let wait_ms = {
+                let rate = self.bytes_per_sec.load(Ordering::Acquire);
+                let mut guard = self.state.lock();
+                if rate == 0 {
+                    guard.1 = Instant::now();
+                    return Ok(());
+                }
+                let capacity = bucket_capacity(rate);
+                let now = Instant::now();
+                let elapsed = now.duration_since(guard.1).as_secs_f64();
+                guard.1 = now;
+                guard.0 = (guard.0 + elapsed * (rate as f64)).min(capacity);
+
+                if guard.0 >= remaining {
+                    guard.0 -= remaining;
+                    return Ok(());
+                }
+                if guard.0 > 0.0 {
+                    remaining -= guard.0;
+                    guard.0 = 0.0;
+                }
+                let wait_secs = remaining.min(capacity) / (rate as f64);
+                (wait_secs * 1000.0).ceil().max(8.0) as u64
+            };
             tokio::select! {
                 _ = cancel.cancelled() => return Err(SftpError::Cancelled),
                 _ = notified => {}

@@ -1,7 +1,10 @@
 use super::*;
-use russh_sftp::protocol::{Attrs, Data, Handle, SftpHandle, SftpString, StatusCode};
+use russh_sftp::protocol::{Attrs, Data, Handle, Name, Status, SftpHandle, SftpString, StatusCode};
 
-struct ReadOnlyServer(&'static [u8]);
+struct ReadOnlyServer {
+    bytes: &'static [u8],
+    read_gate: Option<(Arc<tokio::sync::Notify>, CancellationToken)>,
+}
 
 impl russh_sftp::server::Handler for ReadOnlyServer {
     type Error = StatusCode;
@@ -14,7 +17,7 @@ impl russh_sftp::server::Handler for ReadOnlyServer {
         Ok(Attrs {
             id,
             attrs: FileAttributes {
-                size: Some(self.0.len() as u64),
+                size: Some(self.bytes.len() as u64),
                 mtime: Some(42),
                 permissions: Some(0o100644),
                 ..Default::default()
@@ -39,6 +42,18 @@ impl russh_sftp::server::Handler for ReadOnlyServer {
         })
     }
 
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
+        Ok(Handle { id, handle: path.into() })
+    }
+
+    async fn readdir(&mut self, _: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        Err(StatusCode::Eof)
+    }
+
+    async fn close(&mut self, _: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Err(StatusCode::Ok)
+    }
+
     async fn read(
         &mut self,
         id: u32,
@@ -46,13 +61,17 @@ impl russh_sftp::server::Handler for ReadOnlyServer {
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
+        if let Some((started, release)) = &self.read_gate {
+            started.notify_one();
+            release.cancelled().await;
+        }
         let start = offset as usize;
-        if start >= self.0.len() {
+        if start >= self.bytes.len() {
             return Err(StatusCode::Eof);
         }
         Ok(Data {
             id,
-            data: self.0[start..(start + len as usize).min(self.0.len())].to_vec(),
+            data: self.bytes[start..(start + len as usize).min(self.bytes.len())].to_vec(),
         })
     }
 }
@@ -67,10 +86,11 @@ struct TestHost {
 impl TestHost {
     async fn new(bytes: &'static [u8]) -> Self {
         let (client, server) = tokio::io::duplex(65536);
-        russh_sftp::server::run(server, ReadOnlyServer(bytes)).await;
+        russh_sftp::server::run(server, ReadOnlyServer { bytes, read_gate: None }).await;
         let session = LiveSftpSession::from_session(
             SftpSession::new(client).await.unwrap(),
             Uuid::new_v4().to_string(),
+            None,
         );
         session.register_lease("test-lease");
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -146,6 +166,35 @@ impl TestHost {
             _ => panic!("expected conflict prompt"),
         }
     }
+}
+
+#[tokio::test]
+async fn stalled_download_allows_panel_listing_and_cancellation() {
+    use SftpTransferStatus::*;
+    let mut host = TestHost::new(b"panel").await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = CancellationToken::new();
+    let (client, server) = tokio::io::duplex(65536);
+    russh_sftp::server::run(server, ReadOnlyServer {
+        bytes: b"download",
+        read_gate: Some((Arc::clone(&started), release.clone())),
+    }).await;
+    let channel = Arc::new(SftpSession::new(client).await.unwrap());
+    *host.session.download_channel.lock().await = Arc::downgrade(&channel);
+
+    let id = host.download(dir.path()).await;
+    host.expect_status(Queued).await;
+    host.expect_status(Running).await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+    let listing = tokio::time::timeout(Duration::from_secs(2), host.session.list_dir("/"))
+        .await.unwrap().unwrap();
+    assert_eq!(listing.path, "/");
+    assert!(host.session.cancel_transfer(&id));
+    host.expect_status(Cancelled).await;
+    assert_eq!(host.session.active_transfer_count(), 0);
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    release.cancel();
 }
 
 #[tokio::test]
@@ -314,7 +363,7 @@ async fn changed_remote_version_discards_only_its_own_checkpoint() {
         direction: SftpTransferDirection::Download,
         local_path: target.clone(),
         remote_path: "/file".into(),
-        total_bytes: 5,
+        size: Some(5),
         source_mtime: Some(41),
         preserve_mtime: false,
     };

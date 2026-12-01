@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.graphite.orbit" "\0"
-            VALUE "FileDescription", "graphite_orbit" "\0"
+            VALUE "CompanyName", "Graphite Orbit" "\0"
+            VALUE "FileDescription", "Graphite Orbit" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "graphite_orbit" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.graphite.orbit. All rights reserved." "\0"
             VALUE "OriginalFilename", "graphite_orbit.exe" "\0"
-            VALUE "ProductName", "graphite_orbit" "\0"
+            VALUE "ProductName", "Graphite Orbit" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

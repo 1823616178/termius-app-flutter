@@ -22,6 +22,35 @@ function Assert-DllHash {
     }
 }
 
+function Assert-MsiShortcuts {
+    param([string]$DecompiledWxsPath)
+
+    [xml]$doc = Get-Content -LiteralPath $DecompiledWxsPath -Raw
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('w', $doc.DocumentElement.NamespaceURI)
+
+    $expected = @(
+        @{ Id = 'OrbitStartMenu'; Directory = 'ProgramMenuFolder' },
+        @{ Id = 'OrbitDesktop'; Directory = 'DesktopFolder' }
+    )
+    foreach ($item in $expected) {
+        $node = $doc.SelectSingleNode("//w:Shortcut[@Id='$($item.Id)']", $ns)
+        if (-not $node) {
+            throw "Expected MSI shortcut '$($item.Id)' was not found in $DecompiledWxsPath"
+        }
+        if ($node.GetAttribute('Directory') -ne $item.Directory) {
+            throw "MSI shortcut '$($item.Id)' must target directory '$($item.Directory)'."
+        }
+        if ($node.GetAttribute('Advertise') -eq 'yes' -or $node.GetAttribute('Target') -ne '[#OrbitExecutable]') {
+            throw "MSI shortcut '$($item.Id)' must be non-advertised with Target='[#OrbitExecutable]' for taskbar pinning."
+        }
+        $aumid = $node.SelectSingleNode("w:ShortcutProperty[@Key='System.AppUserModel.ID']", $ns)
+        if (-not $aumid -or $aumid.GetAttribute('Value') -ne 'com.graphite.orbit.GraphiteOrbit') {
+            throw "MSI shortcut '$($item.Id)' must declare System.AppUserModel.ID='com.graphite.orbit.GraphiteOrbit'."
+        }
+    }
+}
+
 function Test-IsWindowsX64 {
     if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
         return $false
@@ -139,10 +168,12 @@ try {
     )
 
     $extracted = Join-Path $workDir 'extracted'
+    $verifyWxs = Join-Path $workDir 'verify.wxs'
     Invoke-BuildCommand $wix @(
-        'msi', 'decompile', $stageMsi, '-x', $extracted, '-o', (Join-Path $workDir 'verify.wxs')
+        'msi', 'decompile', $stageMsi, '-x', $extracted, '-o', $verifyWxs
     )
     Assert-DllHash (Join-Path $extracted 'File\OrbitRustDll') $rustHash
+    Assert-MsiShortcuts $verifyWxs
 
     $outputMsi = Join-Path $outputDir $msiName
     Move-Item -LiteralPath $stageMsi -Destination $outputMsi -Force

@@ -955,9 +955,20 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sid = req_str(&payload, "sessionId")?;
             let data = req_str(&payload, "data")?;
             let sess = get_session(core, &sid)?;
-            if payload.get("clearSelection").and_then(Value::as_bool) == Some(true) {
+            let clear_selection = payload
+                .get("clearSelection")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scroll_to_bottom = payload
+                .get("scrollToBottom")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if clear_selection || scroll_to_bottom {
                 if let Some(vt) = &sess.vt {
-                    if let Some(generation) = vt.clear_selection().filter(|_| vt.is_visible()) {
+                    if let Some(generation) = vt
+                        .prepare_for_input(clear_selection, scroll_to_bottom)
+                        .filter(|_| vt.is_visible())
+                    {
                         events(CoreEvent::FrameDirty { session_id: sid, generation });
                     }
                 }
@@ -999,14 +1010,23 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         }
         "scrollTerminal" => {
             let sid = req_str(&payload, "sessionId")?;
+            let to_bottom = payload.get("toBottom").and_then(Value::as_bool) == Some(true);
             let delta = payload.get("deltaLines").and_then(Value::as_i64).unwrap_or(0) as i32;
             let sess = get_session(core, &sid)?;
             if let Some(vt) = &sess.vt {
-                let gen = vt.scroll(delta);
-                events(CoreEvent::FrameDirty {
-                    session_id: sid,
-                    generation: gen,
-                });
+                if to_bottom {
+                    if let Some(gen) = vt.prepare_for_input(false, true).filter(|_| vt.is_visible()) {
+                        events(CoreEvent::FrameDirty {
+                            session_id: sid,
+                            generation: gen,
+                        });
+                    }
+                } else if let Some(gen) = vt.scroll(delta).filter(|_| vt.is_visible()) {
+                    events(CoreEvent::FrameDirty {
+                        session_id: sid,
+                        generation: gen,
+                    });
+                }
             }
             Ok(json!({ "ok": true }))
         }
@@ -1015,6 +1035,18 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sess = get_session(core, &sid)?;
             if let Some(vt) = &sess.vt {
                 let gen = vt.clear();
+                events(CoreEvent::FrameDirty {
+                    session_id: sid,
+                    generation: gen,
+                });
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "resetTerminal" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let sess = get_session(core, &sid)?;
+            if let Some(vt) = &sess.vt {
+                let gen = vt.reset_terminal();
                 events(CoreEvent::FrameDirty {
                     session_id: sid,
                     generation: gen,

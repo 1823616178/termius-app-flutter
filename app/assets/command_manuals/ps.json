@@ -1,0 +1,25 @@
+{
+  "command": "ps",
+  "summary": "按 PID 或进程名查看服务的运行用户、状态和启动参数。",
+  "category": "进程排查",
+  "platform": "Linux · procps-ng",
+  "syntax": "ps [选择条件] [输出选项]",
+  "options": [
+    { "flag": "-p PID", "description": "只查看指定进程号。" },
+    { "flag": "-C 名称", "description": "按可执行文件的命令名选择进程。" },
+    { "flag": "-o 列名列表", "description": "按指定顺序输出字段，多列用逗号分隔。" },
+    { "flag": "-ww", "description": "放宽输出宽度限制，便于查看较长的命令行。" }
+  ],
+  "examples": [
+    {
+      "title": "根据端口排查得到的 PID 查看服务",
+      "code": "ps -ww -p 1234 -o pid,user,etime,args",
+      "explanation": "把 1234 替换为实际 PID。USER 是有效用户，ELAPSED 是已运行时间，COMMAND 显示命令行及参数。"
+    },
+    {
+      "title": "查看 nginx 进程之间的父子关系",
+      "code": "ps -C nginx -o pid,ppid,stat,comm",
+      "explanation": "将某行的 PPID 与另一行的 PID 对照即可找到父进程。STAT 显示状态，例如 S 表示可中断睡眠。"
+    }
+  ]
+}

@@ -35,6 +35,12 @@ const fontPresets = <String, FontPreset>{
     isCjk: false,
   ),
   'embedded-geist-mono': (family: 'Geist Mono', roles: _all, isCjk: false),
+  'embedded-martian-mono': (family: 'Martian Mono', roles: _all, isCjk: false),
+  'embedded-source-code-pro': (
+    family: 'Source Code Pro',
+    roles: _all,
+    isCjk: false,
+  ),
   'embedded-inter': (family: 'Inter', roles: _panel, isCjk: false),
   'embedded-plus-jakarta': (
     family: 'Plus Jakarta Sans',
@@ -43,6 +49,22 @@ const fontPresets = <String, FontPreset>{
   ),
   'embedded-outfit': (family: 'Outfit', roles: _panel, isCjk: false),
   'embedded-cinzel': (family: 'Cinzel', roles: _display, isCjk: false),
+  'embedded-atkinson-hyperlegible-next': (
+    family: 'Atkinson Hyperlegible Next',
+    roles: _panel,
+    isCjk: false,
+  ),
+  'embedded-bricolage-grotesque': (
+    family: 'Bricolage Grotesque',
+    roles: _panel,
+    isCjk: false,
+  ),
+  'embedded-crimson-text': (family: 'Crimson Text', roles: _panel, isCjk: false),
+  'embedded-instrument-serif': (
+    family: 'Instrument Serif',
+    roles: _display,
+    isCjk: false,
+  ),
   'system-default-ui': (
     family: 'Segoe UI Variable',
     roles: _panel,
@@ -66,6 +88,19 @@ const fontPresets = <String, FontPreset>{
   ),
   'embedded-lxgw-wenkai': (family: 'Orbit CJK Kai', roles: _all, isCjk: true),
   'embedded-smiley-sans': (family: 'Smiley Sans', roles: _all, isCjk: true),
+  'embedded-noto-sans-sc': (family: 'Noto Sans SC', roles: _panel, isCjk: true),
+  'embedded-noto-serif-sc': (family: 'Noto Serif SC', roles: _panel, isCjk: true),
+  'embedded-zcool-xiaowei': (
+    family: 'ZCOOL XiaoWei',
+    roles: _panel,
+    isCjk: true,
+  ),
+  'embedded-ma-shan-zheng': (
+    family: 'Ma Shan Zheng',
+    roles: _display,
+    isCjk: true,
+  ),
+  // Preserve the saved ID now that the terminal face is bundled.
   'system-sarasa-term-sc': (
     family: 'Sarasa Term SC',
     roles: _terminal,
@@ -233,6 +268,8 @@ bool isCjkFontChoice(FontChoice choice) {
     'source han',
     'wenkai',
     'smiley sans',
+    'zcool xiaowei',
+    'ma shan zheng',
     'noto sans sc',
     'noto serif sc',
   ];
@@ -261,10 +298,16 @@ List<String> resolveFontStack(
       : _roleLatinFallback(role);
   final cjk = switch (cjkChoice?.id) {
     'follow-panel' when panelCjkStack != null => panelCjkStack,
-    null => _roleCjkFallback(role),
-    _ => resolveCjkFamilies(cjkChoice!, role),
+    null => const <String>[],
+    _ => resolvePrimaryFamilies(cjkChoice!, role),
   };
-  return {...latin, ...latinFallback, ...cjk}.toList(growable: false);
+  // Honor the chosen CJK face before generic fallbacks can supply its glyphs.
+  return {
+    ...latin,
+    ...cjk,
+    ...latinFallback,
+    ..._roleCjkFallback(role),
+  }.toList(growable: false);
 }
 
 String _customFamily(String value) {

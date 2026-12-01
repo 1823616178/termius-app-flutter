@@ -1560,13 +1560,17 @@ impl SyncService {
         let plaintext_passwords = self.db.list_host_secret_plaintexts().map_err(map_db_err)?;
 
         let known_list = self.db.list_db_known_hosts().map_err(map_db_err)?;
+        let mut fingerprints_by_key = HashMap::with_capacity(known_list.len());
+        for entry in known_list {
+            fingerprints_by_key.entry(entry.host_key).or_insert(entry.fingerprint);
+        }
         let mut known_fingerprints = HashMap::new();
         for host in &hosts {
             let key = format_host_for_known_hosts(&host.address, host.port);
-            if let Some(found) = known_list.iter().find(|k| k.host_key == key) {
+            if let Some(found) = fingerprints_by_key.get(&key) {
                 known_fingerprints.insert(
                     format!("{}:{}", host.address, host.port),
-                    found.fingerprint.clone(),
+                    found.clone(),
                 );
             }
         }

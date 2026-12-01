@@ -546,7 +546,9 @@ mod tests {
         assert!(unlock_vault_with_password(&created.envelope, "WrongPass#2026!").is_err());
 
         // Corrupted checksum must fail
-        let bad_recovery = format!("{}0", &created.recovery_key[..created.recovery_key.len() - 1]);
+        let mut bad_recovery = created.recovery_key.clone();
+        let last = bad_recovery.pop().unwrap();
+        bad_recovery.push(if last == '0' { '1' } else { '0' });
         assert!(parse_recovery_key_secret(&bad_recovery).is_err());
 
         // Recover & reset master password

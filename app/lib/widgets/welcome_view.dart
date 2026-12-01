@@ -153,6 +153,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                     }
                                   },
                                   onSubmitted: (_) => _submitQuickConnect(),
+                                  textAlignVertical: TextAlignVertical.center,
                                   style: TextStyle(
                                     color: c.textPrimary,
                                     fontFamily: 'JetBrains Mono',
@@ -172,22 +173,21 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                       size: 15,
                                       color: c.accentPrimary,
                                     ),
+                                    prefixIconConstraints:
+                                        const BoxConstraints(minWidth: 36, minHeight: 36),
                                     suffixIcon: _quickCtrl.text.isEmpty
                                         ? null
-                                        : GestureDetector(
-                                            onTap: () {
-                                              _quickCtrl.clear();
-                                              setState(() => _quickError = null);
-                                            },
-                                            child: MouseRegion(
-                                              cursor: SystemMouseCursors.click,
-                                              child: Icon(
-                                                LucideIcons.x,
-                                                size: 13,
-                                                color: c.textMuted,
-                                              ),
+                                        : Center(
+                                            widthFactor: 1.0,
+                                            child: OrbitClearButton(
+                                              onTap: () {
+                                                _quickCtrl.clear();
+                                                setState(() => _quickError = null);
+                                              },
                                             ),
                                           ),
+                                    suffixIconConstraints:
+                                        const BoxConstraints(minWidth: 32, minHeight: 36),
                                   ),
                                 ),
                               ),

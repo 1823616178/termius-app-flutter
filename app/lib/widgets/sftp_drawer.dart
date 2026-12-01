@@ -28,6 +28,7 @@ class _SftpDrawerState extends State<SftpDrawer> {
   final Set<String> _selected = {};
   String _lastSelectedPath = '';
   final _pathCtrl = TextEditingController();
+  final _filterCtrl = TextEditingController();
   final _listFocusNode = FocusNode();
   bool _editingPath = false;
   bool _dragOver = false;
@@ -40,18 +41,26 @@ class _SftpDrawerState extends State<SftpDrawer> {
   @override
   void dispose() {
     _pathCtrl.dispose();
+    _filterCtrl.dispose();
     _listFocusNode.dispose();
     super.dispose();
   }
 
+  (String?, String) get _location =>
+      (widget.controller.activeSftpSessionId, widget.controller.sftpPath);
+
   Future<void> _pickAndUploadFiles({String? targetDir}) async {
+    final location = _location;
     final paths = await pickSftpUploadFiles();
+    if (!mounted || _location != location) return;
     if (paths.isEmpty) return;
     await widget.controller.sftpUploadLocalPaths(paths, targetRemoteDir: targetDir);
   }
 
   Future<void> _pickAndUploadFolder({String? targetDir}) async {
+    final location = _location;
     final dir = await pickSftpUploadFolder();
+    if (!mounted || _location != location) return;
     if (dir == null || dir.isEmpty) {
       if (isMobilePlatform) {
         widget.controller.showNotice('移动端暂不支持文件夹整传，请使用“上传文件”多选');
@@ -62,16 +71,22 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _downloadEntries(List<SftpEntryModel> entries) async {
+    final location = _location;
     if (entries.isEmpty) return;
-    final dir = await resolveSftpDownloadDirectory();
-    if (dir == null || dir.isEmpty) return;
-    if (isMobilePlatform) {
-      widget.controller.showNotice('文件将下载至：$dir');
+    try {
+      final dir = await resolveSftpDownloadDirectory();
+      if (!mounted || _location != location) return;
+      if (dir == null || dir.isEmpty) return;
+      if (isMobilePlatform) {
+        widget.controller.showNotice('文件将下载至：$dir');
+      }
+      await widget.controller.sftpDownloadRemotePaths(
+        entries.map((e) => e.path).toList(),
+        dir,
+      );
+    } catch (e) {
+      if (mounted && _location == location) widget.controller.showNotice('下载失败：$e');
     }
-    await widget.controller.sftpDownloadRemotePaths(
-      entries.map((e) => e.path).toList(),
-      dir,
-    );
   }
 
   Future<void> _openPreview(SftpEntryModel entry, {bool tailMode = false}) async {
@@ -83,17 +98,24 @@ class _SftpDrawerState extends State<SftpDrawer> {
       sftpSessionId: sftpId,
       entry: entry,
       initialTailMode: tailMode,
-      onDownload: () => _downloadEntries([entry]),
+      onDownload: () async {
+        if (mounted && widget.controller.activeSftpSessionId == sftpId) await _downloadEntries([entry]);
+      },
     );
   }
 
   Future<void> _promptMkdir() async {
+    final location = _location;
     final name = await promptSftpTextDialog(
       context,
       title: widget.controller.strings.t('sftp.newFolder'),
       hint: '输入目录名',
       confirmLabel: widget.controller.strings.t('common.confirm'),
+      icon: LucideIcons.folderPlus,
+      subtitle: widget.controller.sftpPath,
+      fieldLabel: '目录名称',
     );
+    if (!mounted || _location != location) return;
     if (name != null && name.trim().isNotEmpty) {
       try {
         await widget.controller.sftpMkdir(name);
@@ -104,16 +126,21 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _promptCreateFile() async {
+    final location = _location;
     final name = await promptSftpTextDialog(
       context,
       title: widget.controller.strings.t('sftp.newFile'),
       hint: '例如 config.yaml 或 deploy.sh',
       confirmLabel: widget.controller.strings.t('common.confirm'),
+      icon: LucideIcons.filePlus,
+      subtitle: widget.controller.sftpPath,
+      fieldLabel: '文件名称',
     );
+    if (!mounted || _location != location) return;
     if (name != null && name.trim().isNotEmpty) {
       try {
         final created = await widget.controller.sftpCreateFile(name);
-        if (mounted && created != null) {
+        if (mounted && _location == location && created != null) {
           await _openPreview(created);
         }
       } catch (e) {
@@ -123,7 +150,13 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _promptCreateSymlink({String initialTarget = ''}) async {
-    final res = await promptSftpSymlinkDialog(context, initialTarget: initialTarget);
+    final location = _location;
+    final res = await promptSftpSymlinkDialog(
+      context,
+      initialTarget: initialTarget,
+      currentDir: widget.controller.sftpPath,
+    );
+    if (!mounted || _location != location) return;
     if (res != null) {
       try {
         await widget.controller.sftpCreateSymlink(res.linkName, res.targetPath);
@@ -134,13 +167,18 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _promptRename(SftpEntryModel entry) async {
+    final location = _location;
     final nextName = await promptSftpTextDialog(
       context,
       title: widget.controller.strings.t('sftp.rename'),
       hint: '输入新名称',
       initialValue: entry.name,
       confirmLabel: widget.controller.strings.t('common.confirm'),
+      icon: LucideIcons.pencil,
+      subtitle: entry.path,
+      fieldLabel: '新名称',
     );
+    if (!mounted || _location != location) return;
     if (nextName != null && nextName.trim().isNotEmpty && nextName.trim() != entry.name) {
       try {
         await widget.controller.sftpRename(entry.path, nextName);
@@ -151,11 +189,13 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _promptChmod(SftpEntryModel entry) async {
+    final location = _location;
     final nextMode = await showDialog<int>(
       context: context,
       animationStyle: OrbitMotion.animationStyleOf(context),
       builder: (_) => ChmodDialog(entry: entry),
     );
+    if (!mounted || _location != location) return;
     if (nextMode != null) {
       try {
         await widget.controller.sftpChmod(entry.path, nextMode);
@@ -166,35 +206,15 @@ class _SftpDrawerState extends State<SftpDrawer> {
   }
 
   Future<void> _promptDelete(List<SftpEntryModel> targets) async {
+    final location = _location;
     if (targets.isEmpty) return;
-    final c = context.orbit;
-    final ok = await showDialog<bool>(
-      context: context,
-      animationStyle: OrbitMotion.animationStyleOf(context),
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认删除远端文件'),
-        content: Text(
-          targets.length == 1
-              ? '确认永久删除 "${targets.first.name}"？（目录将递归删除内部文件）'
-              : '确认永久删除选中的 ${targets.length} 项？',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(widget.controller.strings.t('common.cancel')),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: c.seal,
-              foregroundColor: Colors.white,
-            ),
-            child: Text(widget.controller.strings.t('common.delete')),
-          ),
-        ],
-      ),
+    final ok = await confirmSftpDeleteDialog(
+      context,
+      targets: targets,
+      confirmLabel: widget.controller.strings.t('common.delete'),
     );
-    if (ok == true) {
+    if (!mounted || _location != location) return;
+    if (ok) {
       try {
         await widget.controller.sftpDelete(targets.map((e) => e.path).toList());
         if (mounted) {
@@ -348,49 +368,90 @@ class _SftpDrawerState extends State<SftpDrawer> {
     final pos = details.globalPosition;
     final menuSessionId = controller.activeSftpSessionId;
     final menuPath = controller.sftpPath;
-    final action = await showMenu<String>(
+    final action = await showOrbitContextMenu<String>(
       context: context,
-      popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
-      position: RelativeRect.fromLTRB(pos.dx, pos.dy, pos.dx + 1, pos.dy + 1),
+      position: pos,
+      minWidth: 218,
       items: [
         if (targets.length == 1 && entry.isDirLike)
-          PopupMenuItem(value: 'openDirectory', child: Text(s.t('sftp.openDirectory'))),
-        if (targets.length == 1 && !entry.isDirLike) ...[
-          PopupMenuItem(value: 'preview', child: Text(s.t('sftp.preview'))),
-          if (entry.size > 64 * 1024)
-            PopupMenuItem(value: 'tail', child: Text(s.t('sftp.tailLog'))),
-          if (isDesktopPlatform)
-            PopupMenuItem(value: 'editExternal', child: Text(s.t('sftp.editExternal'))),
-          const PopupMenuDivider(),
-        ],
-        PopupMenuItem(
-          value: 'download',
-          child: Text(
-            targets.length > 1
-                ? '${s.t('sftp.download')} (${targets.length})'
-                : s.t('sftp.download'),
+          OrbitPopupMenuItem(
+            value: 'openDirectory',
+            icon: LucideIcons.folderOpen,
+            label: s.t('sftp.openDirectory'),
+            accent: true,
           ),
+        if (targets.length == 1 && !entry.isDirLike) ...[
+          OrbitPopupMenuItem(
+            value: 'preview',
+            icon: LucideIcons.fileCode2,
+            label: s.t('sftp.preview'),
+            accent: true,
+          ),
+          if (entry.size > 64 * 1024)
+            OrbitPopupMenuItem(
+              value: 'tail',
+              icon: LucideIcons.scrollText,
+              label: s.t('sftp.tailLog'),
+            ),
+          if (isDesktopPlatform)
+            OrbitPopupMenuItem(
+              value: 'editExternal',
+              icon: LucideIcons.externalLink,
+              label: s.t('sftp.editExternal'),
+            ),
+          const OrbitPopupMenuDivider(),
+        ],
+        OrbitPopupMenuItem(
+          value: 'download',
+          icon: LucideIcons.download,
+          label: s.t('sftp.download'),
+          badge: targets.length > 1 ? '${targets.length}' : null,
         ),
         if (targets.length == 1) ...[
-          PopupMenuItem(value: 'rename', child: Text(s.t('sftp.rename'))),
-          PopupMenuItem(value: 'chmod', child: Text(s.t('sftp.chmod'))),
-          PopupMenuItem(value: 'symlink', child: Text(s.t('sftp.newSymlink'))),
-        ],
-        const PopupMenuDivider(),
-        if (widget.controller.focusedPane != null) ...[
-          PopupMenuItem(value: 'insert', child: Text(s.t('sftp.insertPath'))),
-          if (targets.length == 1 && entry.isDirLike)
-            PopupMenuItem(value: 'cdHere', child: Text(s.t('sftp.cdTermHere'))),
-        ],
-        PopupMenuItem(value: 'copyPath', child: Text(s.t('sftp.copyPath'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'delete',
-          child: Text(
-            targets.length > 1
-                ? '${s.t('sftp.delete')} (${targets.length})'
-                : s.t('sftp.delete'),
+          OrbitPopupMenuItem(
+            value: 'rename',
+            icon: LucideIcons.pencil,
+            label: s.t('sftp.rename'),
+            shortcut: 'F2',
           ),
+          OrbitPopupMenuItem(
+            value: 'chmod',
+            icon: LucideIcons.shield,
+            label: s.t('sftp.chmod'),
+          ),
+          OrbitPopupMenuItem(
+            value: 'symlink',
+            icon: LucideIcons.link2,
+            label: s.t('sftp.newSymlink'),
+          ),
+        ],
+        const OrbitPopupMenuDivider(),
+        if (widget.controller.focusedPane != null) ...[
+          OrbitPopupMenuItem(
+            value: 'insert',
+            icon: LucideIcons.terminal,
+            label: s.t('sftp.insertPath'),
+          ),
+          if (targets.length == 1 && entry.isDirLike)
+            OrbitPopupMenuItem(
+              value: 'cdHere',
+              icon: LucideIcons.cornerDownRight,
+              label: s.t('sftp.cdTermHere'),
+            ),
+        ],
+        OrbitPopupMenuItem(
+          value: 'copyPath',
+          icon: LucideIcons.copy,
+          label: s.t('sftp.copyPath'),
+        ),
+        const OrbitPopupMenuDivider(),
+        OrbitPopupMenuItem(
+          value: 'delete',
+          icon: LucideIcons.trash2,
+          label: s.t('sftp.delete'),
+          badge: targets.length > 1 ? '${targets.length}' : null,
+          shortcut: 'Del',
+          danger: true,
         ),
       ],
     );
@@ -543,21 +604,35 @@ class _SftpDrawerState extends State<SftpDrawer> {
                           if (host != null) ctrl.openStandaloneSftp(host);
                         }
                       },
-                      itemBuilder: (_) => [
-                        for (final p
-                            in ctrl.allSshPanes.where((p) => p.state == 'running'))
-                          PopupMenuItem(
-                            value: 'ssh:${p.sessionId}',
-                            child: Text('复用终端：${p.title}'),
-                          ),
-                        if (ctrl.allSshPanes.isNotEmpty && ctrl.hosts.isNotEmpty)
-                          const PopupMenuDivider(),
-                        for (final h in ctrl.hosts)
-                          PopupMenuItem(
-                            value: 'host:${h.id}',
-                            child: Text('独立连接：${h.name}'),
-                          ),
-                      ],
+                      constraints: const BoxConstraints(minWidth: 210, maxWidth: 280),
+                      itemBuilder: (_) {
+                        final runningPanes =
+                            ctrl.allSshPanes.where((p) => p.state == 'running').toList();
+                        return [
+                          if (runningPanes.isNotEmpty) ...[
+                            const OrbitPopupMenuHeader('复用运行中终端'),
+                            for (final p in runningPanes)
+                              OrbitPopupMenuItem(
+                                value: 'ssh:${p.sessionId}',
+                                icon: LucideIcons.terminal,
+                                label: p.title,
+                                selected: ctrl.activeSftpSshSessionId == p.sessionId,
+                              ),
+                          ],
+                          if (runningPanes.isNotEmpty && ctrl.hosts.isNotEmpty)
+                            const OrbitPopupMenuDivider(),
+                          if (ctrl.hosts.isNotEmpty) ...[
+                            const OrbitPopupMenuHeader('独立连接主机'),
+                            for (final h in ctrl.hosts)
+                              OrbitPopupMenuItem(
+                                value: 'host:${h.id}',
+                                icon: LucideIcons.server,
+                                label: h.name,
+                                selected: ctrl.sftpTargetTitle == '${h.name} (SFTP)',
+                              ),
+                          ],
+                        ];
+                      },
                     ),
                     OrbitIconAction(
                       icon: LucideIcons.x,
@@ -602,19 +677,41 @@ class _SftpDrawerState extends State<SftpDrawer> {
                           const SizedBox(width: 4),
                           Expanded(
                             child: _editingPath
-                                ? OrbitFocusRing(
-                                    child: TextField(
-                                      controller: _pathCtrl,
-                                      autofocus: true,
-                                      style: TextStyle(
-                                        color: c.textPrimary,
-                                        fontSize: 12,
-                                        fontFamily: 'JetBrains Mono',
-                                      ),
-                                      onSubmitted: (v) {
-                                        setState(() => _editingPath = false);
-                                        ctrl.refreshSftp(path: v);
+                                ? SizedBox(
+                                    height: 30,
+                                    child: Focus(
+                                      canRequestFocus: false,
+                                      onKeyEvent: (_, ev) {
+                                        if (ev is KeyDownEvent &&
+                                            ev.logicalKey == LogicalKeyboardKey.escape) {
+                                          setState(() => _editingPath = false);
+                                          return KeyEventResult.handled;
+                                        }
+                                        return KeyEventResult.ignored;
                                       },
+                                      child: OrbitFocusRing(
+                                        child: TextField(
+                                          controller: _pathCtrl,
+                                          autofocus: true,
+                                          textAlignVertical: TextAlignVertical.center,
+                                          style: TextStyle(
+                                            color: c.textPrimary,
+                                            fontSize: 12,
+                                            fontFamily: 'JetBrains Mono',
+                                          ),
+                                          decoration: const InputDecoration(
+                                            prefixIcon: Icon(LucideIcons.folder, size: 13),
+                                            prefixIconConstraints:
+                                                BoxConstraints(minWidth: 28, minHeight: 30),
+                                            contentPadding:
+                                                EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+                                          ),
+                                          onSubmitted: (v) {
+                                            setState(() => _editingPath = false);
+                                            ctrl.refreshSftp(path: v);
+                                          },
+                                        ),
+                                      ),
                                     ),
                                   )
                                 : _DrawerPathBar(
@@ -640,26 +737,29 @@ class _SftpDrawerState extends State<SftpDrawer> {
                                 ctrl.refreshSftp(path: val);
                               }
                             },
+                            constraints: const BoxConstraints(minWidth: 210, maxWidth: 300),
                             itemBuilder: (_) => [
-                              PopupMenuItem(
+                              OrbitPopupMenuItem(
                                 value: '__toggle__',
-                                child: Text(
-                                  isBookmarked
-                                      ? s.t('sftp.bookmarkRemove')
-                                      : s.t('sftp.bookmarkAdd'),
-                                ),
+                                icon: isBookmarked
+                                    ? LucideIcons.bookmarkMinus
+                                    : LucideIcons.bookmarkPlus,
+                                label: isBookmarked
+                                    ? s.t('sftp.bookmarkRemove')
+                                    : s.t('sftp.bookmarkAdd'),
+                                accent: true,
                               ),
-                              if (bookmarks.isNotEmpty) const PopupMenuDivider(),
+                              if (bookmarks.isNotEmpty) ...[
+                                const OrbitPopupMenuDivider(),
+                                const OrbitPopupMenuHeader('常用目录书签'),
+                              ],
                               for (final bp in bookmarks)
-                                PopupMenuItem(
+                                OrbitPopupMenuItem(
                                   value: bp,
-                                  child: Text(
-                                    bp,
-                                    style: const TextStyle(
-                                      fontFamily: 'JetBrains Mono',
-                                      fontSize: 12,
-                                    ),
-                                  ),
+                                  icon: LucideIcons.folder,
+                                  label: bp,
+                                  mono: true,
+                                  selected: bp == ctrl.sftpPath,
                                 ),
                             ],
                           ),
@@ -715,43 +815,72 @@ class _SftpDrawerState extends State<SftpDrawer> {
                               color: c.textSecondary,
                             ),
                             onSelected: ctrl.setSftpSort,
+                            constraints: const BoxConstraints(minWidth: 168, maxWidth: 220),
                             itemBuilder: (_) => [
-                              PopupMenuItem(
+                              const OrbitPopupMenuHeader('排序方式'),
+                              OrbitPopupMenuItem(
                                 value: 'name',
-                                child: Text(
-                                  '${s.t('filesPage.colName')}${ctrl.sftpSortBy == "name" ? (ctrl.sftpSortAsc ? " ↑" : " ↓") : ""}',
-                                ),
+                                icon: LucideIcons.arrowDownAZ,
+                                label: s.t('filesPage.colName'),
+                                selected: ctrl.sftpSortBy == 'name',
+                                badge: ctrl.sftpSortBy == 'name'
+                                    ? (ctrl.sftpSortAsc ? '↑' : '↓')
+                                    : null,
                               ),
-                              PopupMenuItem(
+                              OrbitPopupMenuItem(
                                 value: 'size',
-                                child: Text(
-                                  '${s.t('filesPage.colSize')}${ctrl.sftpSortBy == "size" ? (ctrl.sftpSortAsc ? " ↑" : " ↓") : ""}',
-                                ),
+                                icon: LucideIcons.hardDrive,
+                                label: s.t('filesPage.colSize'),
+                                selected: ctrl.sftpSortBy == 'size',
+                                badge: ctrl.sftpSortBy == 'size'
+                                    ? (ctrl.sftpSortAsc ? '↑' : '↓')
+                                    : null,
                               ),
-                              PopupMenuItem(
+                              OrbitPopupMenuItem(
                                 value: 'mtime',
-                                child: Text(
-                                  '${s.t('filesPage.colModified')}${ctrl.sftpSortBy == "mtime" ? (ctrl.sftpSortAsc ? " ↑" : " ↓") : ""}',
-                                ),
+                                icon: LucideIcons.clock,
+                                label: s.t('filesPage.colModified'),
+                                selected: ctrl.sftpSortBy == 'mtime',
+                                badge: ctrl.sftpSortBy == 'mtime'
+                                    ? (ctrl.sftpSortAsc ? '↑' : '↓')
+                                    : null,
                               ),
                             ],
                           ),
                           const SizedBox(width: 4),
                           Expanded(
                             child: SizedBox(
-                              height: 28,
+                              height: 30,
                               child: OrbitFocusRing(
                                 child: TextField(
+                                  controller: _filterCtrl,
                                   onChanged: ctrl.setSftpFilter,
+                                  textAlignVertical: TextAlignVertical.center,
                                   style: TextStyle(
                                     color: c.textPrimary,
                                     fontSize: 11.5,
                                   ),
                                   decoration: InputDecoration(
                                     hintText: s.t('sftp.filterHint'),
+                                    prefixIcon: const Icon(LucideIcons.search, size: 13),
+                                    prefixIconConstraints:
+                                        const BoxConstraints(minWidth: 28, minHeight: 30),
+                                    suffixIcon: ctrl.sftpFilter.isNotEmpty
+                                        ? Center(
+                                            widthFactor: 1.0,
+                                            child: OrbitClearButton(
+                                              onTap: () {
+                                                _filterCtrl.clear();
+                                                ctrl.setSftpFilter('');
+                                              },
+                                            ),
+                                          )
+                                        : null,
+                                    suffixIconConstraints:
+                                        const BoxConstraints(minWidth: 26, minHeight: 30),
                                     contentPadding: const EdgeInsets.symmetric(
                                       horizontal: 8,
-                                      vertical: 4,
+                                      vertical: 0,
                                     ),
                                   ),
                                 ),
@@ -1087,10 +1216,10 @@ class _TransferQueueBar extends StatelessWidget {
   Widget _buildQueue(BuildContext context) {
     final c = context.orbit;
     final s = controller.strings;
-    final list = controller.transfers.values.toList().reversed.toList();
+    final count = controller.transfers.length;
     final activeCount = controller.activeTransferCount;
     final totalSpeed = controller.aggregateTransferSpeedBps;
-    final hasFailed = list.any((t) => t.status == 'failed');
+    final hasFailed = controller.hasFailedTransfers;
 
     return Container(
       decoration: BoxDecoration(
@@ -1110,7 +1239,7 @@ class _TransferQueueBar extends StatelessWidget {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '${s.t('sftp.transfers')} (${list.length}'
+                      '${s.t('sftp.transfers')} ($count'
                       '${activeCount > 0 ? " · $activeCount" : ""}'
                       '${totalSpeed > 0 ? " · ${formatSpeed(totalSpeed)}" : ""})',
                       overflow: TextOverflow.ellipsis,
@@ -1133,7 +1262,7 @@ class _TransferQueueBar extends StatelessWidget {
                         style: TextStyle(color: c.accentPrimary, fontSize: 11),
                       ),
                     ),
-                  if (list.any((t) => !t.isActive))
+                  if (count > activeCount)
                     TextButton(
                       onPressed: controller.clearFinishedTransfers,
                       style: TextButton.styleFrom(
@@ -1164,14 +1293,14 @@ class _TransferQueueBar extends StatelessWidget {
               duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
               curve: OrbitMotion.out,
               alignment: Alignment.topCenter,
-              child: controller.transferQueueOpen && list.isNotEmpty
+              child: controller.transferQueueOpen && count > 0
                   ? ConstrainedBox(
                       constraints: const BoxConstraints(maxHeight: 185),
                       child: ListView.builder(
                         shrinkWrap: true,
-                        itemCount: list.length,
+                        itemCount: count,
                         itemBuilder: (context, idx) {
-                          final item = list[idx];
+                          final item = controller.transferNewestFirst(idx);
                           final etaText = formatEta(item.etaSecs);
                           final statusText = switch (item.status) {
                             'queued' => s.t('sftp.status.queued'),

@@ -127,7 +127,6 @@ class PasswordPromptDialog extends StatefulWidget {
 
 class _PasswordPromptDialogState extends State<PasswordPromptDialog> {
   final _ctrl = TextEditingController();
-  bool _obscure = true;
 
   @override
   void dispose() {
@@ -137,46 +136,30 @@ class _PasswordPromptDialogState extends State<PasswordPromptDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.orbit;
-    return AlertDialog(
-      title: Text('输入密码 · ${widget.title}'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 380),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.subtitle,
-              style: TextStyle(color: c.textSecondary, fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            OrbitFocusRing(
-              child: TextField(
-                controller: _ctrl,
-                obscureText: _obscure,
-                autofocus: true,
-                onSubmitted: (v) => widget.onSubmit(v),
-                decoration: InputDecoration(
-                  hintText: 'SSH 登录密码',
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscure ? LucideIcons.eye : LucideIcons.eyeOff,
-                      size: 15,
-                    ),
-                    onPressed: () => setState(() => _obscure = !_obscure),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
+    return OrbitDialogShell(
+      icon: LucideIcons.keyRound,
+      title: '输入密码 · ${widget.title}',
+      subtitle: widget.subtitle,
+      subtitleMono: true,
+      maxWidth: 420,
+      footerHint: 'Enter 连接 · Esc 取消',
+      onClose: widget.onCancel,
+      body: OrbitDialogField(
+        label: 'SSH 登录密码',
+        controller: _ctrl,
+        hint: '输入当前会话的登录密码',
+        prefixIcon: LucideIcons.lock,
+        obscure: true,
+        autofocus: true,
+        required: true,
+        onSubmitted: (v) => widget.onSubmit(v),
       ),
       actions: [
-        TextButton(onPressed: widget.onCancel, child: const Text('取消')),
-        ElevatedButton(
+        OutlinedButton(onPressed: widget.onCancel, child: const Text('取消')),
+        ElevatedButton.icon(
           onPressed: () => widget.onSubmit(_ctrl.text),
-          child: const Text('连接'),
+          icon: const Icon(LucideIcons.logIn, size: 14),
+          label: const Text('连接'),
         ),
       ],
     );
@@ -1829,6 +1812,14 @@ class ChmodDialog extends StatefulWidget {
 class _ChmodDialogState extends State<ChmodDialog> {
   late int _mode;
   late final TextEditingController _octalCtrl;
+  String? _octalError;
+
+  static const _presets = <(String label, int mode)>[
+    ('0644 文件默认', 0x1A4), // 0644
+    ('0755 可执行/目录', 0x1ED), // 0755
+    ('0600 仅所有者', 0x180), // 0600
+    ('0700 私有目录', 0x1C0), // 0700
+  ];
 
   @override
   void initState() {
@@ -1845,59 +1836,174 @@ class _ChmodDialogState extends State<ChmodDialog> {
 
   String _formatOctal(int m) => m.toRadixString(8).padLeft(4, '0');
 
-  void _toggleBit(int shift) {
+  String _formatSymbolic(int m) {
+    final buf = StringBuffer();
+    for (final shift in const [6, 3, 0]) {
+      final bits = (m >> shift) & 7;
+      buf
+        ..write((bits & 4) != 0 ? 'r' : '-')
+        ..write((bits & 2) != 0 ? 'w' : '-')
+        ..write((bits & 1) != 0 ? 'x' : '-');
+    }
+    return buf.toString();
+  }
+
+  void _setMode(int next) {
     setState(() {
-      _mode ^= (1 << shift);
+      _mode = next & 0xFFF;
+      _octalError = null;
       _octalCtrl.text = _formatOctal(_mode);
     });
   }
 
+  void _toggleBit(int shift) => _setMode(_mode ^ (1 << shift));
+
   void _onOctalChanged(String raw) {
-    final parsed = int.tryParse(raw.trim(), radix: 8);
-    if (parsed != null && parsed >= 0 && parsed <= 0xFFF) {
-      setState(() => _mode = parsed);
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _octalError = '请输入 3–4 位八进制权限值（如 0755）');
+      return;
     }
+    final parsed = int.tryParse(trimmed, radix: 8);
+    if (parsed == null || parsed < 0 || parsed > 0xFFF) {
+      setState(() => _octalError = '仅支持 0000 – 7777 范围内的八进制数字');
+      return;
+    }
+    setState(() {
+      _mode = parsed;
+      _octalError = null;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    return AlertDialog(
-      title: Text('修改权限 · ${widget.entry.name}'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 380),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _PermRow('所有者 (Owner)', _mode, 8, 7, 6, _toggleBit),
-            _PermRow('用户组 (Group)', _mode, 5, 4, 3, _toggleBit),
-            _PermRow('其他人 (Other)', _mode, 2, 1, 0, _toggleBit),
-            const SizedBox(height: 12),
-            OrbitFocusRing(
-              child: TextField(
-                controller: _octalCtrl,
-                onChanged: _onOctalChanged,
-                style: TextStyle(
-                  fontFamily: 'JetBrains Mono',
-                  color: c.textPrimary,
-                ),
-                decoration: const InputDecoration(
-                  labelText: '八进制权限 (例如 0755 / 0644)',
-                ),
-              ),
-            ),
-          ],
+    final octalText = _formatOctal(_mode);
+    final symText = _formatSymbolic(_mode);
+
+    return OrbitDialogShell(
+      icon: LucideIcons.shield,
+      title: '修改远端权限',
+      subtitle: widget.entry.path,
+      subtitleMono: true,
+      maxWidth: 468,
+      footerHint: 'chmod $octalText',
+      onClose: () => Navigator.of(context).pop(),
+      headerBadge: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+        decoration: BoxDecoration(
+          color: c.accentSecondarySoft,
+          borderRadius: BorderRadius.circular(5),
+          border: Border.all(color: c.accentSecondary.withValues(alpha: 0.4)),
+        ),
+        child: Text(
+          '$symText · $octalText',
+          style: TextStyle(
+            color: c.accentSecondary,
+            fontSize: 11,
+            fontFamily: 'JetBrains Mono',
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: c.appBg,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.borderSubtle),
+            ),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        flex: 4,
+                        child: Text(
+                          '权限对象',
+                          style: TextStyle(
+                            color: c.textMuted,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      for (final col in const ['读 (4)', '写 (2)', '执行 (1)'])
+                        Expanded(
+                          flex: 2,
+                          child: Center(
+                            child: Text(
+                              col,
+                              style: TextStyle(
+                                color: c.textMuted,
+                                fontSize: 11,
+                                fontFamily: 'JetBrains Mono',
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: c.borderSubtle),
+                const SizedBox(height: 6),
+                _PermRow('所有者', 'Owner', _mode, 8, 7, 6, _toggleBit),
+                const SizedBox(height: 6),
+                _PermRow('用户组', 'Group', _mode, 5, 4, 3, _toggleBit),
+                const SizedBox(height: 6),
+                _PermRow('其他人', 'Other', _mode, 2, 1, 0, _toggleBit),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final preset in _presets)
+                _QuickPickChip(
+                  label: preset.$1,
+                  selected: _mode == preset.$2,
+                  onTap: () => _setMode(preset.$2),
+                ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          OrbitDialogField(
+            label: '八进制权限值',
+            controller: _octalCtrl,
+            hint: '例如 0755 或 0644',
+            prefixIcon: LucideIcons.hash,
+            mono: true,
+            allowClear: false,
+            errorText: _octalError,
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(RegExp(r'[0-7]')),
+              LengthLimitingTextInputFormatter(4),
+            ],
+            onChanged: _onOctalChanged,
+            onSubmitted: (_) {
+              if (_octalError == null) Navigator.of(context).pop(_mode);
+            },
+          ),
+        ],
+      ),
       actions: [
-        TextButton(
+        OutlinedButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        ElevatedButton(
-          onPressed: () => Navigator.of(context).pop(_mode),
-          child: const Text('应用权限'),
+        ElevatedButton.icon(
+          onPressed: _octalError != null ? null : () => Navigator.of(context).pop(_mode),
+          icon: const Icon(LucideIcons.check, size: 14),
+          label: const Text('应用权限'),
         ),
       ],
     );
@@ -1907,6 +2013,7 @@ class _ChmodDialogState extends State<ChmodDialog> {
 class _PermRow extends StatelessWidget {
   const _PermRow(
     this.label,
+    this.enLabel,
     this.mode,
     this.rBit,
     this.wBit,
@@ -1915,6 +2022,7 @@ class _PermRow extends StatelessWidget {
   );
 
   final String label;
+  final String enLabel;
   final int mode;
   final int rBit;
   final int wBit;
@@ -1924,30 +2032,76 @@ class _PermRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    return Row(
-      children: [
-        SizedBox(
-          width: 118,
-          child: Text(
-            label,
-            style: TextStyle(color: c.textSecondary, fontSize: 12),
+    Widget toggleCell(String code, int bit) {
+      final active = (mode & (1 << bit)) != 0;
+      return Expanded(
+        flex: 2,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3),
+          child: OrbitPressable(
+            pressScale: 0.94,
+            haptic: OrbitHaptic.selection,
+            onTap: () => onToggle(bit),
+            builder: (_, hovered, _) => AnimatedContainer(
+              duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+              curve: OrbitMotion.out,
+              height: 30,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: active
+                    ? c.accentPrimarySoft
+                    : (hovered ? c.surface2 : c.surface1),
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(
+                  color: active
+                      ? c.accentPrimary
+                      : (hovered ? c.accentPrimaryRing : c.borderControl),
+                ),
+              ),
+              child: Text(
+                code,
+                style: TextStyle(
+                  color: active ? c.accentPrimaryHover : c.textMuted,
+                  fontSize: 12,
+                  fontFamily: 'JetBrains Mono',
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ),
           ),
         ),
-        Checkbox(
-          value: (mode & (1 << rBit)) != 0,
-          onChanged: (_) => onToggle(rBit),
+      );
+    }
+
+    return Row(
+      children: [
+        Expanded(
+          flex: 4,
+          child: Row(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  color: c.textPrimary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                enLabel,
+                style: TextStyle(
+                  color: c.textMuted,
+                  fontSize: 10.5,
+                  fontFamily: 'JetBrains Mono',
+                ),
+              ),
+            ],
+          ),
         ),
-        const Text('读', style: TextStyle(fontSize: 12)),
-        Checkbox(
-          value: (mode & (1 << wBit)) != 0,
-          onChanged: (_) => onToggle(wBit),
-        ),
-        const Text('写', style: TextStyle(fontSize: 12)),
-        Checkbox(
-          value: (mode & (1 << xBit)) != 0,
-          onChanged: (_) => onToggle(xBit),
-        ),
-        const Text('执行', style: TextStyle(fontSize: 12)),
+        toggleCell('r', rBit),
+        toggleCell('w', wBit),
+        toggleCell('x', xBit),
       ],
     );
   }
@@ -2024,6 +2178,7 @@ class _FieldLabel extends StatelessWidget {
             inputFormatters: inputFormatters,
             maxLines: obscure ? 1 : maxLines,
             minLines: obscure ? 1 : minLines,
+            textAlignVertical: maxLines == 1 ? TextAlignVertical.center : TextAlignVertical.top,
             style: TextStyle(
               color: c.textPrimary,
               fontSize: 13,

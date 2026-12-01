@@ -8,6 +8,7 @@ import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 import 'workspace_drag.dart';
 
 typedef _TabDropSpot = ({WorkspaceTabState? tab, bool after});
@@ -420,6 +421,11 @@ class _TabChipState extends State<_TabChip> {
     final active =
         controller.page == OrbitPage.workspace &&
         controller.activeTabId == tab.tabId;
+    final connectingPanes = tab.panes.where(
+      (p) => p.state == 'connecting' || p.state == 'authenticating',
+    );
+    final tabConnecting = connectingPanes.isNotEmpty;
+    final tabAuthenticating = connectingPanes.any((p) => p.state == 'authenticating');
     final dotColor = switch (tab.panes.first.state) {
       'running' => c.accentSecondary,
       'error' => c.error,
@@ -509,24 +515,30 @@ class _TabChipState extends State<_TabChip> {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                AnimatedContainer(
-                                  duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                                  curve: OrbitMotion.out,
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: dotColor,
-                                    shape: BoxShape.circle,
-                                    boxShadow: tab.panes.first.state == 'running' && active
-                                        ? [
-                                            BoxShadow(
-                                              color: c.accentSecondary.withValues(alpha: 0.55),
-                                              blurRadius: 6,
-                                            ),
-                                          ]
-                                        : const [],
+                                if (tabConnecting)
+                                  OrbitMini3dIndicator(
+                                    size: 12,
+                                    authenticating: tabAuthenticating,
+                                  )
+                                else
+                                  AnimatedContainer(
+                                    duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+                                    curve: OrbitMotion.out,
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: dotColor,
+                                      shape: BoxShape.circle,
+                                      boxShadow: tab.panes.first.state == 'running' && active
+                                          ? [
+                                              BoxShadow(
+                                                color: c.accentSecondary.withValues(alpha: 0.55),
+                                                blurRadius: 6,
+                                              ),
+                                            ]
+                                          : const [],
+                                    ),
                                   ),
-                                ),
                                 const SizedBox(width: 7),
                                 Flexible(
                                   child: AnimatedDefaultTextStyle(

@@ -45,6 +45,59 @@ Copyright 2021 The Outfit Project Authors (https://github.com/Outfitio/Outfit-Fo
 Cinzel
 Copyright 2020 The Cinzel Project Authors (https://github.com/NDISCOVER/Cinzel)
 
+Atkinson Hyperlegible Next
+Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors (https://github.com/googlefonts/atkinson-hyperlegible-next)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/atkinsonhyperlegiblenext
+
+Bricolage Grotesque
+Copyright 2022 The Bricolage Grotesque Project Authors (https://github.com/ateliertriay/bricolage)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/bricolagegrotesque
+
+Crimson Text
+Copyright 2010 The Crimson Text Project Authors (https://github.com/googlefonts/Crimson)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/crimsontext
+
+Instrument Serif
+Copyright 2022 The Instrument Serif Project Authors (https://github.com/Instrument/instrument-serif)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/instrumentserif
+
+Martian Mono
+Copyright 2021 The Martian Mono Project Authors (https://github.com/evilmartians/mono)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/martianmono
+
+Source Code Pro
+© 2023 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'. All Rights Reserved. Source is a trademark of Adobe in the United States and/or other countries.
+https://github.com/adobe-fonts/source-code-pro/releases/tag/2.042R-u%2F1.062R-i%2F1.026R-vf
+
+Noto Sans SC
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/notosanssc
+
+Noto Serif SC
+Copyright 2012 Google Inc. All Rights Reserved.
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/notoserifsc
+
+ZCOOL XiaoWei
+Copyright 2018 The ZCOOL XiaoWei Project Authors (https://github.com/googlefonts/zcool-xiaowei/)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/zcoolxiaowei
+
+Ma Shan Zheng
+Copyright 2018 The Ma Shan Zheng Project Authors (https://github.com/googlefonts/mashanzheng)
+https://github.com/google/fonts/tree/3be84ecb1cb6f259e6766badc72d86fcb28f5232/ofl/mashanzheng
+
+Sarasa Term SC
+Copyright (c) 2015-2025, Renzhi Li (aka. Belleve Invis, belleve@typeof.net).
+Portions Copyright (c) 2016 The Inter Project Authors.
+Portions Copyright (c) 2014-2021 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Portions Copyright (c) 2012 Google Inc.
+https://github.com/be5invis/Sarasa-Gothic/releases/tag/v1.0.44
+
+The bundled Noto Sans SC, Noto Serif SC, and Sarasa Term SC faces retain the
+GB2312 repertoire, common traditional Chinese characters, and symbols where
+supported by upstream. The ZCOOL XiaoWei and Ma Shan Zheng faces retain common
+simplified Chinese and punctuation for UI text. Existing faces retain their
+original glyph coverage.
+
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
 -----------------------------------------------------------
 

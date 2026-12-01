@@ -9,11 +9,13 @@ import 'package:path_provider/path_provider.dart';
 
 import '../bridge/orbit_bridge.dart';
 import '../l10n/strings.dart';
+import '../models/command_manual.dart';
 import '../models/orbit_models.dart';
+import '../theme/orbit_font_bundle.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
 
-enum OrbitPage { workspace, hosts, sftp, identities, sync, settings }
+enum OrbitPage { workspace, hosts, sftp, handbook, identities, sync, settings }
 
 enum WorkspaceSplitSide {
   left,
@@ -115,6 +117,8 @@ class TerminalPaneState {
     required this.address,
     required this.port,
     required this.username,
+    this.cols = 120,
+    this.rows = 36,
   });
 
   final String paneId;
@@ -133,8 +137,8 @@ class TerminalPaneState {
   String? _resizingSessionId;
   Future<void> _inputTail = Future.value();
   int _pendingInputBytes = 0;
-  int cols = 120;
-  int rows = 36;
+  int cols;
+  int rows;
   bool searchOpen = false;
   int _searchSequence = 0;
   String searchPattern = '';
@@ -206,9 +210,11 @@ class PasswordPromptRequest {
 }
 
 class WorkbenchController extends ChangeNotifier {
-  WorkbenchController(this.bridge);
+  WorkbenchController(this.bridge, {OrbitFontBundle? fontBundle})
+    : _fontBundle = fontBundle;
 
   final OrbitBridge bridge;
+  final OrbitFontBundle? _fontBundle;
   StreamSubscription<Map<String, dynamic>>? _eventSub;
   bool _disposed = false;
 
@@ -221,6 +227,7 @@ class WorkbenchController extends ChangeNotifier {
   bool _updatingVisibilities = false;
   bool sidebarOpen = true;
   OrbitPage page = OrbitPage.workspace;
+  CommandManual? selectedManual;
 
   List<HostModel> hosts = [];
   List<HostGroupModel> groups = [];
@@ -237,19 +244,27 @@ class WorkbenchController extends ChangeNotifier {
 
   final List<WorkspaceTabState> tabs = [];
   String? activeTabId;
+  int _lastTerminalCols = 120;
+  int _lastTerminalRows = 36;
 
   // SFTP drawer state
   bool sftpDrawerOpen = false;
   double sftpDrawerWidth = 420;
-  String? activeSftpSshSessionId;
-  String? activeSftpSessionId;
-  String sftpTargetTitle = '';
-  String sftpPath = '~';
-  String sftpParentPath = '/';
-  List<SftpEntryModel> sftpEntries = [];
-  SftpFsInfoModel? sftpFsInfo;
-  final List<String> sftpBackStack = [];
-  final List<String> sftpForwardStack = [];
+  SftpTabState? _drawerTab;
+  TerminalPaneState? _waitingDrawerPane;
+  String? get activeSftpSshSessionId => _drawerTab?.sshSessionId ?? _waitingDrawerPane?.sessionId;
+  String? get activeSftpSessionId => _drawerTab?.state == 'running' ? _drawerTab?.sftpSessionId : null;
+  String get sftpTargetTitle {
+    final tab = _drawerTab;
+    if (tab == null) return _waitingDrawerPane?.title ?? '';
+    return tab.ownsSshSession ? '${tab.title} (SFTP)' : tab.title;
+  }
+  String get sftpPath => _drawerTab?.currentPath ?? '~';
+  String get sftpParentPath => _drawerTab?.parentPath ?? '/';
+  List<SftpEntryModel> get sftpEntries => _drawerTab?.entries ?? const [];
+  SftpFsInfoModel? get sftpFsInfo => _drawerTab?.fsInfo;
+  List<String> get sftpBackStack => _drawerTab?.backStack ?? const [];
+  List<String> get sftpForwardStack => _drawerTab?.forwardStack ?? const [];
   bool get canSftpGoBack => sftpBackStack.isNotEmpty;
   bool get canSftpGoForward => sftpForwardStack.isNotEmpty;
 
@@ -260,19 +275,27 @@ class WorkbenchController extends ChangeNotifier {
   bool _drawerCachedSortAsc = true;
   bool _drawerCachedShowHidden = false;
 
-  bool sftpLoading = false;
-  String? sftpError;
+  bool get sftpLoading => _drawerTab?.loading ??
+      (_waitingDrawerPane?.state == 'connecting' || _waitingDrawerPane?.state == 'authenticating');
+  String? get sftpError => _drawerTab?.error ??
+      (_waitingDrawerPane?.state == 'error' || _waitingDrawerPane?.state == 'exited'
+          ? _waitingDrawerPane?.statusMessage
+          : null);
   String sftpFilter = '';
   String sftpSortBy = 'name'; // 'name' | 'size' | 'mtime'
   bool sftpSortAsc = true;
   bool transferQueueOpen = false;
   final Map<String, SftpTransferModel> _transfers = {};
   late final Map<String, SftpTransferModel> transfers = UnmodifiableMapView(_transfers);
+  final List<String> _transferOrder = [];
+  int _runningSpeedBps = 0;
+  int _failedTransferCount = 0;
+  int _completedDownloadRevision = 0;
+  Timer? _transferNotifyTimer;
   final _transferUpdates = ValueNotifier<int>(0);
   final _activeTransferCount = ValueNotifier<int>(0);
   Listenable get transferUpdates => _transferUpdates;
   ValueListenable<int> get activeTransferCountListenable => _activeTransferCount;
-  final Map<String, String> _standaloneSftpSessions = {}; // sshSessionId -> title
   final Map<String, Timer> _uploadRefreshTimers = {}; // sftpSessionId -> debounce timer
   final Map<String, Completer<SftpTransferModel>> _downloadWaiters = {};
   final List<_ExternalEditWatch> _externalEditWatches = [];
@@ -282,8 +305,6 @@ class WorkbenchController extends ChangeNotifier {
 
   /// Optional override for opening external URLs (used in tests).
   Future<bool> Function(String url)? externalUrlOpener;
-  int _sftpSwitchSeq = 0;
-  int _sftpRefreshSeq = 0;
 
   // Standalone SFTP workbench page multi-tab state
   final List<SftpTabState> sftpTabs = [];
@@ -319,6 +340,10 @@ class WorkbenchController extends ChangeNotifier {
         .where((p) => _transfers[p.transferId]?.sessionId == sessionId)
         .toList(growable: false);
   }
+
+  bool hasTerminalSftpConflict(String sshSessionId) =>
+      _conflictQueue.isNotEmpty &&
+      hasConflictsForSession(_findSftpTabBySshSessionId(sshSessionId)?.sftpSessionId);
 
   bool hasConflictsForSession(String? sessionId) {
     if (sessionId == null || sessionId.isEmpty) return false;
@@ -383,7 +408,7 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   int get activeSessionCount {
-    var count = _standaloneSftpSessions.length;
+    var count = 0;
     for (final tab in tabs) {
       for (final p in tab.panes) {
         if (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating') {
@@ -402,9 +427,18 @@ class WorkbenchController extends ChangeNotifier {
 
   int get activeTransferCount => _activeTransferCount.value;
 
-  int get aggregateTransferSpeedBps => transfers.values
-      .where((t) => t.status == 'running')
-      .fold<int>(0, (sum, t) => sum + t.speedBps);
+  int get aggregateTransferSpeedBps => _runningSpeedBps;
+  bool get hasFailedTransfers => _failedTransferCount > 0;
+  int get completedDownloadRevision => _completedDownloadRevision;
+  SftpTransferModel transferNewestFirst(int index) =>
+      _transfers[_transferOrder[_transferOrder.length - 1 - index]]!;
+
+  void _scheduleTransferUpdate() {
+    _transferNotifyTimer ??= Timer(const Duration(milliseconds: 80), () {
+      _transferNotifyTimer = null;
+      _transferUpdates.value++;
+    });
+  }
 
   List<TerminalPaneState> get allSshPanes => [
         for (final tab in tabs) ...tab.panes,
@@ -474,7 +508,12 @@ class WorkbenchController extends ChangeNotifier {
       encryptionBackend = boot.encryptionBackend;
       agentAvailable = boot.agentAvailable;
       legacyDbDetected = boot.legacyDbDetected;
+      final fontLoad = _fontBundle?.loadTypography(
+        preferences.panelTypography,
+        preferences.terminalTypography,
+      );
       await refreshSyncBootstrap();
+      await fontLoad;
       unawaited(cleanupStaleSftpTempDirs());
       initialized = true;
       _syncVisibilities();
@@ -497,8 +536,22 @@ class WorkbenchController extends ChangeNotifier {
 
   void setPage(OrbitPage next) {
     if (page == next) return;
+    if (next == OrbitPage.handbook) selectedManual = null;
+    if (page == OrbitPage.workspace && next == OrbitPage.sftp && sftpDrawerOpen && _drawerTab != null) {
+      activeSftpTabId = _drawerTab!.tabId;
+    }
     page = next;
+    if (next == OrbitPage.workspace &&
+        sftpDrawerOpen &&
+        (_waitingDrawerPane != null || _drawerTab == null)) {
+      unawaited(_followDrawerPane(focusedPane));
+    }
     _syncVisibilities();
+    notifyListeners();
+  }
+
+  void selectManual(CommandManual? manual) {
+    selectedManual = manual;
     notifyListeners();
   }
 
@@ -631,7 +684,7 @@ class WorkbenchController extends ChangeNotifier {
           }
           final sftpTab = _findSftpTabBySshSessionId(sid);
           if (sftpTab != null) {
-            if (reason == 'auth-failed') {
+            if (reason == 'auth-failed' && sftpTab.ownsSshSession) {
               sftpTab.state = 'error';
               sftpTab.loading = false;
               sftpTab.error = msg.isNotEmpty ? msg : 'SSH 认证失败，请重新输入密码';
@@ -648,6 +701,8 @@ class WorkbenchController extends ChangeNotifier {
               );
               notifyListeners();
             } else if (state == 'error' || state == 'exited') {
+              ++sftpTab.connectSeq;
+              ++sftpTab.listSeq;
               sftpTab.state = state;
               sftpTab.loading = false;
               if (msg.isNotEmpty) {
@@ -667,6 +722,15 @@ class WorkbenchController extends ChangeNotifier {
       case 'sftpProgress':
         final item = SftpTransferModel.fromJson(event);
         final previous = _transfers[item.transferId];
+        if (previous == null) _transferOrder.add(item.transferId);
+        if (previous?.status == 'running') _runningSpeedBps -= previous!.speedBps;
+        if (item.status == 'running') _runningSpeedBps += item.speedBps;
+        if (previous?.status == 'failed') _failedTransferCount--;
+        if (item.status == 'failed') _failedTransferCount++;
+        if (item.direction == 'download' && item.status == 'completed' &&
+            previous?.status != 'completed') {
+          _completedDownloadRevision++;
+        }
         _transfers[item.transferId] = item;
         if (item.status == 'running' && previous?.status != 'running') {
           transferQueueOpen = true;
@@ -674,7 +738,7 @@ class WorkbenchController extends ChangeNotifier {
         if (item.isActive != (previous?.isActive ?? false)) {
           _activeTransferCount.value += item.isActive ? 1 : -1;
         }
-        _transferUpdates.value++;
+        _scheduleTransferUpdate();
 
         if (item.isActive &&
             (previous == null || previous.sessionId != item.sessionId) &&
@@ -802,7 +866,17 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   Future<void> updatePreferences(AppPreferencesModel next) {
+    final previous = preferences;
     preferences = next;
+    if (!identical(previous.panelTypography, next.panelTypography) ||
+        !identical(previous.terminalTypography, next.terminalTypography)) {
+      unawaited(
+        _fontBundle?.loadTypography(
+          next.panelTypography,
+          next.terminalTypography,
+        ),
+      );
+    }
     _preferenceWrites = _preferenceWrites.then((_) async {
       try {
         await bridge.invoke('savePreferences', next.toJson());
@@ -967,6 +1041,8 @@ class WorkbenchController extends ChangeNotifier {
       address: host.address,
       port: host.port,
       username: host.username,
+      cols: _lastTerminalCols,
+      rows: _lastTerminalRows,
     );
 
     final cur = activeTab;
@@ -1003,6 +1079,8 @@ class WorkbenchController extends ChangeNotifier {
       address: address,
       port: port,
       username: username,
+      cols: _lastTerminalCols,
+      rows: _lastTerminalRows,
     );
     final tab = WorkspaceTabState(
       tabId: _nextId('tab'),
@@ -1024,6 +1102,7 @@ class WorkbenchController extends ChangeNotifier {
     pane._inputTail = Future.value();
     pane._pendingInputBytes = 0;
     pane.state = 'connecting';
+    if (pane == focusedPane) unawaited(_followDrawerPane(pane));
     pane.statusMessage = '正在连接 ${pane.address}:${pane.port}...';
     notifyListeners();
     try {
@@ -1045,6 +1124,9 @@ class WorkbenchController extends ChangeNotifier {
         pane.state = 'running';
         pane.statusMessage = '';
       }
+      if (_waitingDrawerPane == pane && pane.state == 'running') {
+        unawaited(_followDrawerPane(pane));
+      }
       unawaited(_syncPaneSize(pane));
       notifyListeners();
       pane._appliedVisibility = null;
@@ -1060,11 +1142,8 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> reconnectPane(TerminalPaneState pane, {String? passwordOverride}) async {
     final oldSid = pane.sessionId;
-    final reattachSftp = sftpDrawerOpen && activeSftpSshSessionId == oldSid;
     _removeTrust(oldSid);
-    if (activeSftpSshSessionId == oldSid) {
-      _clearActiveSftpTarget();
-    }
+    _endTerminalSftp(oldSid);
     unawaited(bridge.invoke('closeSession', {'sessionId': oldSid}).catchError((_) {}));
     pane.searchOpen = false;
     pane.searchPattern = '';
@@ -1074,13 +1153,6 @@ class WorkbenchController extends ChangeNotifier {
     pane.sessionId = _nextId('ssh');
     pane.frameTick.value = 0;
     await _connectPane(pane, passwordOverride: passwordOverride);
-    if (reattachSftp &&
-        _findPaneById(pane.paneId) != null &&
-        pane.state != 'error' &&
-        activeSftpSessionId == null &&
-        !sftpLoading) {
-      await attachSftpToSshSession(pane.sessionId, pane.title);
-    }
   }
 
   void activateTab(String tabId, {String? paneId}) {
@@ -1104,6 +1176,7 @@ class WorkbenchController extends ChangeNotifier {
     if (activeTabId == nextTabId && page == nextPage) return;
     activeTabId = nextTabId;
     page = nextPage;
+    unawaited(_followDrawerPane(focusedPane));
     _syncVisibilities();
     notifyListeners();
   }
@@ -1221,6 +1294,7 @@ class WorkbenchController extends ChangeNotifier {
     tab.focusedPaneId = pane.paneId;
     activeTabId = tab.tabId;
     page = OrbitPage.workspace;
+    unawaited(_followDrawerPane(pane));
     _syncVisibilities();
     notifyListeners();
   }
@@ -1233,7 +1307,9 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   void focusPane(WorkspaceTabState tab, String paneId) {
+    if (tab.focusedPaneId == paneId) return;
     tab.focusedPaneId = paneId;
+    if (tab == activeTab) unawaited(_followDrawerPane(tab.focusedPane));
     notifyListeners();
   }
 
@@ -1256,7 +1332,25 @@ class WorkbenchController extends ChangeNotifier {
     showNotice('请从左侧主机栏选择已保存主机进行分屏');
   }
 
+  bool _endTerminalSftp(String sshSessionId) {
+    final clearedDrawer = activeSftpSshSessionId == sshSessionId;
+    if (clearedDrawer) {
+      _drawerTab = null;
+      _waitingDrawerPane = null;
+    }
+    final tab = _findSftpTabBySshSessionId(sshSessionId);
+    if (tab == null || tab.ownsSshSession) return clearedDrawer;
+    ++tab.connectSeq;
+    ++tab.listSeq;
+    tab.state = 'exited';
+    tab.sftpSessionId = null;
+    tab.loading = false;
+    tab.error = '关联的终端会话已关闭';
+    return clearedDrawer;
+  }
+
   Future<void> closePane(WorkspaceTabState tab, TerminalPaneState pane) async {
+    final previousFocus = focusedPane;
     final sid = pane.sessionId;
     _selectionChains.remove(sid);
     _pendingDragSelections.remove(sid);
@@ -1264,17 +1358,7 @@ class WorkbenchController extends ChangeNotifier {
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
     pane.frameTick.dispose();
     _removeTrust(sid);
-    if (activeSftpSshSessionId == sid) {
-      _clearActiveSftpTarget();
-    }
-    for (final ft in sftpTabs) {
-      if (!ft.ownsSshSession && ft.sshSessionId == sid) {
-        ft.state = 'exited';
-        ft.sftpSessionId = null;
-        ft.loading = false;
-        ft.error = '关联的终端会话已关闭';
-      }
-    }
+    final drawerCleared = _endTerminalSftp(sid);
     if (tab.panes.isEmpty) {
       tabs.removeWhere((t) => t.tabId == tab.tabId);
       if (activeTabId == tab.tabId) {
@@ -1282,6 +1366,9 @@ class WorkbenchController extends ChangeNotifier {
       }
     } else {
       tab.focusedPaneId = tab.panes.first.paneId;
+    }
+    if (focusedPane != previousFocus || drawerCleared) {
+      unawaited(_followDrawerPane(focusedPane));
     }
     _syncVisibilities();
     notifyListeners();
@@ -1291,28 +1378,23 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> closeTab(String tabId) async {
     final idx = tabs.indexWhere((t) => t.tabId == tabId);
     if (idx < 0) return;
+    final previousFocus = focusedPane;
     final tab = tabs.removeAt(idx);
     if (activeTabId == tabId) {
       activeTabId = tabs.isNotEmpty ? tabs[(idx - 1).clamp(0, tabs.length - 1)].tabId : null;
     }
     final sessionIds = tab.panes.map((p) => p.sessionId).toList();
+    var drawerCleared = false;
     for (final p in tab.panes) {
       _selectionChains.remove(p.sessionId);
       _pendingDragSelections.remove(p.sessionId);
       _drainingDragSelections.remove(p.sessionId);
       p.frameTick.dispose();
       _removeTrust(p.sessionId);
-      if (activeSftpSshSessionId == p.sessionId) {
-        _clearActiveSftpTarget();
-      }
-      for (final ft in sftpTabs) {
-        if (!ft.ownsSshSession && ft.sshSessionId == p.sessionId) {
-          ft.state = 'exited';
-          ft.sftpSessionId = null;
-          ft.loading = false;
-          ft.error = '关联的终端会话已关闭';
-        }
-      }
+      drawerCleared = _endTerminalSftp(p.sessionId) || drawerCleared;
+    }
+    if (focusedPane != previousFocus || drawerCleared) {
+      unawaited(_followDrawerPane(focusedPane));
     }
     _syncVisibilities();
     notifyListeners();
@@ -1321,7 +1403,12 @@ class WorkbenchController extends ChangeNotifier {
     }
   }
 
-  Future<void> sendInput(String sessionId, String data, {bool clearSelection = false}) {
+  Future<void> sendInput(
+    String sessionId,
+    String data, {
+    bool clearSelection = false,
+    bool scrollToBottom = true,
+  }) {
     final pane = _findPaneBySessionId(sessionId);
     if (data.isEmpty || pane == null || pane.state != 'running' ||
         pane._registeredSessionId != sessionId) {
@@ -1340,6 +1427,7 @@ class WorkbenchController extends ChangeNotifier {
           'sessionId': sessionId,
           'data': data,
           if (clearSelection) 'clearSelection': true,
+          'scrollToBottom': scrollToBottom,
         });
       } catch (error) {
         if (!_disposed && _findPaneBySessionId(sessionId) == pane && pane.state == 'running') {
@@ -1355,6 +1443,10 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> resizePane(TerminalPaneState pane, int cols, int rows) async {
     if (cols < 2 || rows < 1) return;
+    if (cols >= 20 && rows >= 5) {
+      _lastTerminalCols = cols;
+      _lastTerminalRows = rows;
+    }
     if (pane.cols == cols && pane.rows == rows) return;
     pane.cols = cols;
     pane.rows = rows;
@@ -1387,8 +1479,19 @@ class WorkbenchController extends ChangeNotifier {
     }).catchError((_) {});
   }
 
+  Future<void> scrollTerminalToBottom(String sessionId) async {
+    await bridge.invoke('scrollTerminal', {
+      'sessionId': sessionId,
+      'toBottom': true,
+    }).catchError((_) {});
+  }
+
   Future<void> clearTerminal(String sessionId) async {
     await bridge.invoke('clearTerminal', {'sessionId': sessionId}).catchError((_) {});
+  }
+
+  Future<void> resetTerminal(String sessionId) async {
+    await bridge.invoke('resetTerminal', {'sessionId': sessionId}).catchError((_) {});
   }
 
   Future<void> _enqueueSelectionOp(String sessionId, Future<void> Function() action) {
@@ -1583,81 +1686,41 @@ class WorkbenchController extends ChangeNotifier {
   // ---- SFTP Operations ----
 
   Future<void> toggleSftpDrawer({TerminalPaneState? pane}) async {
+    sftpDrawerOpen = pane != null || !sftpDrawerOpen;
     if (pane != null) {
-      final reuseExisting = !sftpDrawerOpen &&
-          activeSftpSshSessionId == pane.sessionId &&
-          activeSftpSessionId != null &&
-          sftpError == null;
-      sftpDrawerOpen = true;
+      final prevPage = page;
+      final prevTabId = activeTabId;
       page = OrbitPage.workspace;
-      notifyListeners();
-      if (!reuseExisting) {
-        await attachSftpToSshSession(pane.sessionId, pane.title);
+      for (final tab in tabs) {
+        if (tab.panes.any((p) => p.paneId == pane.paneId)) {
+          activeTabId = tab.tabId;
+          tab.focusedPaneId = pane.paneId;
+          break;
+        }
       }
-      return;
+      if (page != prevPage || activeTabId != prevTabId) _syncVisibilities();
     }
-    sftpDrawerOpen = !sftpDrawerOpen;
-    notifyListeners();
-    if (sftpDrawerOpen && activeSftpSessionId == null) {
-      final fp = focusedPane;
-      if (fp != null && fp.state == 'running') {
-        await attachSftpToSshSession(fp.sessionId, fp.title);
-      }
+    if (sftpDrawerOpen && (pane ?? focusedPane) != null) {
+      await _followDrawerPane(pane ?? focusedPane);
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> _followDrawerPane(TerminalPaneState? pane) async {
+    if (!sftpDrawerOpen || page != OrbitPage.workspace) return;
+    if (pane != null && pane.state == 'running') {
+      await attachSftpToSshSession(pane.sessionId, pane.title);
+    } else {
+      _drawerTab = null;
+      _waitingDrawerPane = pane;
+      notifyListeners();
     }
   }
 
   void setSftpDrawerWidth(double width) {
     sftpDrawerWidth = width.clamp(320.0, 680.0);
     notifyListeners();
-  }
-
-  void _releaseDrawerPreviousTarget({String? keepSshSessionId}) {
-    final prevSftpId = activeSftpSessionId;
-    final prevSshId = activeSftpSshSessionId;
-    if (prevSshId != null &&
-        prevSshId != keepSshSessionId &&
-        _standaloneSftpSessions.remove(prevSshId) != null) {
-      unawaited(bridge.invoke('closeSession', {'sessionId': prevSshId}).catchError((_) {}));
-      return;
-    }
-    if (prevSftpId != null) {
-      unawaited(bridge.invoke('closeSftp', {'sftpSessionId': prevSftpId}).catchError((_) {}));
-    }
-  }
-
-  int _beginSftpSessionSwitch({required String title, String? sshSessionId}) {
-    final seq = ++_sftpSwitchSeq;
-    ++_sftpRefreshSeq;
-    _releaseDrawerPreviousTarget(keepSshSessionId: sshSessionId);
-    activeSftpSessionId = null;
-    activeSftpSshSessionId = sshSessionId;
-    sftpTargetTitle = title;
-    sftpPath = '~';
-    sftpParentPath = '/';
-    sftpEntries = [];
-    sftpFsInfo = null;
-    sftpBackStack.clear();
-    sftpForwardStack.clear();
-    sftpError = null;
-    sftpLoading = true;
-    return seq;
-  }
-
-  void _clearActiveSftpTarget() {
-    ++_sftpSwitchSeq;
-    ++_sftpRefreshSeq;
-    _releaseDrawerPreviousTarget();
-    activeSftpSshSessionId = null;
-    activeSftpSessionId = null;
-    sftpTargetTitle = '';
-    sftpPath = '~';
-    sftpParentPath = '/';
-    sftpEntries = [];
-    sftpFsInfo = null;
-    sftpBackStack.clear();
-    sftpForwardStack.clear();
-    sftpError = null;
-    sftpLoading = false;
   }
 
   void _scheduleUploadDirRefresh(String sftpSessionId, String remoteFilePath) {
@@ -1668,10 +1731,6 @@ class WorkbenchController extends ChangeNotifier {
       if (_disposed) return;
       final idx = remoteFilePath.lastIndexOf('/');
       final parentDir = idx <= 0 ? '/' : remoteFilePath.substring(0, idx);
-      if (sftpSessionId == activeSftpSessionId &&
-          (sftpPath == parentDir || remoteFilePath.startsWith('$sftpPath/'))) {
-        unawaited(refreshSftp(silent: true));
-      }
       for (final ft in sftpTabs) {
         if (ft.sftpSessionId == sftpSessionId &&
             (ft.currentPath == parentDir || remoteFilePath.startsWith('${ft.currentPath}/'))) {
@@ -1681,38 +1740,35 @@ class WorkbenchController extends ChangeNotifier {
     });
   }
 
-  Future<void> attachSftpToSshSession(
-    String sshSessionId,
-    String title, {
-    int? inheritedSwitchSeq,
-  }) async {
-    final switchSeq = inheritedSwitchSeq ??
-        _beginSftpSessionSwitch(title: title, sshSessionId: sshSessionId);
-    if (switchSeq != _sftpSwitchSeq) return;
-    if (inheritedSwitchSeq != null) {
-      activeSftpSshSessionId = sshSessionId;
-      sftpTargetTitle = title;
-    }
-    notifyListeners();
-    try {
-      final res =
-          await bridge.invoke('openSftp', {'sshSessionId': sshSessionId}) as Map<String, dynamic>;
-      if (switchSeq != _sftpSwitchSeq) return;
-      activeSftpSessionId = res['sftpSessionId'] as String;
-      sftpPath = res['home'] as String? ?? '/';
-      sftpParentPath = '/';
-      await refreshSftp(path: sftpPath);
-    } catch (e) {
-      if (switchSeq != _sftpSwitchSeq) return;
-      activeSftpSessionId = null;
-      sftpError = e.toString().replaceFirst('Exception: ', '');
-      sftpEntries = [];
-      sftpLoading = false;
+  Future<void> attachSftpToSshSession(String sshSessionId, String title) async {
+    _waitingDrawerPane = null;
+    final existing = _findSftpTabBySshSessionId(sshSessionId);
+    if (existing != null) {
+      _drawerTab = existing;
       notifyListeners();
+      if (existing.state == 'error' && existing.sftpSessionId == null) {
+        await reconnectSftpTab(existing.tabId);
+      }
+      return;
     }
+    final pane = _findPaneBySessionId(sshSessionId);
+    final tab = _terminalSftpTab(sshSessionId, title, pane);
+    _drawerTab = tab;
+    notifyListeners();
+    await _attachSftpChannelToTab(tab, ++tab.connectSeq);
   }
 
   Future<void> openStandaloneSftp(HostModel host, {String? passwordOverride}) async {
+    final existing = sftpTabs.where((tab) => tab.ownsSshSession &&
+        tab.host?.id == host.id && (tab.state == 'running' || tab.state == 'connecting')).firstOrNull;
+    if (existing != null) {
+      page = OrbitPage.workspace;
+      sftpDrawerOpen = true;
+      _waitingDrawerPane = null;
+      _drawerTab = existing;
+      notifyListeners();
+      return;
+    }
     if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: 'SFTP · ${host.name}',
@@ -1728,111 +1784,27 @@ class WorkbenchController extends ChangeNotifier {
     }
     page = OrbitPage.workspace;
     sftpDrawerOpen = true;
-    final targetTitle = '${host.name} (SFTP)';
-    final sshId = _nextId('sftp-ssh');
-    final switchSeq = _beginSftpSessionSwitch(title: targetTitle, sshSessionId: sshId);
-    notifyListeners();
-
-    try {
-      await bridge.invoke('openSshSession', {
-        'sessionId': sshId,
-        'hostId': host.id,
-        'password': ?passwordOverride,
-        'mode': 'sftp',
-      });
-      if (switchSeq != _sftpSwitchSeq) {
-        unawaited(bridge.invoke('closeSession', {'sessionId': sshId}).catchError((_) {}));
-        return;
-      }
-      _standaloneSftpSessions[sshId] = targetTitle;
-      await attachSftpToSshSession(sshId, targetTitle, inheritedSwitchSeq: switchSeq);
-    } catch (e) {
-      if (switchSeq != _sftpSwitchSeq) return;
-      activeSftpSshSessionId = null;
-      activeSftpSessionId = null;
-      sftpEntries = [];
-      sftpError = e.toString().replaceFirst('Exception: ', '');
-      sftpLoading = false;
-      notifyListeners();
-    }
+    final tab = _hostSftpTab(host, '~');
+    _waitingDrawerPane = null;
+    _drawerTab = tab;
+    await _connectSftpTab(tab, passwordOverride: passwordOverride);
   }
 
-  Future<void> refreshSftp({
-    String? path,
-    bool recordHistory = true,
-    bool silent = false,
-  }) async {
-    final sftpId = activeSftpSessionId;
-    if (sftpId == null) return;
-    final switchSeq = _sftpSwitchSeq;
-    final reqSeq = ++_sftpRefreshSeq;
-    final previousPath = sftpPath;
-    final targetPath = path ?? sftpPath;
-    if (!silent) {
-      sftpLoading = true;
-      sftpError = null;
-      notifyListeners();
-    }
-    try {
-      final raw = await bridge.invoke('sftpList', {
-        'sftpSessionId': sftpId,
-        'path': targetPath,
-      }) as Map<String, dynamic>;
-      if (switchSeq != _sftpSwitchSeq ||
-          reqSeq != _sftpRefreshSeq ||
-          activeSftpSessionId != sftpId) {
-        return;
-      }
-      final res = SftpListResultModel.fromJson(raw);
-      if (recordHistory &&
-          previousPath.isNotEmpty &&
-          previousPath != '~' &&
-          res.path != previousPath) {
-        if (sftpBackStack.lastOrNull != previousPath) {
-          sftpBackStack.add(previousPath);
-          if (sftpBackStack.length > 50) sftpBackStack.removeAt(0);
-        }
-        sftpForwardStack.clear();
-      }
-      sftpPath = res.path;
-      sftpParentPath = res.parentPath;
-      sftpEntries = res.entries;
-      sftpFsInfo = res.fsInfo ?? sftpFsInfo;
-      sftpError = null;
-      if (silent) notifyListeners();
-    } catch (e) {
-      if (switchSeq != _sftpSwitchSeq ||
-          reqSeq != _sftpRefreshSeq ||
-          activeSftpSessionId != sftpId) {
-        return;
-      }
-      if (!silent) {
-        sftpError = e.toString().replaceFirst('Exception: ', '');
-      }
-    } finally {
-      if (switchSeq == _sftpSwitchSeq && reqSeq == _sftpRefreshSeq) {
-        sftpLoading = false;
-        notifyListeners();
-      }
+  Future<void> refreshSftp({String? path, bool recordHistory = true, bool silent = false}) async {
+    final tab = _drawerTab;
+    if (tab != null) {
+      await refreshSftpTab(tabId: tab.tabId, path: path, recordHistory: recordHistory, silent: silent);
     }
   }
 
   Future<void> sftpGoBack() async {
-    if (sftpBackStack.isEmpty || activeSftpSessionId == null) return;
-    final prev = sftpBackStack.removeLast();
-    if (sftpPath.isNotEmpty && sftpPath != '~') {
-      sftpForwardStack.add(sftpPath);
-    }
-    await refreshSftp(path: prev, recordHistory: false);
+    final tab = _drawerTab;
+    if (tab != null) await sftpTabGoBack(tab.tabId);
   }
 
   Future<void> sftpGoForward() async {
-    if (sftpForwardStack.isEmpty || activeSftpSessionId == null) return;
-    final next = sftpForwardStack.removeLast();
-    if (sftpPath.isNotEmpty && sftpPath != '~') {
-      sftpBackStack.add(sftpPath);
-    }
-    await refreshSftp(path: next, recordHistory: false);
+    final tab = _drawerTab;
+    if (tab != null) await sftpTabGoForward(tab.tabId);
   }
 
   void setSftpFilter(String v) {
@@ -1855,7 +1827,7 @@ class WorkbenchController extends ChangeNotifier {
     if (sftpId == null || name.trim().isEmpty) return;
     final target = sftpPath == '/' ? '/${name.trim()}' : '$sftpPath/${name.trim()}';
     await bridge.invoke('sftpMkdir', {'sftpSessionId': sftpId, 'path': target});
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
   }
 
   Future<SftpEntryModel?> sftpCreateFile(String name) async {
@@ -1870,7 +1842,7 @@ class WorkbenchController extends ChangeNotifier {
       'sftpSessionId': sftpId,
       'path': target,
     }) as Map<String, dynamic>;
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
     return SftpEntryModel.fromJson(raw);
   }
 
@@ -1884,7 +1856,7 @@ class WorkbenchController extends ChangeNotifier {
       'linkPath': linkFull,
       'targetPath': targetPath.trim(),
     });
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
   }
 
   Future<void> sftpRename(String oldPath, String newName) async {
@@ -1898,7 +1870,7 @@ class WorkbenchController extends ChangeNotifier {
       'oldPath': oldPath,
       'newPath': nextPath,
     });
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
   }
 
   Future<void> sftpChmod(String path, int mode) async {
@@ -1909,7 +1881,7 @@ class WorkbenchController extends ChangeNotifier {
       'path': path,
       'mode': mode,
     });
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
   }
 
   Future<void> sftpDelete(List<String> paths) async {
@@ -1922,7 +1894,7 @@ class WorkbenchController extends ChangeNotifier {
         'recursive': true,
       });
     }
-    await refreshSftp();
+    if (activeSftpSessionId == sftpId) await refreshSftp();
   }
 
   Future<void> sftpUploadLocalPaths(List<String> localPaths, {String? targetRemoteDir}) async {
@@ -1996,6 +1968,8 @@ class WorkbenchController extends ChangeNotifier {
 
   void clearFinishedTransfers() {
     _transfers.removeWhere((_, t) => !t.isActive);
+    _transferOrder.removeWhere((id) => !_transfers.containsKey(id));
+    _failedTransferCount = 0;
     _transferUpdates.value++;
   }
 
@@ -2004,7 +1978,6 @@ class WorkbenchController extends ChangeNotifier {
     _transferUpdates.value++;
   }
 
-  Map<String, String> get standaloneSftpSessions => Map.unmodifiable(_standaloneSftpSessions);
 
   // ---- Independent SFTP Workbench Page (Multi-Tab) ----
 
@@ -2054,6 +2027,15 @@ class WorkbenchController extends ChangeNotifier {
       return;
     }
 
+    final tab = _hostSftpTab(host, initialPath);
+    activeSftpTabId = tab.tabId;
+    sftpPageFilter = '';
+    notifyListeners();
+
+    await _connectSftpTab(tab, passwordOverride: passwordOverride);
+  }
+
+  SftpTabState _hostSftpTab(HostModel host, String initialPath) {
     final tab = SftpTabState(
       tabId: _nextId('ftab'),
       title: host.name,
@@ -2067,11 +2049,7 @@ class WorkbenchController extends ChangeNotifier {
       initialPath: initialPath,
     );
     sftpTabs.add(tab);
-    activeSftpTabId = tab.tabId;
-    sftpPageFilter = '';
-    notifyListeners();
-
-    await _connectSftpTab(tab, passwordOverride: passwordOverride);
+    return tab;
   }
 
   Future<void> openQuickSftpTab({
@@ -2111,37 +2089,35 @@ class WorkbenchController extends ChangeNotifier {
     page = OrbitPage.sftp;
     _syncVisibilities();
 
-    final existing = sftpTabs
-        .where((t) => !t.ownsSshSession && t.sshSessionId == pane.sessionId && t.state == 'running')
-        .firstOrNull;
-    if (existing != null) {
-      activeSftpTabId = existing.tabId;
-      sftpPageFilter = '';
-      notifyListeners();
-      return;
-    }
-
-    final host = pane.hostId == null
-        ? null
-        : hosts.where((h) => h.id == pane.hostId).firstOrNull;
-    final tab = SftpTabState(
-      tabId: _nextId('ftab'),
-      title: pane.title,
-      subtitle: '${pane.username}@${pane.address}:${pane.port}',
-      sourceKind: 'terminal',
-      sshSessionId: pane.sessionId,
-      host: host,
-      address: pane.address,
-      port: pane.port,
-      username: pane.username,
-    );
-    sftpTabs.add(tab);
+    final existing = _findSftpTabBySshSessionId(pane.sessionId);
+    final tab = existing ?? _terminalSftpTab(pane.sessionId, pane.title, pane);
     activeSftpTabId = tab.tabId;
     sftpPageFilter = '';
-    final seq = ++tab.connectSeq;
     notifyListeners();
+    if (existing == null) {
+      await _attachSftpChannelToTab(tab, ++tab.connectSeq);
+    } else if (existing.state == 'error') {
+      await reconnectSftpTab(tab.tabId);
+    }
+  }
 
-    await _attachSftpChannelToTab(tab, seq);
+  SftpTabState _terminalSftpTab(String sshSessionId, String title, TerminalPaneState? pane) {
+    final host = pane?.hostId == null
+        ? null
+        : hosts.where((h) => h.id == pane!.hostId).firstOrNull;
+    final tab = SftpTabState(
+      tabId: _nextId('ftab'),
+      title: title,
+      subtitle: pane == null ? title : '${pane.username}@${pane.address}:${pane.port}',
+      sourceKind: 'terminal',
+      sshSessionId: sshSessionId,
+      host: host,
+      address: pane?.address ?? title,
+      port: pane?.port ?? 22,
+      username: pane?.username ?? '',
+    );
+    sftpTabs.add(tab);
+    return tab;
   }
 
   Future<void> _connectSftpTab(SftpTabState tab, {String? passwordOverride}) async {
@@ -2164,6 +2140,7 @@ class WorkbenchController extends ChangeNotifier {
         'password': ?passwordOverride,
         'mode': 'sftp',
       });
+      if (_disposed) return;
       if (_findSftpTabById(tab.tabId) == null ||
           tab.connectSeq != seq ||
           tab.sshSessionId != attemptSshId) {
@@ -2175,6 +2152,7 @@ class WorkbenchController extends ChangeNotifier {
       }
       await _attachSftpChannelToTab(tab, seq);
     } catch (e) {
+      if (_disposed) return;
       if (_findSftpTabById(tab.tabId) == null ||
           tab.connectSeq != seq ||
           tab.sshSessionId != attemptSshId) {
@@ -2191,7 +2169,11 @@ class WorkbenchController extends ChangeNotifier {
     try {
       final res = await bridge.invoke('openSftp', {'sshSessionId': tab.sshSessionId})
           as Map<String, dynamic>;
-      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
+      if (_disposed) return;
+      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) {
+        await bridge.invoke('closeSftp', {'sftpSessionId': res['sftpSessionId']}).catchError((_) {});
+        return;
+      }
       tab.sftpSessionId = res['sftpSessionId'] as String;
       tab.state = 'running';
       final resolvedHome = res['home'] as String? ?? '/';
@@ -2201,7 +2183,7 @@ class WorkbenchController extends ChangeNotifier {
       tab.currentPath = desired;
       await refreshSftpTab(tabId: tab.tabId, path: desired);
     } catch (e) {
-      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
+      if (_disposed || _findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
       tab.state = 'error';
       tab.loading = false;
       tab.error = e.toString().replaceFirst('Exception: ', '');
@@ -2241,6 +2223,7 @@ class WorkbenchController extends ChangeNotifier {
     final idx = sftpTabs.indexWhere((t) => t.tabId == tabId);
     if (idx < 0) return;
     final tab = sftpTabs.removeAt(idx);
+    if (_drawerTab == tab) _drawerTab = null;
     ++tab.connectSeq;
     ++tab.listSeq;
     _removeTrust(tab.sshSessionId);
@@ -2292,7 +2275,7 @@ class WorkbenchController extends ChangeNotifier {
         'sftpSessionId': sftpId,
         'path': targetPath,
       }) as Map<String, dynamic>;
-      if (_findSftpTabById(tab.tabId) == null ||
+      if (_disposed || _findSftpTabById(tab.tabId) == null ||
           tab.connectSeq != connSeq ||
           tab.listSeq != reqSeq ||
           tab.sftpSessionId != sftpId) {
@@ -2319,7 +2302,7 @@ class WorkbenchController extends ChangeNotifier {
       tab.error = null;
       if (silent) notifyListeners();
     } catch (e) {
-      if (_findSftpTabById(tab.tabId) == null ||
+      if (_disposed || _findSftpTabById(tab.tabId) == null ||
           tab.connectSeq != connSeq ||
           tab.listSeq != reqSeq ||
           tab.sftpSessionId != sftpId) {
@@ -2329,7 +2312,7 @@ class WorkbenchController extends ChangeNotifier {
         tab.error = e.toString().replaceFirst('Exception: ', '');
       }
     } finally {
-      if (_findSftpTabById(tab.tabId) != null &&
+      if (!_disposed && _findSftpTabById(tab.tabId) != null &&
           tab.connectSeq == connSeq &&
           tab.listSeq == reqSeq) {
         tab.loading = false;
@@ -2729,6 +2712,7 @@ class WorkbenchController extends ChangeNotifier {
     try {
       final raw = await bridge.invoke('getTerminalWorkingDir', {'sessionId': sshId})
           as Map<String, dynamic>;
+      if (activeSftpSshSessionId != sshId) return;
       final cwd = raw['cwd'] as String?;
       if (cwd != null && cwd.trim().isNotEmpty) {
         await refreshSftp(path: cwd.trim());
@@ -3060,6 +3044,7 @@ class WorkbenchController extends ChangeNotifier {
       unawaited(w.dispose());
     }
     _externalEditWatches.clear();
+    _transferNotifyTimer?.cancel();
     _transferUpdates.dispose();
     _activeTransferCount.dispose();
     for (final tab in tabs) {

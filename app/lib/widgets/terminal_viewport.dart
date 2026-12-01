@@ -80,6 +80,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   final _overlayTick = ValueNotifier<int>(0);
   final _rowPictures = _RowPictures();
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
+  final ValueNotifier<int> _scrollbackOffset = ValueNotifier<int>(0);
 
   // Cached IME geometry to avoid redundant PlatformChannel round-trips on unchanged frames.
   Size? _lastImeSize;
@@ -159,6 +160,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   @override
   void initState() {
     super.initState();
+    PaintingBinding.instance.systemFonts.addListener(_onFontsChanged);
     _configureRendering(_resolveDevicePixelRatio());
     widget.pane.frameTick.addListener(_onFrameTick);
     _focusNode.addListener(_onFocusChanged);
@@ -217,6 +219,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   @override
   void dispose() {
+    PaintingBinding.instance.systemFonts.removeListener(_onFontsChanged);
     _resizeDebounce?.cancel();
     _visibleLinksTimer?.cancel();
     _desktopImeResetTimer?.cancel();
@@ -228,10 +231,15 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _focusNode.dispose();
     _paintTick.dispose();
     _overlayTick.dispose();
+    _scrollbackOffset.dispose();
     _rowPictures.clear();
     _atlas?.dispose();
     _paragraphs?.dispose();
     super.dispose();
+  }
+
+  void _onFontsChanged() {
+    setState(() => _glyphLayout = null);
   }
 
   TerminalGlyphLayout _configureRendering(double dpr) {
@@ -268,6 +276,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _overlayTick.value++;
       _lastGeneration = 0;
       _snapshot = null;
+      _scrollbackOffset.value = 0;
     }
     final previousGeneration = _lastGeneration;
     final prevCursorRow = _snapshot?.cursorRow;
@@ -282,6 +291,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (snap != null) {
       _snapshot = snap;
       _lastGeneration = snap.generation;
+      _scrollbackOffset.value = snap.displayOffset;
       _syncImeCaretRect();
       if (!mounted) return;
       if (_hoveredCell != null && _hoveredLink != null) {
@@ -330,6 +340,16 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   bool get isKeyboardVisible => _isSoftKeyboardVisible;
 
   bool get isAppCursorMode => _snapshot?.appCursor ?? false;
+
+  void focusTerminal() {
+    _keyboardDismissed = false;
+    widget.onRequestFocus();
+    if (!_focusNode.hasFocus) {
+      _focusNode.requestFocus();
+    } else {
+      _openIme();
+    }
+  }
 
   void showKeyboard() {
     _keyboardDismissed = false;
@@ -605,6 +625,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       if (value.composing.isValid && !value.composing.isCollapsed) {
         _imeComposing = true;
         final preview = raw.replaceAll(_imeSentinel, '');
+        if (preview.isNotEmpty && _composingText != preview && (_snapshot?.displayOffset ?? 0) > 0) {
+          unawaited(widget.controller.scrollTerminalToBottom(widget.pane.sessionId));
+        }
         if (_composingText != preview) {
           setState(() => _composingText = preview);
         }
@@ -674,6 +697,9 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
 
       _imeComposing = true;
+      if (preview.isNotEmpty && _composingText != preview && (_snapshot?.displayOffset ?? 0) > 0) {
+        unawaited(widget.controller.scrollTerminalToBottom(widget.pane.sessionId));
+      }
       if (_composingText != preview) {
         setState(() => _composingText = preview);
       }
@@ -722,8 +748,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
       if (widget.pane.state == 'running') {
         final payload = pending.isNotEmpty ? '${_applyVirtualModifiers(pending)}\r' : '\r';
-        unawaited(widget.controller.clearSelection(widget.pane.sessionId));
-        unawaited(widget.controller.sendInput(widget.pane.sessionId, payload));
+        unawaited(widget.controller.sendInput(widget.pane.sessionId, payload, clearSelection: true));
       }
       if (_useSentinelIme && _imeConnection?.attached == true) {
         _imeConnection!.setEditingState(_mobileIdleImeValue);
@@ -1177,7 +1202,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _pendingResize = null;
     if (cols == widget.pane.cols && rows == widget.pane.rows) return;
     _pendingResize = (cols, rows);
-    _resizeDebounce = Timer(const Duration(milliseconds: 80), () {
+    _resizeDebounce = Timer(const Duration(milliseconds: 40), () {
       _pendingResize = null;
       if (!mounted) return;
       unawaited(widget.controller.resizePane(widget.pane, cols, rows));
@@ -1448,13 +1473,88 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                             getHoveredLink: () => _hoveredLink,
                             getVisibleLinks: () => _visibleLinks,
                             isLinkModifierActive: () => _linkModifierPressed,
+                            atlas: _atlas,
+                            paragraphs: _paragraphs,
                             cellWidth: _cellWidth,
                             cellHeight: _cellHeight,
+                            dpr: glyphLayout.spec.devicePixelRatio,
                             focused: _focusNode.hasFocus,
                             cursorColor: cursor,
+                            defaultBg: background,
                             linkColor: linkColor,
                           ),
                         ),
+                      ),
+                    ),
+                    // Floating jump-to-bottom pill when viewing scrollback history.
+                    Positioned(
+                      right: 14,
+                      bottom: 12,
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _scrollbackOffset,
+                        builder: (context, offset, _) {
+                          if (offset <= 0) return const SizedBox.shrink();
+                          return OrbitPressable(
+                            pressScale: 0.96,
+                            haptic: OrbitHaptic.selection,
+                            onTap: () {
+                              unawaited(
+                                widget.controller.scrollTerminalToBottom(widget.pane.sessionId),
+                              );
+                              if (!isMobilePlatform) focusTerminal();
+                            },
+                            builder: (context, hovered, _) => AnimatedContainer(
+                              duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                              curve: OrbitMotion.out,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                              decoration: BoxDecoration(
+                                color: hovered
+                                    ? c.surface2.withValues(alpha: 0.98)
+                                    : c.surface1.withValues(alpha: 0.94),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: hovered ? c.accentPrimary : c.accentPrimaryRing,
+                                ),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Colors.black54,
+                                    blurRadius: 12,
+                                    offset: Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    LucideIcons.arrowDownToLine,
+                                    size: 13,
+                                    color: c.accentPrimary,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    widget.controller.strings.t('terminal.scrollToBottom'),
+                                    style: TextStyle(
+                                      color: c.textPrimary,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    '↑$offset',
+                                    style: TextStyle(
+                                      color: c.accentPrimaryHover,
+                                      fontSize: 10.5,
+                                      fontFamily: 'JetBrains Mono',
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ),
                     // Desktop hover preview pill for sniffed terminal links.
@@ -2062,10 +2162,14 @@ class _TerminalOverlayPainter extends CustomPainter {
     required this.getHoveredLink,
     required this.getVisibleLinks,
     required this.isLinkModifierActive,
+    required this.atlas,
+    required this.paragraphs,
     required this.cellWidth,
     required this.cellHeight,
+    required this.dpr,
     required this.focused,
     required this.cursorColor,
+    required this.defaultBg,
     required this.linkColor,
   }) : super(repaint: repaint);
 
@@ -2073,10 +2177,14 @@ class _TerminalOverlayPainter extends CustomPainter {
   final TerminalLinkMatch? Function() getHoveredLink;
   final List<TerminalLinkMatch> Function() getVisibleLinks;
   final bool Function() isLinkModifierActive;
+  final TerminalGlyphAtlas? atlas;
+  final _TerminalParagraphs? paragraphs;
   final double cellWidth;
   final double cellHeight;
+  final double dpr;
   final bool focused;
   final Color cursorColor;
+  final Color defaultBg;
   final Color linkColor;
 
   @override
@@ -2125,27 +2233,104 @@ class _TerminalOverlayPainter extends CustomPainter {
       }
     }
 
-    // Pass 3: Cursor rendering (solid block/beam/underline when focused, hollow outline when unfocused).
+    // Pass 3: Cursor rendering with wide-char sizing, contrast backing, and inverted block glyph.
     if (snap.cursorVisible &&
         snap.cursorRow >= 0 &&
         snap.cursorRow < rows &&
         snap.cursorCol >= 0 &&
         snap.cursorCol < cols) {
+      final cellIndex = snap.cursorRow * cols + snap.cursorCol;
+      final inBounds = cellIndex >= 0 && cellIndex < snap.cellCount;
+      final cellFlags = inBounds ? snap.flagsAt(cellIndex) : 0;
+      final cellCp = inBounds ? snap.codepointAt(cellIndex) : 0x20;
+      final isWideCell =
+          (cellFlags & ViewportSnapshot.flagWide) != 0 && snap.cursorCol + 1 < cols;
+      final cursorW = isWideCell ? cellWidth * 2.0 : cellWidth;
       final cx = padX + snap.cursorCol * cellWidth;
       final cy = padY + snap.cursorRow * cellHeight;
-      final cursorPaint = Paint()..color = cursorColor.withValues(alpha: focused ? 0.82 : 0.65);
 
       if (!focused || snap.cursorShape == 3) {
-        cursorPaint
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.2;
-        canvas.drawRect(Rect.fromLTWH(cx + 0.5, cy + 0.5, cellWidth - 1, cellHeight - 1), cursorPaint);
+        final rect = Rect.fromLTWH(cx + 0.75, cy + 0.75, cursorW - 1.5, cellHeight - 1.5);
+        canvas.drawRect(rect, Paint()..color = cursorColor.withValues(alpha: 0.10));
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..color = defaultBg.withValues(alpha: 0.70)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 2.8,
+        );
+        canvas.drawRect(
+          rect,
+          Paint()
+            ..color = cursorColor.withValues(alpha: 0.88)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5,
+        );
       } else if (snap.cursorShape == 1) {
-        canvas.drawRect(Rect.fromLTWH(cx, cy + cellHeight - 2.5, cellWidth, 2.5), cursorPaint);
+        canvas.drawRect(
+          Rect.fromLTWH(cx - 0.5, cy + cellHeight - 3.6, cursorW + 1.0, 4.0),
+          Paint()..color = defaultBg.withValues(alpha: 0.72),
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(cx, cy + cellHeight - 2.8, cursorW, 2.6),
+          Paint()..color = cursorColor.withValues(alpha: 0.96),
+        );
       } else if (snap.cursorShape == 2) {
-        canvas.drawRect(Rect.fromLTWH(cx, cy + 1, 2.0, cellHeight - 2), cursorPaint);
+        canvas.drawRect(
+          Rect.fromLTWH(cx - 0.7, cy + 0.5, 3.6, cellHeight - 1.0),
+          Paint()..color = defaultBg.withValues(alpha: 0.72),
+        );
+        canvas.drawRect(
+          Rect.fromLTWH(cx, cy + 1.0, 2.2, cellHeight - 2.0),
+          Paint()..color = cursorColor.withValues(alpha: 0.96),
+        );
       } else {
-        canvas.drawRect(Rect.fromLTWH(cx, cy, cellWidth, cellHeight), cursorPaint);
+        final rect = Rect.fromLTWH(cx, cy, cursorW, cellHeight);
+        canvas.drawRect(
+          rect.inflate(0.5),
+          Paint()
+            ..color = defaultBg.withValues(alpha: 0.65)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.0,
+        );
+        canvas.drawRect(rect, Paint()..color = cursorColor.withValues(alpha: 0.96));
+        if (cellCp > 0x20 && (cellFlags & ViewportSnapshot.flagWideSpacer) == 0) {
+          final contrastFg = cursorColor.computeLuminance() > 0.35
+              ? const Color(0xFF0A0D0C)
+              : const Color(0xFFFBF7ED);
+          final snappedX = (cx * dpr).roundToDouble() / dpr;
+          final snappedY = (cy * dpr).roundToDouble() / dpr;
+          final localAtlas = atlas;
+          if (localAtlas != null) {
+            final sp = localAtlas.resolveCodepoint(cellCp, cellFlags);
+            localAtlas.flushPending();
+            final pageImg = localAtlas.pageImage(sp.pageIndex);
+            if (pageImg != null) {
+              final src = Rect.fromLTRB(sp.srcLeft, sp.srcTop, sp.srcRight, sp.srcBottom);
+              final dst = Rect.fromLTWH(
+                snappedX,
+                snappedY,
+                (sp.srcRight - sp.srcLeft) / dpr,
+                (sp.srcBottom - sp.srcTop) / dpr,
+              );
+              final glyphPaint = Paint()..filterQuality = FilterQuality.none;
+              if (!sp.isColor) {
+                glyphPaint.colorFilter = ColorFilter.mode(contrastFg, BlendMode.modulate);
+              }
+              canvas.drawImageRect(pageImg, src, dst, glyphPaint);
+            }
+          } else {
+            paragraphs?.draw(
+              canvas,
+              cellCp,
+              cellFlags,
+              contrastFg.toARGB32(),
+              snappedX,
+              snappedY,
+              cursorW,
+            );
+          }
+        }
       }
     }
 
@@ -2171,9 +2356,13 @@ class _TerminalOverlayPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _TerminalOverlayPainter oldDelegate) =>
+      oldDelegate.atlas != atlas ||
+      oldDelegate.paragraphs != paragraphs ||
       oldDelegate.cellWidth != cellWidth ||
       oldDelegate.cellHeight != cellHeight ||
+      oldDelegate.dpr != dpr ||
       oldDelegate.focused != focused ||
       oldDelegate.cursorColor != cursorColor ||
+      oldDelegate.defaultBg != defaultBg ||
       oldDelegate.linkColor != linkColor;
 }

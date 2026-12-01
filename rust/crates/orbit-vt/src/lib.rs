@@ -523,11 +523,15 @@ impl HeadlessTerminal {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn scroll(&self, delta_lines: i32) -> u64 {
+    pub fn scroll(&self, delta_lines: i32) -> Option<u64> {
         let mut state = self.inner.lock();
+        let previous = state.term.grid().display_offset();
         state.term.scroll_display(Scroll::Delta(delta_lines));
+        if state.term.grid().display_offset() == previous {
+            return None;
+        }
         state.damage_base = 0;
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     pub fn scroll_to_bottom(&self) -> u64 {
@@ -537,6 +541,23 @@ impl HeadlessTerminal {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub fn prepare_for_input(&self, clear_selection: bool, scroll_to_bottom: bool) -> Option<u64> {
+        let mut state = self.inner.lock();
+        let mut changed = false;
+        if clear_selection && state.selection.take().is_some() {
+            changed = true;
+        }
+        if scroll_to_bottom && state.term.grid().display_offset() > 0 {
+            state.term.scroll_display(Scroll::Bottom);
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        state.damage_base = 0;
+        Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
     pub fn clear(&self) -> u64 {
         let mut state = self.inner.lock();
         let InnerState {
@@ -544,8 +565,30 @@ impl HeadlessTerminal {
             ref mut processor,
             ..
         } = *state;
-        // ED 2 can move the visible screen into history. Erase history afterwards.
-        processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H");
+        // ED 2 can move the visible screen into history. Erase history afterwards and
+        // restore DECTCEM cursor visibility in case an interrupted TUI left it hidden.
+        processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H\x1b[?25h");
+        state.selection = None;
+        state.damage_base = 0;
+        state.invalidate_search();
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Soft-resets terminal modes that interrupted TUI apps can leave wedged
+    /// (hidden cursor, alt screen, mouse reporting, bracketed paste, scrollback offset).
+    pub fn reset_terminal(&self) -> u64 {
+        let mut state = self.inner.lock();
+        let InnerState {
+            ref mut term,
+            ref mut processor,
+            ..
+        } = *state;
+        processor.stop_sync(term);
+        processor.advance(
+            term,
+            b"\x1b[!p\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0 q",
+        );
+        term.scroll_display(Scroll::Bottom);
         state.selection = None;
         state.damage_base = 0;
         state.invalidate_search();
@@ -1879,5 +1922,60 @@ mod tests {
 
         // Dangerous schemes like javascript: are rejected even in OSC 8 hyperlinks.
         assert_eq!(vt.link_at(osc_row + 1, 1), None);
+    }
+
+    #[test]
+    fn prepare_for_input_scrolls_to_bottom_and_avoids_redundant_redraws() {
+        let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("obsidian-gold"), None);
+        for i in 0..24 {
+            vt.advance(format!("line {i:02}\r\n").as_bytes());
+        }
+        let bottom_snap = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(u32::from_le_bytes(bottom_snap[12..16].try_into().unwrap()), 0);
+        // Already at bottom with no selection -> no-op, no generation bump.
+        assert_eq!(vt.prepare_for_input(true, true), None);
+
+        let before = vt.generation();
+        assert_eq!(vt.scroll(-3), None);
+        assert_eq!(vt.generation(), before);
+
+        // Scroll up into scrollback history, then prepare for input -> snaps to bottom.
+        vt.scroll(8);
+        let scrolled_snap = vt.encode_viewport_snapshot(0).unwrap();
+        assert!(u32::from_le_bytes(scrolled_snap[12..16].try_into().unwrap()) > 0);
+
+        assert!(vt.prepare_for_input(true, true).is_some());
+        let snapped = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(u32::from_le_bytes(snapped[12..16].try_into().unwrap()), 0);
+        assert_eq!(vt.prepare_for_input(false, true), None);
+    }
+
+    #[test]
+    fn clear_and_reset_terminal_restore_hidden_cursor_and_stuck_tui_modes() {
+        let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("obsidian-gold"), None);
+        vt.advance(b"hello\x1b[?25l");
+        let hidden = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(hidden[25], 0, "DECTCEM ?25l should hide cursor");
+
+        vt.clear();
+        let after_clear = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(after_clear[25], 1, "clear() should restore cursor visibility");
+
+        // Enter alt screen, hide cursor, enable mouse reporting + bracketed paste.
+        vt.advance(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?2004h");
+        let wedged = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(wedged[25], 0);
+        let wedged_flags = u16::from_le_bytes(wedged[26..28].try_into().unwrap());
+        assert_ne!(wedged_flags & MODE_ALT_SCREEN, 0);
+        assert_ne!(wedged_flags & MODE_MOUSE_REPORT, 0);
+        assert_ne!(wedged_flags & MODE_BRACKETED_PASTE, 0);
+
+        vt.reset_terminal();
+        let restored = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(restored[25], 1, "reset_terminal() should restore cursor visibility");
+        let restored_flags = u16::from_le_bytes(restored[26..28].try_into().unwrap());
+        assert_eq!(restored_flags & MODE_ALT_SCREEN, 0);
+        assert_eq!(restored_flags & MODE_MOUSE_REPORT, 0);
+        assert_eq!(restored_flags & MODE_BRACKETED_PASTE, 0);
     }
 }

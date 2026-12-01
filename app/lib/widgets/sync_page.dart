@@ -583,15 +583,13 @@ class _SyncPageState extends State<SyncPage> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                const _FieldLabel('同步服务器地址'),
-                OrbitFocusRing(
-                  child: TextField(
-                    controller: _serverUrlCtrl,
-                    onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
-                      hintText: 'https://sync.example.com',
-                    ),
-                  ),
+                OrbitDialogField(
+                  label: '同步服务器地址',
+                  controller: _serverUrlCtrl,
+                  hint: 'https://sync.example.com',
+                  prefixIcon: LucideIcons.globe,
+                  mono: true,
+                  onChanged: (_) => setState(() {}),
                 ),
                 AnimatedSize(
                   duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
@@ -664,26 +662,21 @@ class _SyncPageState extends State<SyncPage> {
                         )
                       : const SizedBox.shrink(),
                 ),
-                const SizedBox(height: 10),
-                const _FieldLabel('账号邮箱'),
-                OrbitFocusRing(
-                  child: TextField(
-                    controller: _emailCtrl,
-                    decoration: const InputDecoration(
-                      hintText: 'name@example.com',
-                    ),
-                  ),
+                const SizedBox(height: 12),
+                OrbitDialogField(
+                  label: '账号邮箱',
+                  controller: _emailCtrl,
+                  hint: 'name@example.com',
+                  prefixIcon: LucideIcons.mail,
                 ),
-                const SizedBox(height: 10),
-                _FieldLabel(
-                  _authMode == 'register' ? '登录密码（至少 10 位）' : '登录密码',
-                ),
-                OrbitFocusRing(
-                  child: TextField(
-                    controller: _authPasswordCtrl,
-                    obscureText: true,
-                    onSubmitted: (_) => _submitAuth(),
-                  ),
+                const SizedBox(height: 12),
+                OrbitDialogField(
+                  label: _authMode == 'register' ? '登录密码（至少 10 位）' : '登录密码',
+                  controller: _authPasswordCtrl,
+                  hint: '输入账号密码',
+                  prefixIcon: LucideIcons.lock,
+                  obscure: true,
+                  onSubmitted: (_) => _submitAuth(),
                 ),
                 AnimatedSize(
                   duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
@@ -691,20 +684,13 @@ class _SyncPageState extends State<SyncPage> {
                   alignment: Alignment.topCenter,
                   child: _authMode == 'register'
                       ? Padding(
-                          padding: const EdgeInsets.only(top: 10),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              const _FieldLabel('邀请码（如服务端开启）'),
-                              OrbitFocusRing(
-                                child: TextField(
-                                  controller: _inviteCodeCtrl,
-                                  decoration: const InputDecoration(
-                                    hintText: '可选，8–64 位',
-                                  ),
-                                ),
-                              ),
-                            ],
+                          padding: const EdgeInsets.only(top: 12),
+                          child: OrbitDialogField(
+                            label: '邀请码（如服务端开启）',
+                            controller: _inviteCodeCtrl,
+                            hint: '可选，8–64 位',
+                            prefixIcon: LucideIcons.ticket,
+                            mono: true,
                           ),
                         )
                       : const SizedBox.shrink(),
@@ -865,21 +851,21 @@ class _SyncPageState extends State<SyncPage> {
                       style: TextStyle(color: c.textSecondary, fontSize: 12.5),
                     ),
                     const SizedBox(height: 12),
-                    const _FieldLabel('保管库主密码（至少 8 位）'),
-                    OrbitFocusRing(
-                      child: TextField(
-                        controller: _masterPasswordCtrl,
-                        obscureText: true,
-                      ),
+                    OrbitDialogField(
+                      label: '保管库主密码（至少 8 位）',
+                      controller: _masterPasswordCtrl,
+                      hint: '输入保管库主密码',
+                      prefixIcon: LucideIcons.shield,
+                      obscure: true,
                     ),
-                    const SizedBox(height: 10),
-                    const _FieldLabel('确认保管库主密码'),
-                    OrbitFocusRing(
-                      child: TextField(
-                        controller: _confirmMasterPasswordCtrl,
-                        obscureText: true,
-                        onSubmitted: (_) => _submitCreateVault(),
-                      ),
+                    const SizedBox(height: 12),
+                    OrbitDialogField(
+                      label: '确认保管库主密码',
+                      controller: _confirmMasterPasswordCtrl,
+                      hint: '再次输入主密码',
+                      prefixIcon: LucideIcons.shieldCheck,
+                      obscure: true,
+                      onSubmitted: (_) => _submitCreateVault(),
                     ),
                     const SizedBox(height: 12),
                     SizedBox(
@@ -915,13 +901,13 @@ class _SyncPageState extends State<SyncPage> {
                         ),
                         const SizedBox(height: 12),
                         if (_vaultMode == 'unlock') ...[
-                          _FieldLabel('输入保管库主密码（密钥版本 v${st.keyVersion}）'),
-                          OrbitFocusRing(
-                            child: TextField(
-                              controller: _masterPasswordCtrl,
-                              obscureText: true,
-                              onSubmitted: (_) => _submitUnlockVault(),
-                            ),
+                          OrbitDialogField(
+                            label: '输入保管库主密码（密钥版本 v${st.keyVersion}）',
+                            controller: _masterPasswordCtrl,
+                            hint: '输入保管库主密码',
+                            prefixIcon: LucideIcons.lock,
+                            obscure: true,
+                            onSubmitted: (_) => _submitUnlockVault(),
                           ),
                           const SizedBox(height: 12),
                           SizedBox(
@@ -933,32 +919,30 @@ class _SyncPageState extends State<SyncPage> {
                             ),
                           ),
                         ] else ...[
-                          const _FieldLabel('恢复密钥（SPM1-...）'),
-                          OrbitFocusRing(
-                            child: TextField(
-                              controller: _recoveryKeyCtrl,
-                              decoration: const InputDecoration(
-                                hintText: 'SPM1-XXXX...-XXXXXXXXXXXX',
-                              ),
-                            ),
+                          OrbitDialogField(
+                            label: '恢复密钥（SPM1-...）',
+                            controller: _recoveryKeyCtrl,
+                            hint: 'SPM1-XXXX...-XXXXXXXXXXXX',
+                            prefixIcon: LucideIcons.keyRound,
+                            mono: true,
                           ),
-                          const SizedBox(height: 10),
-                          const _FieldLabel('重置新保管库主密码（可选，至少 8 位）'),
-                          OrbitFocusRing(
-                            child: TextField(
-                              controller: _resetMasterPasswordCtrl,
-                              obscureText: true,
-                              onChanged: (_) => setState(() {}),
-                            ),
+                          const SizedBox(height: 12),
+                          OrbitDialogField(
+                            label: '重置新保管库主密码（可选，至少 8 位）',
+                            controller: _resetMasterPasswordCtrl,
+                            hint: '留空则保持原主密码',
+                            prefixIcon: LucideIcons.shield,
+                            obscure: true,
+                            onChanged: (_) => setState(() {}),
                           ),
                           if (_resetMasterPasswordCtrl.text.isNotEmpty) ...[
-                            const SizedBox(height: 10),
-                            const _FieldLabel('当前账号登录密码（重置主密码需身份校验）'),
-                            OrbitFocusRing(
-                              child: TextField(
-                                controller: _recoverAccountPasswordCtrl,
-                                obscureText: true,
-                              ),
+                            const SizedBox(height: 12),
+                            OrbitDialogField(
+                              label: '当前账号登录密码（重置主密码需身份校验）',
+                              controller: _recoverAccountPasswordCtrl,
+                              hint: '输入账号登录密码',
+                              prefixIcon: LucideIcons.lock,
+                              obscure: true,
                             ),
                           ],
                           const SizedBox(height: 12),
@@ -1066,35 +1050,27 @@ class _SyncPageState extends State<SyncPage> {
                                                   fontSize: 12,
                                                 ),
                                               ),
-                                              const SizedBox(height: 8),
-                                              OrbitFocusRing(
-                                                child: TextField(
-                                                  controller:
-                                                      _rotateAccountPasswordCtrl,
-                                                  obscureText: true,
-                                                  onChanged: (_) =>
-                                                      setState(() {}),
-                                                  decoration:
-                                                      const InputDecoration(
-                                                    hintText:
-                                                        '输入当前账号登录密码（用于服务端身份校验）',
-                                                  ),
-                                                ),
+                                              const SizedBox(height: 10),
+                                              OrbitDialogField(
+                                                label: '当前账号登录密码',
+                                                controller:
+                                                    _rotateAccountPasswordCtrl,
+                                                hint: '用于服务端身份校验',
+                                                prefixIcon: LucideIcons.lock,
+                                                obscure: true,
+                                                onChanged: (_) =>
+                                                    setState(() {}),
                                               ),
-                                              const SizedBox(height: 8),
-                                              OrbitFocusRing(
-                                                child: TextField(
-                                                  controller:
-                                                      _rotateMasterPasswordCtrl,
-                                                  obscureText: true,
-                                                  onChanged: (_) =>
-                                                      setState(() {}),
-                                                  decoration:
-                                                      const InputDecoration(
-                                                    hintText:
-                                                        '输入保管库主密码（至少 8 位，用于加密新密钥）',
-                                                  ),
-                                                ),
+                                              const SizedBox(height: 10),
+                                              OrbitDialogField(
+                                                label: '保管库主密码（至少 8 位）',
+                                                controller:
+                                                    _rotateMasterPasswordCtrl,
+                                                hint: '用于加密新密钥',
+                                                prefixIcon: LucideIcons.shield,
+                                                obscure: true,
+                                                onChanged: (_) =>
+                                                    setState(() {}),
                                               ),
                                               const SizedBox(height: 10),
                                               Row(
@@ -1609,23 +1585,6 @@ class _BannerBox extends StatelessWidget {
           ),
           ?trailing,
         ],
-      ),
-    );
-  }
-}
-
-class _FieldLabel extends StatelessWidget {
-  const _FieldLabel(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 5),
-      child: Text(
-        text,
-        style: TextStyle(color: context.orbit.textSecondary, fontSize: 12),
       ),
     );
   }

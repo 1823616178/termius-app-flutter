@@ -1,0 +1,25 @@
+{
+  "command": "netstat",
+  "summary": "检查主机的监听端口和内核路由表。",
+  "category": "连接与端口",
+  "platform": "Linux · net-tools",
+  "syntax": "netstat [选项]",
+  "options": [
+    { "flag": "-l", "description": "列出监听套接字。" },
+    { "flag": "-t / -u", "description": "分别选择 TCP 或 UDP，也可组合使用。" },
+    { "flag": "-n", "description": "使用数字显示地址和端口。" },
+    { "flag": "-r", "description": "显示内核路由表。" }
+  ],
+  "examples": [
+    {
+      "title": "查看 TCP 和 UDP 服务端口",
+      "code": "netstat -lntu",
+      "explanation": "Proto 区分 TCP 和 UDP，Local Address 给出本地绑定地址和端口。TCP 监听项的 State 为 LISTEN，UDP 项通常没有状态。"
+    },
+    {
+      "title": "查找默认 IPv4 网关",
+      "code": "netstat -rn -4",
+      "explanation": "找到 Destination 为 0.0.0.0 的行。Gateway 是下一跳，Iface 是出口网卡。"
+    }
+  ]
+}

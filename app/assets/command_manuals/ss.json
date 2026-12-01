@@ -1,0 +1,25 @@
+{
+  "command": "ss",
+  "summary": "查看监听端口、已建立的连接及关联进程。",
+  "category": "连接与端口",
+  "platform": "Linux · iproute2",
+  "syntax": "ss [选项] [过滤条件]",
+  "options": [
+    { "flag": "-l", "description": "只列出监听套接字。" },
+    { "flag": "-n", "description": "用数字显示端口号。" },
+    { "flag": "-t / -u", "description": "分别选择 TCP 或 UDP 套接字。" },
+    { "flag": "-p", "description": "显示使用套接字的进程及 PID，结果取决于当前用户权限。" }
+  ],
+  "examples": [
+    {
+      "title": "确认服务监听在哪个地址",
+      "code": "ss -lnt",
+      "explanation": "查看 Local Address:Port。127.0.0.1:8080 表示仅监听本机回环地址，0.0.0.0:8080 表示监听所有本机 IPv4 地址。"
+    },
+    {
+      "title": "查看本机 HTTPS 服务已建立的连接",
+      "code": "ss -nt state established '( sport = :443 )'",
+      "explanation": "按本地端口 443 和 TCP 连接状态筛选。Peer Address:Port 是每条连接对端的地址和端口。"
+    }
+  ]
+}

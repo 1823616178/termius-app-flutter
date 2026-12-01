@@ -130,11 +130,36 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           SizedBox(
-                            width: compact ? 220 : 240,
-                            child: OrbitFocusRing(
-                              child: TextField(
-                                controller: _groupCtrl,
-                                decoration: const InputDecoration(hintText: '新分组名称'),
+                            width: compact ? 220 : 250,
+                            child: ListenableBuilder(
+                              listenable: _groupCtrl,
+                              builder: (_, _) => OrbitFocusRing(
+                                child: TextField(
+                                  controller: _groupCtrl,
+                                  textAlignVertical: TextAlignVertical.center,
+                                  onSubmitted: (_) async {
+                                    if (_groupCtrl.text.trim().isEmpty) return;
+                                    await ctrl.saveGroup(
+                                      name: _groupCtrl.text.trim(),
+                                      color: _selectedColor,
+                                    );
+                                    _groupCtrl.clear();
+                                  },
+                                  decoration: InputDecoration(
+                                    hintText: '新分组名称',
+                                    prefixIcon: const Icon(LucideIcons.folderPlus, size: 14),
+                                    prefixIconConstraints:
+                                        const BoxConstraints(minWidth: 34, minHeight: 34),
+                                    suffixIcon: _groupCtrl.text.isNotEmpty
+                                        ? Center(
+                                            widthFactor: 1.0,
+                                            child: OrbitClearButton(onTap: _groupCtrl.clear),
+                                          )
+                                        : null,
+                                    suffixIconConstraints:
+                                        const BoxConstraints(minWidth: 30, minHeight: 34),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -228,18 +253,30 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
                             ],
                           ),
                           SizedBox(
-                            width: compact ? 220 : 250,
+                            width: compact ? 220 : 256,
                             child: OrbitFocusRing(
                               child: TextField(
                                 controller: _khSearchCtrl,
                                 onChanged: (v) => setState(() => _khFilter = v.trim()),
+                                textAlignVertical: TextAlignVertical.center,
                                 decoration: InputDecoration(
                                   hintText: '搜索主机或指纹...',
-                                  prefixIcon: Icon(
-                                    LucideIcons.search,
-                                    size: 14,
-                                    color: c.textMuted,
-                                  ),
+                                  prefixIcon: const Icon(LucideIcons.search, size: 14),
+                                  prefixIconConstraints:
+                                      const BoxConstraints(minWidth: 34, minHeight: 34),
+                                  suffixIcon: _khFilter.isNotEmpty
+                                      ? Center(
+                                          widthFactor: 1.0,
+                                          child: OrbitClearButton(
+                                            onTap: () {
+                                              _khSearchCtrl.clear();
+                                              setState(() => _khFilter = '');
+                                            },
+                                          ),
+                                        )
+                                      : null,
+                                  suffixIconConstraints:
+                                      const BoxConstraints(minWidth: 30, minHeight: 34),
                                 ),
                               ),
                             ),

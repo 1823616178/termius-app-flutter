@@ -14,6 +14,8 @@ import 'package:graphite_orbit/widgets/terminal_viewport.dart';
 class _InputTestBridge implements OrbitBridge {
   final _events = StreamController<Map<String, dynamic>>.broadcast();
   final List<String> sentInputs = [];
+  final List<Map<String, dynamic>> sentInputPayloads = [];
+  final List<Map<String, dynamic>> scrollPayloads = [];
   ViewportSnapshot? snapshot;
 
   @override
@@ -29,6 +31,9 @@ class _InputTestBridge implements OrbitBridge {
   Future<dynamic> invoke(String method, Map<String, dynamic> payload) async {
     if (method == 'sendTerminalInput') {
       sentInputs.add(payload['data'] as String? ?? '');
+      sentInputPayloads.add(Map<String, dynamic>.from(payload));
+    } else if (method == 'scrollTerminal') {
+      scrollPayloads.add(Map<String, dynamic>.from(payload));
     }
     if (method == 'listHosts' || method == 'listGroups') {
       return <dynamic>[];
@@ -56,13 +61,18 @@ class _InputTestBridge implements OrbitBridge {
   }
 }
 
-ViewportSnapshot _emptySnapshot({int cols = 48, int rows = 10, int generation = 1}) {
+ViewportSnapshot _emptySnapshot({
+  int cols = 48,
+  int rows = 10,
+  int generation = 1,
+  int displayOffset = 0,
+}) {
   final bytes = Uint8List(ViewportSnapshot.headerBytes + cols * rows * ViewportSnapshot.cellBytes);
   final bd = ByteData.sublistView(bytes);
   bd.setUint64(0, generation, Endian.little);
   bd.setUint16(8, cols, Endian.little);
   bd.setUint16(10, rows, Endian.little);
-  bd.setUint32(12, 0, Endian.little);
+  bd.setUint32(12, displayOffset, Endian.little);
   bd.setUint32(16, rows, Endian.little);
   bd.setInt16(20, 0, Endian.little);
   bd.setInt16(22, 0, Endian.little);
@@ -694,6 +704,118 @@ void main() {
     await pasteFuture;
 
     expect(env.bridge.sentInputs, ['\x1b[200~echo hello\revil\rworld\x1b[201~']);
+  });
+
+  testWidgets('TerminalViewport requests scroll-to-bottom on text, space, enter, and IME preedit', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    env.bridge.snapshot = _emptySnapshot(generation: 2, displayOffset: 12);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+
+    final vpKey = GlobalKey<TerminalViewportState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: SizedBox(
+            width: 500,
+            height: 260,
+            child: TerminalViewport(
+              key: vpKey,
+              controller: env.ctrl,
+              pane: env.pane,
+              focused: true,
+              onRequestFocus: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byType(TerminalViewport));
+    await tester.pump();
+
+    // 1. Printable text, Space, and Enter all pass scrollToBottom: true.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+
+    expect(env.bridge.sentInputs, ['a', ' ', '\r']);
+    expect(
+      env.bridge.sentInputPayloads.every((p) => p['scrollToBottom'] == true),
+      isTrue,
+    );
+
+    // 2. Starting IME composition while scrolled up immediately requests scrollTerminal(toBottom: true).
+    vpKey.currentState!.updateEditingValue(
+      const TextEditingValue(
+        text: 'ni',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange(start: 0, end: 2),
+      ),
+    );
+    await tester.pump();
+    expect(
+      env.bridge.scrollPayloads.any((p) => p['toBottom'] == true),
+      isTrue,
+    );
+  });
+
+  testWidgets('TerminalViewport shows jump-to-bottom pill when scrolled up and paints wide CJK cursor cleanly', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    final snap = _emptySnapshot(cols: 48, rows: 10, generation: 2, displayOffset: 18);
+    // Place a wide CJK glyph ('中' = 0x4E2D) right at cursor (0, 0).
+    final bd = ByteData.sublistView(snap.bytes);
+    bd.setUint32(ViewportSnapshot.headerBytes, 0x4E2D, Endian.little);
+    bd.setUint32(ViewportSnapshot.headerBytes + 4, 0xFFEFE9DA, Endian.little);
+    bd.setUint32(ViewportSnapshot.headerBytes + 8, 0xFF080B0A, Endian.little);
+    bd.setUint16(ViewportSnapshot.headerBytes + 12, ViewportSnapshot.flagWide, Endian.little);
+    snap.rebind(snap.bytes.length);
+    env.bridge.snapshot = snap;
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: SizedBox(
+            width: 500,
+            height: 260,
+            child: TerminalViewport(
+              controller: env.ctrl,
+              pane: env.pane,
+              focused: true,
+              onRequestFocus: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text(env.ctrl.strings.t('terminal.scrollToBottom')), findsOneWidget);
+    expect(find.text('↑18'), findsOneWidget);
+
+    await tester.tap(find.text(env.ctrl.strings.t('terminal.scrollToBottom')));
+    await tester.pump();
+    expect(env.bridge.scrollPayloads.any((p) => p['toBottom'] == true), isTrue);
+
+    // Once snapshot reports displayOffset == 0, the floating pill hides.
+    env.bridge.snapshot = _emptySnapshot(cols: 48, rows: 10, generation: 3, displayOffset: 0);
+    env.pane.frameTick.value = 3;
+    await tester.pumpAndSettle();
+    expect(find.text(env.ctrl.strings.t('terminal.scrollToBottom')), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }
 

@@ -28,6 +28,8 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Graphite Orbit" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
 
     <UI>
       <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
@@ -44,10 +46,26 @@
     <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
       <Component>
         <File Id="OrbitExecutable" Source="!(bindpath.payload)\graphite_orbit.exe" KeyPath="yes">
+          <!-- Non-advertised shortcuts pointing directly to the exe ensure Windows 10/11
+               exposes "Pin to taskbar" on both Start Menu and Desktop shortcuts, and uses
+               the icon embedded in graphite_orbit.exe so pinned icons survive MajorUpgrade. -->
           <Shortcut Id="OrbitStartMenu" Directory="ProgramMenuFolder"
-                    Name="Graphite Orbit" Advertise="yes"
-                    Icon="OrbitIcon.ico" WorkingDirectory="INSTALLFOLDER" />
+                    Name="Graphite Orbit" Advertise="no"
+                    Description="Graphite Orbit SSH &amp; SFTP Terminal"
+                    WorkingDirectory="INSTALLFOLDER">
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="com.graphite.orbit.GraphiteOrbit" />
+          </Shortcut>
+          <Shortcut Id="OrbitDesktop" Directory="DesktopFolder"
+                    Name="Graphite Orbit" Advertise="no"
+                    Description="Graphite Orbit SSH &amp; SFTP Terminal"
+                    WorkingDirectory="INSTALLFOLDER">
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="com.graphite.orbit.GraphiteOrbit" />
+          </Shortcut>
         </File>
+        <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\graphite_orbit.exe">
+          <RegistryValue Type="string" Value="[#OrbitExecutable]" />
+          <RegistryValue Name="Path" Type="string" Value="[INSTALLFOLDER]" />
+        </RegistryKey>
       </Component>
       <Component>
         <File Id="OrbitRustDll" Source="!(bindpath.payload)\orbit_ffi.dll" />

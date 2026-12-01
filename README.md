@@ -48,7 +48,7 @@ flutter build windows --release
 
 脚本先用 Cargo 编译 x64 Release 版 `orbit_ffi.dll`，再编译 Flutter Windows Release，并从本次构建生成独立的安装文件目录。WiX 将程序、Flutter 资源、插件、Rust DLL 和 Visual C++ 运行库打进一个 MSI。脚本会从 MSI 中解出 Rust DLL，确认 SHA-256 与 Cargo 产物一致，再把安装包放到 `app/build/installers`。
 
-版本默认取自 `app/pubspec.yaml` 的前三段，例如 `1.0.0+1` 打成 `Graphite-Orbit-1.0.0-x64.msi`。发布更新时递增三段版本号，或显式传入 `-Version 1.0.1`。安装包支持覆盖安装同版本或升级较早版本，安装到 `Program Files\Graphite Orbit` 并添加开始菜单入口。
+版本默认取自 `app/pubspec.yaml` 的前三段，例如 `1.0.0+1` 打成 `Graphite-Orbit-1.0.0-x64.msi`。发布更新时递增三段版本号，或显式传入 `-Version 1.0.1`。安装包支持覆盖安装同版本或升级较早版本，安装到 `Program Files\Graphite Orbit`，自动创建桌面与开始菜单非通告快捷方式，并配置一致的 `AppUserModelID` 以支持固定到 Windows 任务栏。
 
 ## Android 构建与运行
 

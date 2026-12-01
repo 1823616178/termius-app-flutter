@@ -108,113 +108,426 @@ Future<String?> promptSftpTextDialog(
   required String hint,
   String initialValue = '',
   required String confirmLabel,
-}) async {
-  final ctrl = TextEditingController(text: initialValue);
-  if (initialValue.isNotEmpty) {
-    final dot = initialValue.lastIndexOf('.');
-    ctrl.selection = TextSelection(
-      baseOffset: 0,
-      extentOffset: dot > 0 ? dot : initialValue.length,
-    );
-  }
-  final result = await showDialog<String>(
+  IconData icon = LucideIcons.filePenLine,
+  String? subtitle,
+  String? fieldLabel,
+  bool mono = true,
+  bool disallowPathSeparators = true,
+}) {
+  return showDialog<String>(
     context: context,
     animationStyle: OrbitMotion.animationStyleOf(context),
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 380),
-        child: OrbitFocusRing(
-          child: TextField(
-            controller: ctrl,
-            autofocus: true,
-            onSubmitted: (v) => Navigator.of(ctx).pop(v),
-            decoration: InputDecoration(hintText: hint),
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(ctx).pop(),
-          child: const Text('取消'),
-        ),
-        ElevatedButton(
-          onPressed: () => Navigator.of(ctx).pop(ctrl.text),
-          child: Text(confirmLabel),
-        ),
-      ],
+    builder: (_) => _SftpTextPromptDialog(
+      title: title,
+      hint: hint,
+      initialValue: initialValue,
+      confirmLabel: confirmLabel,
+      icon: icon,
+      subtitle: subtitle,
+      fieldLabel: fieldLabel,
+      mono: mono,
+      disallowPathSeparators: disallowPathSeparators,
     ),
   );
-  ctrl.dispose();
-  return result;
+}
+
+class _SftpTextPromptDialog extends StatefulWidget {
+  const _SftpTextPromptDialog({
+    required this.title,
+    required this.hint,
+    required this.initialValue,
+    required this.confirmLabel,
+    required this.icon,
+    this.subtitle,
+    this.fieldLabel,
+    required this.mono,
+    required this.disallowPathSeparators,
+  });
+
+  final String title;
+  final String hint;
+  final String initialValue;
+  final String confirmLabel;
+  final IconData icon;
+  final String? subtitle;
+  final String? fieldLabel;
+  final bool mono;
+  final bool disallowPathSeparators;
+
+  @override
+  State<_SftpTextPromptDialog> createState() => _SftpTextPromptDialogState();
+}
+
+class _SftpTextPromptDialogState extends State<_SftpTextPromptDialog> {
+  late final TextEditingController _ctrl;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialValue);
+    if (widget.initialValue.isNotEmpty) {
+      final dot = widget.initialValue.lastIndexOf('.');
+      _ctrl.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: dot > 0 ? dot : widget.initialValue.length,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final v = _ctrl.text.trim();
+    if (v.isEmpty) {
+      setState(() => _errorText = '名称不能为空');
+      return;
+    }
+    if (widget.disallowPathSeparators && (v.contains('/') || v.contains('\\'))) {
+      setState(() => _errorText = '名称不能包含 / 或 \\ 路径分隔符');
+      return;
+    }
+    Navigator.of(context).pop(v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return OrbitDialogShell(
+      icon: widget.icon,
+      title: widget.title,
+      subtitle: widget.subtitle,
+      subtitleMono: true,
+      maxWidth: 430,
+      footerHint: 'Enter 确认 · Esc 取消',
+      onClose: () => Navigator.of(context).pop(),
+      body: OrbitDialogField(
+        label: widget.fieldLabel ?? '名称',
+        controller: _ctrl,
+        hint: widget.hint,
+        prefixIcon: widget.icon,
+        required: true,
+        mono: widget.mono,
+        autofocus: true,
+        errorText: _errorText,
+        onChanged: (_) {
+          if (_errorText != null) setState(() => _errorText = null);
+        },
+        onSubmitted: (_) => _submit(),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ListenableBuilder(
+          listenable: _ctrl,
+          builder: (_, _) => ElevatedButton(
+            onPressed: _ctrl.text.trim().isEmpty ? null : _submit,
+            child: Text(widget.confirmLabel),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 Future<({String linkName, String targetPath})?> promptSftpSymlinkDialog(
   BuildContext context, {
   String initialTarget = '',
+  String? currentDir,
 }) async {
-  final nameCtrl = TextEditingController();
-  final targetCtrl = TextEditingController(text: initialTarget);
   final result = await showDialog<({String linkName, String targetPath})>(
     context: context,
     animationStyle: OrbitMotion.animationStyleOf(context),
-    builder: (ctx) => AlertDialog(
-      title: const Text('新建远端符号链接 (Symlink)'),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            OrbitFocusRing(
-              child: TextField(
-                controller: nameCtrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '当前目录下的链接名称',
-                  hintText: '例如 current 或 latest.log',
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            OrbitFocusRing(
-              child: TextField(
-                controller: targetCtrl,
-                onSubmitted: (_) {
-                  Navigator.of(ctx).pop((
-                    linkName: nameCtrl.text.trim(),
-                    targetPath: targetCtrl.text.trim(),
-                  ));
-                },
-                decoration: const InputDecoration(
-                  labelText: '指向的目标路径 (相对或绝对路径)',
-                  hintText: '例如 /srv/releases/v2.1.0',
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(ctx).pop(),
-          child: const Text('取消'),
-        ),
-        ElevatedButton(
-          onPressed: () => Navigator.of(ctx).pop((
-            linkName: nameCtrl.text.trim(),
-            targetPath: targetCtrl.text.trim(),
-          )),
-          child: const Text('创建链接'),
-        ),
-      ],
+    builder: (_) => _SftpSymlinkPromptDialog(
+      initialTarget: initialTarget,
+      currentDir: currentDir,
     ),
   );
-  nameCtrl.dispose();
-  targetCtrl.dispose();
   if (result == null || result.linkName.isEmpty || result.targetPath.isEmpty) {
     return null;
   }
   return result;
+}
+
+class _SftpSymlinkPromptDialog extends StatefulWidget {
+  const _SftpSymlinkPromptDialog({
+    required this.initialTarget,
+    this.currentDir,
+  });
+
+  final String initialTarget;
+  final String? currentDir;
+
+  @override
+  State<_SftpSymlinkPromptDialog> createState() => _SftpSymlinkPromptDialogState();
+}
+
+class _SftpSymlinkPromptDialogState extends State<_SftpSymlinkPromptDialog> {
+  final _nameCtrl = TextEditingController();
+  late final TextEditingController _targetCtrl;
+  late final Listenable _previewListenable;
+  String? _nameError;
+  String? _targetError;
+
+  @override
+  void initState() {
+    super.initState();
+    _targetCtrl = TextEditingController(text: widget.initialTarget);
+    _previewListenable = Listenable.merge([_nameCtrl, _targetCtrl]);
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _targetCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final linkName = _nameCtrl.text.trim();
+    final targetPath = _targetCtrl.text.trim();
+    String? nextNameErr;
+    String? nextTargetErr;
+    if (linkName.isEmpty) {
+      nextNameErr = '请输入符号链接名称';
+    } else if (linkName.contains('/') || linkName.contains('\\')) {
+      nextNameErr = '链接名称不能包含路径分隔符';
+    }
+    if (targetPath.isEmpty) {
+      nextTargetErr = '请输入指向的目标路径';
+    }
+    if (nextNameErr != null || nextTargetErr != null) {
+      setState(() {
+        _nameError = nextNameErr;
+        _targetError = nextTargetErr;
+      });
+      return;
+    }
+    Navigator.of(context).pop((linkName: linkName, targetPath: targetPath));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitDialogShell(
+      icon: LucideIcons.link2,
+      title: '新建远端符号链接',
+      subtitle: widget.currentDir != null && widget.currentDir!.isNotEmpty
+          ? '当前目录：${widget.currentDir}'
+          : 'Symlink · 指向远端相对或绝对路径',
+      subtitleMono: widget.currentDir != null && widget.currentDir!.isNotEmpty,
+      maxWidth: 468,
+      footerHint: 'Enter 创建 · Esc 取消',
+      onClose: () => Navigator.of(context).pop(),
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          OrbitDialogField(
+            label: '链接名称',
+            controller: _nameCtrl,
+            hint: '例如 current 或 latest.log',
+            prefixIcon: LucideIcons.tag,
+            required: true,
+            mono: true,
+            autofocus: true,
+            errorText: _nameError,
+            onChanged: (_) {
+              if (_nameError != null) setState(() => _nameError = null);
+            },
+          ),
+          const SizedBox(height: 14),
+          OrbitDialogField(
+            label: '目标路径（相对或绝对路径）',
+            controller: _targetCtrl,
+            hint: '例如 /srv/releases/v2.1.0',
+            prefixIcon: LucideIcons.cornerDownRight,
+            required: true,
+            mono: true,
+            errorText: _targetError,
+            onChanged: (_) {
+              if (_targetError != null) setState(() => _targetError = null);
+            },
+            onSubmitted: (_) => _submit(),
+          ),
+          const SizedBox(height: 12),
+          ListenableBuilder(
+            listenable: _previewListenable,
+            builder: (_, _) {
+              final link = _nameCtrl.text.trim();
+              final target = _targetCtrl.text.trim();
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: c.appBg,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: c.borderSubtle),
+                ),
+                child: Row(
+                  children: [
+                    Icon(LucideIcons.link2, size: 12.5, color: c.accentSecondary),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        '${link.isEmpty ? '<link-name>' : link}  →  ${target.isEmpty ? '<target-path>' : target}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: link.isEmpty && target.isEmpty
+                              ? c.textMuted
+                              : c.textSecondary,
+                          fontSize: 11.5,
+                          fontFamily: 'JetBrains Mono',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        ListenableBuilder(
+          listenable: _previewListenable,
+          builder: (_, _) => ElevatedButton.icon(
+            onPressed: _nameCtrl.text.trim().isEmpty || _targetCtrl.text.trim().isEmpty
+                ? null
+                : _submit,
+            icon: const Icon(LucideIcons.link2, size: 14),
+            label: const Text('创建链接'),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+Future<bool> confirmSftpDeleteDialog(
+  BuildContext context, {
+  required List<SftpEntryModel> targets,
+  required String confirmLabel,
+}) async {
+  if (targets.isEmpty) return false;
+  final ok = await showDialog<bool>(
+    context: context,
+    animationStyle: OrbitMotion.animationStyleOf(context),
+    builder: (ctx) {
+      final c = ctx.orbit;
+      final single = targets.length == 1 ? targets.first : null;
+      return OrbitDialogShell(
+        icon: LucideIcons.trash2,
+        title: single != null ? '确认删除远端项' : '确认批量删除远端项',
+        subtitle: single != null
+            ? (single.isDirLike ? '目录将递归删除其下全部内容' : '删除后不可恢复')
+            : '已选中 ${targets.length} 个项目 · 删除后不可恢复',
+        danger: true,
+        maxWidth: 440,
+        onClose: () => Navigator.of(ctx).pop(false),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: c.appBg,
+                borderRadius: BorderRadius.circular(7),
+                border: Border.all(color: c.seal.withValues(alpha: 0.45)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final entry in targets.take(5))
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2.5),
+                      child: Row(
+                        children: [
+                          Icon(
+                            entry.isDirLike
+                                ? LucideIcons.folder
+                                : entry.kind == 'symlink'
+                                    ? LucideIcons.link2
+                                    : LucideIcons.file,
+                            size: 13.5,
+                            color: entry.isDirLike ? c.accentPrimary : c.error,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              single != null ? entry.path : entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: c.textPrimary,
+                                fontSize: 12,
+                                fontFamily: 'JetBrains Mono',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (targets.length > 5) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '... 还有 ${targets.length - 5} 个项目',
+                      style: TextStyle(color: c.textMuted, fontSize: 11.5),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1.5),
+                  child: Icon(LucideIcons.triangleAlert, size: 13.5, color: c.warning),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    single != null && single.isDirLike
+                        ? '将递归删除目录 "${single.name}" 及其内部全部文件与子目录，此操作无法撤销。'
+                        : '远端 SFTP 删除不经过回收站，确认后将立即生效且无法撤销。',
+                    style: TextStyle(color: c.textSecondary, fontSize: 12, height: 1.45),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        actions: [
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: c.seal,
+              foregroundColor: c.textPrimary,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(LucideIcons.trash2, size: 14),
+            label: Text(targets.length > 1 ? '$confirmLabel (${targets.length})' : confirmLabel),
+          ),
+        ],
+      );
+    },
+  );
+  return ok == true;
 }
 
 class SftpPreviewEditorDialog extends StatefulWidget {
@@ -594,18 +907,36 @@ class _SftpPreviewEditorDialogState extends State<SftpPreviewEditorDialog> {
                   child: Row(
                     children: [
                       SizedBox(
-                        width: 260,
-                        height: 28,
+                        width: 280,
+                        height: 30,
                         child: OrbitFocusRing(
                           child: TextField(
                             controller: _searchCtrl,
                             autofocus: true,
                             onChanged: _recountSearch,
                             onSubmitted: (_) => _jumpToNextMatch(),
+                            textAlignVertical: TextAlignVertical.center,
                             style: TextStyle(color: c.textPrimary, fontSize: 12),
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               hintText: '搜索文本内容...',
-                              contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              prefixIcon: const Icon(LucideIcons.search, size: 13.5),
+                              prefixIconConstraints:
+                                  const BoxConstraints(minWidth: 30, minHeight: 30),
+                              suffixIcon: _searchCtrl.text.isNotEmpty
+                                  ? Center(
+                                      widthFactor: 1.0,
+                                      child: OrbitClearButton(
+                                        onTap: () {
+                                          _searchCtrl.clear();
+                                          _recountSearch('');
+                                        },
+                                      ),
+                                    )
+                                  : null,
+                              suffixIconConstraints:
+                                  const BoxConstraints(minWidth: 28, minHeight: 30),
+                              contentPadding:
+                                  const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
                             ),
                           ),
                         ),

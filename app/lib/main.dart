@@ -12,9 +12,11 @@ import 'theme/flutter_material.dart';
 import 'bridge/orbit_bridge.dart';
 import 'models/orbit_models.dart';
 import 'state/workbench_controller.dart';
+import 'theme/orbit_font_bundle.dart';
 import 'theme/orbit_theme.dart';
 import 'utils/display_corner_insets.dart';
 import 'utils/platform_file_io.dart';
+import 'widgets/command_handbook_page.dart';
 import 'widgets/dialogs.dart';
 import 'widgets/host_sidebar.dart';
 import 'widgets/hosts_page.dart';
@@ -59,7 +61,7 @@ Future<void> main() async {
   }
 
   final bridge = OrbitBridge.open();
-  final controller = WorkbenchController(bridge);
+  final controller = WorkbenchController(bridge, fontBundle: OrbitFontBundle());
   runApp(GraphiteOrbitApp(controller: controller));
 }
 
@@ -75,6 +77,7 @@ class GraphiteOrbitApp extends StatefulWidget {
 class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     with WindowListener, TrayListener, WidgetsBindingObserver {
   static const _androidDisplayChannel = MethodChannel('com.graphite.orbit/android_display');
+  static const _singleInstanceChannel = MethodChannel('com.graphite.orbit/single_instance');
 
   final GlobalKey<ScaffoldState> _mobileScaffoldKey = GlobalKey<ScaffoldState>();
   late final _workspaceDrag = WorkspaceDrag(widget.controller);
@@ -93,6 +96,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     if (isDesktopPlatform) {
       windowManager.addListener(this);
       trayManager.addListener(this);
+      _singleInstanceChannel.setMethodCallHandler(_handleSingleInstanceCall);
     } else if (Platform.isAndroid) {
       WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshDisplayCornerInsets()));
     }
@@ -133,6 +137,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         unawaited(widget.controller.flushPreferences());
       }
     }
+  }
+
+  Future<dynamic> _handleSingleInstanceCall(MethodCall call) async {
+    if (call.method == 'activate') {
+      await _restoreFromTray();
+    }
+    return null;
   }
 
   Future<void> _initApp() async {
@@ -239,6 +250,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     FocusManager.instance.removeEarlyKeyEventHandler(_handleDragEscape);
     _workspaceDrag.dispose();
     if (isDesktopPlatform) {
+      _singleInstanceChannel.setMethodCallHandler(null);
       windowManager.removeListener(this);
       trayManager.removeListener(this);
     }
@@ -466,6 +478,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       return;
     }
     if (ctrl.page != OrbitPage.workspace) {
+      if (ctrl.page == OrbitPage.handbook && ctrl.selectedManual != null) {
+        ctrl.selectManual(null);
+        return;
+      }
       ctrl.setPage(OrbitPage.workspace);
       return;
     }
@@ -523,6 +539,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
             onNewHost: () => _openHostEditor(shellCtx),
             onEditHost: (h) => _openHostEditor(shellCtx, host: h),
           ),
+        ),
+      OrbitPage.handbook => CommandHandbookPage(
+          key: const ValueKey(OrbitPage.handbook),
+          controller: ctrl,
         ),
       OrbitPage.identities => KeyedSubtree(
           key: const ValueKey(OrbitPage.identities),
@@ -689,22 +709,36 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                     includeRight: false,
                   )
                 : EdgeInsets.zero,
-            child: HostSidebar(
-              controller: ctrl,
-              width: double.infinity,
-              onNewHost: () {
-                Navigator.of(shellCtx).pop();
-                _openHostEditor(shellCtx);
-              },
-              onEditHost: (h) {
-                Navigator.of(shellCtx).pop();
-                _openHostEditor(shellCtx, host: h);
-              },
-              onHostAction: () {
-                if (_mobileScaffoldKey.currentState?.isDrawerOpen == true) {
-                  Navigator.of(shellCtx).pop();
-                }
-              },
+            child: Column(
+              children: [
+                Expanded(
+                  child: HostSidebar(
+                    controller: ctrl,
+                    width: double.infinity,
+                    onNewHost: () {
+                      Navigator.of(shellCtx).pop();
+                      _openHostEditor(shellCtx);
+                    },
+                    onEditHost: (h) {
+                      Navigator.of(shellCtx).pop();
+                      _openHostEditor(shellCtx, host: h);
+                    },
+                    onHostAction: () {
+                      if (_mobileScaffoldKey.currentState?.isDrawerOpen == true) {
+                        Navigator.of(shellCtx).pop();
+                      }
+                    },
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(LucideIcons.bookOpen),
+                  title: Text(ctrl.strings.t('nav.handbook')),
+                  onTap: () {
+                    _mobileScaffoldKey.currentState?.closeDrawer();
+                    ctrl.setPage(OrbitPage.handbook);
+                  },
+                ),
+              ],
             ),
           ),
         ),
@@ -987,6 +1021,7 @@ class _MobileTopBar extends StatelessWidget {
       OrbitPage.workspace => 'Graphite Orbit',
       OrbitPage.hosts => s.t('nav.hosts'),
       OrbitPage.sftp => s.t('nav.sftp'),
+      OrbitPage.handbook => s.t('nav.handbook'),
       OrbitPage.identities => s.t('nav.identities'),
       OrbitPage.sync => s.t('nav.sync'),
       OrbitPage.settings => s.t('nav.settings'),
