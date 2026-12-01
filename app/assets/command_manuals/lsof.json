@@ -1,0 +1,33 @@
+{
+  "command": "lsof",
+  "summary": "查看进程打开的文件、目录和网络连接。",
+  "category": "进程排查",
+  "platform": "Linux · lsof（部分发行版需另行安装）",
+  "syntax": "lsof [选项] [路径 | 端口]",
+  "options": [
+    { "flag": "-i :端口", "description": "列出占用该端口的所有连接。", "example": "lsof -i :8080" },
+    { "flag": "-i @主机", "description": "按远端地址过滤连接，如查看与某台主机的所有连接。", "example": "lsof -i @10.0.0.8" },
+    { "flag": "-p PID", "description": "只看指定进程打开的内容。", "example": "lsof -p 1234" },
+    { "flag": "-u 用户", "description": "按运行用户过滤，可用 ^ 排除用户。", "example": "lsof -u www-data" },
+    { "flag": "-c 名称", "description": "按进程名过滤，支持前缀匹配。", "example": "lsof -c nginx" },
+    { "flag": "+D 目录", "description": "递归列出该目录下被打开的文件。", "example": "lsof +D /var/log/nginx" },
+    { "flag": "-n -P", "description": "不做域名与端口解析，输出更快且不受 DNS 影响。", "example": "lsof -nP -i :22" },
+    { "flag": "-t", "description": "只输出 PID，便于管道传给 kill。", "example": "lsof -t -i :8080" },
+    { "flag": "+L1", "description": "列出 link count 为 0 的已删除文件。", "example": "lsof +L1" },
+    { "flag": "-r 秒数", "description": "周期性重复输出，持续观察文件句柄变化。", "example": "lsof -r 2 -i :80" },
+    { "flag": "-s 状态", "description": "按协议状态过滤，如只看监听连接。", "example": "lsof -i tcp -s tcp:listen" },
+    { "flag": "-a", "description": "组合多个条件时取交集而非并集。", "example": "lsof -a -u deploy -i :22" }
+  ],
+  "examples": [
+    {
+      "title": "查看谁占用了 8080 端口",
+      "code": "sudo lsof -i :8080",
+      "explanation": "COMMAND 与 PID 就是占用进程。LISTEN 表示监听中的服务，ESTABLISHED 是已建立的连接。ss -p 看不到占用者时，sudo 运行的 lsof 往往能看到。"
+    },
+    {
+      "title": "解释 df 满了但 du 统计不出来",
+      "code": "sudo lsof +L1",
+      "explanation": "列出已被删除但仍被进程持有的文件。释放办法是重启持有这些文件的进程，而不是删除磁盘上的文件。"
+    }
+  ]
+}

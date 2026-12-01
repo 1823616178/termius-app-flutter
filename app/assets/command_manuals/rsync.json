@@ -1,0 +1,40 @@
+{
+  "command": "rsync",
+  "summary": "增量同步本地与远程目录，支持断点续传和删除对齐。",
+  "category": "文件与磁盘",
+  "platform": "Linux / macOS · 两端都需安装 rsync",
+  "syntax": "rsync [选项] 源 目标",
+  "options": [
+    { "flag": "-a", "description": "归档模式：递归并保留权限、时间、符号链接，日常同步的首选。", "example": "rsync -a ./assets/ deploy@10.0.0.8:/srv/app/assets/" },
+    { "flag": "-v", "description": "输出同步过程，列出每个传输的文件。", "example": "rsync -av ./config/ deploy@10.0.0.8:/srv/app/config/" },
+    { "flag": "-z", "description": "传输时压缩，适合慢速链路。", "example": "rsync -avz ./data/ deploy@10.0.0.8:/srv/app/data/" },
+    { "flag": "-P", "description": "显示进度并支持断点续传，等价于 --partial --progress。", "example": "rsync -avP ./big.iso deploy@10.0.0.8:/srv/iso/" },
+    { "flag": "-n / --dry-run", "description": "预演，只打印将要执行的操作，不实际写入。", "example": "rsync -avn --delete ./dist/ deploy@10.0.0.8:/srv/app/dist/" },
+    { "flag": "--delete", "description": "删除目标端源端不存在的文件，使两端完全一致。", "example": "rsync -av --delete ./dist/ deploy@10.0.0.8:/srv/app/dist/" },
+    { "flag": "-e 命令", "description": "指定远程 shell 及参数，如带端口的 SSH。", "example": "rsync -av -e 'ssh -p 2222' ./dist/ deploy@10.0.0.8:/srv/app/dist/" },
+    { "flag": "--exclude 模式", "description": "排除匹配的路径，可多次使用。", "example": "rsync -av --exclude '.git/' ./repo/ deploy@10.0.0.8:/srv/repo/" },
+    { "flag": "--include 模式", "description": "显式包含指定模式，常与 --exclude '*' 配合只同步一类文件。", "example": "rsync -av --include '*.conf' --exclude '*' ./conf/ deploy@10.0.0.8:/etc/app/" },
+    { "flag": "--bwlimit 速率", "description": "限制带宽（单位 KB/s），避免占满生产链路。", "example": "rsync -av --bwlimit=2000 ./backup/ deploy@10.0.0.8:/srv/backup/" },
+    { "flag": "-c", "description": "按校验和比较文件，而不是默认的大小加时间。", "example": "rsync -avc ./dist/ deploy@10.0.0.8:/srv/app/dist/" },
+    { "flag": "--backup", "description": "覆盖前把目标端旧文件改名备份。", "example": "rsync -av --backup --suffix=.bak ./dist/ deploy@10.0.0.8:/srv/app/dist/" },
+    { "flag": "-q", "description": "安静输出，只打印错误信息。", "example": "rsync -aq ./dist/ deploy@10.0.0.8:/srv/app/dist/" }
+  ],
+  "examples": [
+    {
+      "title": "把本地构建产物同步到服务器",
+      "code": "rsync -avz -e ssh ./dist/ deploy@10.0.0.8:/srv/app/dist/",
+      "explanation": "走 SSH 传输；源路径结尾的斜杠表示同步目录内容。重复执行只传差异部分，速度很快。"
+    },
+    {
+      "title": "预演删除目标端多余文件",
+      "code": "rsync -avz --delete --dry-run ./dist/ deploy@10.0.0.8:/srv/app/dist/",
+      "explanation": "先看 --dry-run 打印的删除清单，确认无误后去掉 --dry-run 再执行。",
+      "note": "--delete 会移除目标端源端不存在的文件，方向或路径写错就会误删，务必先预演。"
+    },
+    {
+      "title": "从服务器拉取日志回本地",
+      "code": "rsync -avz -e 'ssh -p 2222' deploy@10.0.0.8:/var/log/app/ ./logs/",
+      "explanation": "远程路径在前即为拉取；-e 指定带端口的 SSH 命令，适合非 22 端口的主机。"
+    }
+  ]
+}

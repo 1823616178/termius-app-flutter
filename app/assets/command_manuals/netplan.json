@@ -5,10 +5,12 @@
   "platform": "使用 Netplan 管理网络的 Linux 主机",
   "syntax": "netplan [全局选项] 子命令 [子命令选项]",
   "options": [
-    { "flag": "get", "description": "读取合并后的 Netplan 配置，可用点分隔的键查询其中一段。" },
-    { "flag": "generate", "description": "解析 YAML 并生成网络后端所需的配置文件。" },
-    { "flag": "try --timeout 秒数", "description": "限时试用配置，在倒计时内等待确认。" },
-    { "flag": "apply", "description": "立即应用配置，可能中断当前 SSH 连接。" }
+    { "flag": "get", "description": "读取合并后的 Netplan 配置，可用点分隔的键查询其中一段。", "example": "sudo netplan get network.ethernets.eth0" },
+    { "flag": "set", "description": "修改配置并写回 YAML，适合临时调整后再人工复核。", "example": "sudo netplan set ethernets.eth0.dhcp4=false" },
+    { "flag": "generate", "description": "解析 YAML 并生成网络后端所需的配置文件，应用前先验证。", "example": "sudo netplan --debug generate" },
+    { "flag": "try --timeout 秒数", "description": "限时试用配置，在倒计时内等待确认，超时自动回滚。", "example": "sudo netplan try --timeout 60" },
+    { "flag": "apply", "description": "立即应用配置，可能中断当前 SSH 连接。", "example": "sudo netplan apply" },
+    { "flag": "status", "description": "显示接口、地址、路由与 DNS 的当前状态（0.106+ 版本提供）。", "example": "netplan status" }
   ],
   "examples": [
     {

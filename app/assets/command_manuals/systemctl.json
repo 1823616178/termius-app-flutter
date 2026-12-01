@@ -1,0 +1,41 @@
+{
+  "command": "systemctl",
+  "summary": "查看服务状态，启停服务并管理开机自启。",
+  "category": "系统服务",
+  "platform": "systemd 发行版",
+  "syntax": "systemctl [子命令] [单元]",
+  "options": [
+    { "flag": "status 单元", "description": "查看运行状态、主进程和最近几条日志。", "example": "systemctl status nginx" },
+    { "flag": "start 单元", "description": "启动服务；已在运行时无操作。", "example": "sudo systemctl start nginx" },
+    { "flag": "stop 单元", "description": "停止服务，会中断其正在处理的请求。", "example": "sudo systemctl stop nginx" },
+    { "flag": "restart 单元", "description": "重启服务，先停止再启动，连接会中断。", "example": "sudo systemctl restart nginx" },
+    { "flag": "reload 单元", "description": "不中断服务地重载配置，需要单元支持。", "example": "sudo systemctl reload postgresql" },
+    { "flag": "enable 单元", "description": "设置开机自启，但不立即启动。", "example": "sudo systemctl enable nginx" },
+    { "flag": "enable --now", "description": "设置开机自启并立即启动。", "example": "sudo systemctl enable --now nginx" },
+    { "flag": "disable 单元", "description": "取消开机自启。", "example": "sudo systemctl disable nginx" },
+    { "flag": "is-active", "description": "查询是否正在运行，脚本中按退出码判断。", "example": "systemctl is-active nginx" },
+    { "flag": "is-enabled", "description": "查询是否开机自启。", "example": "systemctl is-enabled nginx" },
+    { "flag": "list-units", "description": "列出已加载的单元，可用 --type=service 过滤。", "example": "systemctl list-units --type=service --no-pager" },
+    { "flag": "list-units --failed", "description": "列出当前处于失败状态的单元。", "example": "systemctl list-units --failed --no-pager" },
+    { "flag": "daemon-reload", "description": "修改 unit 文件后重新加载 unit 定义。", "example": "sudo systemctl daemon-reload" },
+    { "flag": "mask 单元", "description": "屏蔽单元，使其无法被手动或依赖启动。", "example": "sudo systemctl mask cups" },
+    { "flag": "cat 单元", "description": "查看生效的 unit 文件内容与来源路径。", "example": "systemctl cat nginx" }
+  ],
+  "examples": [
+    {
+      "title": "查看服务状态",
+      "code": "systemctl --no-pager status nginx",
+      "explanation": "Active: active (running) 表示运行中；下方展示主进程 PID 和最近的日志行。failed 或 activating 则要接着看退出码和日志。"
+    },
+    {
+      "title": "改配置后平滑重载",
+      "code": "sudo systemctl reload nginx",
+      "explanation": "reload 让服务重读配置，不断开现有连接。单元不支持 reload 时会报错，此时才需要 restart；restart 会中断正在处理的连接。"
+    },
+    {
+      "title": "排查开机没起来的服务",
+      "code": "systemctl --failed --no-pager",
+      "explanation": "列出失败的单元，再对该单元执行 journalctl -u 单元名 查看具体失败原因。"
+    }
+  ]
+}

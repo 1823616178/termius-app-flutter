@@ -1,14 +1,20 @@
 {
   "command": "netstat",
-  "summary": "检查主机的监听端口和内核路由表。",
+  "summary": "检查主机的监听端口、连接状态和内核路由表。",
   "category": "连接与端口",
   "platform": "Linux · net-tools",
   "syntax": "netstat [选项]",
   "options": [
-    { "flag": "-l", "description": "列出监听套接字。" },
-    { "flag": "-t / -u", "description": "分别选择 TCP 或 UDP，也可组合使用。" },
-    { "flag": "-n", "description": "使用数字显示地址和端口。" },
-    { "flag": "-r", "description": "显示内核路由表。" }
+    { "flag": "-l", "description": "只列出监听套接字，常与 -t、-n 组合使用。", "example": "netstat -ln" },
+    { "flag": "-t / -u", "description": "分别选择 TCP 或 UDP，也可组合 -lntu 一次查看全部服务端口。", "example": "netstat -lt" },
+    { "flag": "-n", "description": "使用数字显示地址和端口，不解析服务名与域名。", "example": "netstat -tn" },
+    { "flag": "-p", "description": "显示套接字所属的进程名和 PID，需要足够权限才能看到他人进程。", "example": "sudo netstat -ltnp" },
+    { "flag": "-a", "description": "显示所有套接字，包括监听与已建立连接。", "example": "netstat -tan" },
+    { "flag": "-r", "description": "显示内核路由表，路由排查时使用。", "example": "netstat -rn" },
+    { "flag": "-i", "description": "显示网络接口的收发包、错误与丢弃统计。", "example": "netstat -i" },
+    { "flag": "-s", "description": "按协议输出汇总统计，如重传、连接失败计数。", "example": "netstat -s" },
+    { "flag": "-c", "description": "持续刷新输出，观察连接变化过程。", "example": "netstat -ctn" },
+    { "flag": "-e", "description": "显示扩展信息，如用户与 inode 等附加字段。", "example": "netstat -te" }
   ],
   "examples": [
     {

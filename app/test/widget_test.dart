@@ -209,9 +209,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text(controller.strings.t('nav.handbook')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('netplan'));
+    await tester.tap(find.text('ssh-copy-id'));
     await tester.pumpAndSettle();
-    expect(controller.selectedManual?.command, 'netplan');
+    expect(controller.selectedManual?.command, 'ssh-copy-id');
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.byKey(const PageStorageKey('command-handbook-list')), findsOneWidget);
@@ -3415,26 +3415,59 @@ void main() {
     // Open Command Handbook page
     await tester.tap(find.byTooltip(ctrl.strings.t('nav.handbook')));
     await tester.pumpAndSettle();
-    expect(find.text('netplan'), findsOneWidget);
-    expect(find.text('ps'), findsOneWidget);
+    expect(find.text('ssh-copy-id'), findsOneWidget);
+    expect(find.text('ssh-keygen'), findsOneWidget);
 
     // Filter by category chip ("连接与端口")
     await tester.tap(find.text('连接与端口').first);
     await tester.pumpAndSettle();
+    expect(find.text('nc'), findsOneWidget);
     expect(find.text('ss'), findsOneWidget);
     expect(find.text('netstat'), findsOneWidget);
     expect(find.text('netplan'), findsNothing);
     expect(find.text('ps'), findsNothing);
 
-    // Search inside example snippet content ("443") -> narrows down to `ss`
     final searchField = find.descendant(
       of: find.byType(CommandHandbookPage),
       matching: find.byType(TextField),
     );
+
+    // Global search: parameter results jump straight to the highlighted option
+    await tester.tap(find.text(ctrl.strings.t('handbook.allCategories')));
+    await tester.pumpAndSettle();
+    await tester.enterText(searchField, '-KILL');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('handbook-search-results')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('search-option-pkill-6')));
+    await tester.pumpAndSettle();
+    expect(ctrl.selectedManual?.command, 'pkill');
+    expect(find.text('-TERM / -KILL'), findsOneWidget);
+    await tester.tap(find.text(ctrl.strings.t('handbook.back')));
+    await tester.pumpAndSettle();
+
+    // Search inside example snippet content ("443") lists matching examples
     await tester.enterText(searchField, '443');
     await tester.pumpAndSettle();
-    expect(find.text('ss'), findsOneWidget);
+    final results = find.byKey(const ValueKey('handbook-search-results'));
+    expect(results, findsOneWidget);
+    final resultsScroll = find.descendant(
+      of: results,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('search-example-ss-1')),
+      120,
+      scrollable: resultsScroll,
+    );
+    await tester.ensureVisible(find.byKey(const ValueKey('search-example-ss-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('查看本机 HTTPS 服务已建立的连接'), findsOneWidget);
     expect(find.text('netstat'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('search-example-ss-1')));
+    await tester.pumpAndSettle();
+    expect(ctrl.selectedManual?.command, 'ss');
+    await tester.tap(find.text(ctrl.strings.t('handbook.back')));
+    await tester.pumpAndSettle();
 
     // Empty search result shows reset filter action
     await tester.enterText(searchField, 'nonexistent-cmd-xyz');
@@ -3442,7 +3475,7 @@ void main() {
     expect(find.text(ctrl.strings.t('handbook.noMatch')), findsOneWidget);
     await tester.tap(find.text(ctrl.strings.t('handbook.resetFilter')));
     await tester.pumpAndSettle();
-    expect(find.text('netplan'), findsOneWidget);
+    expect(find.text('ssh-copy-id'), findsOneWidget);
 
     // Scroll catalog list to `ss`, open detail view, copy syntax, and insert example
     final catalogScroll = find.descendant(

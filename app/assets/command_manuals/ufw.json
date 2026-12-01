@@ -1,0 +1,40 @@
+{
+  "command": "ufw",
+  "summary": "查看和管理 Ubuntu / Debian 上的主机防火墙规则。",
+  "category": "网络配置",
+  "platform": "使用 ufw 的 Ubuntu / Debian 主机",
+  "syntax": "ufw [选项] [规则]",
+  "options": [
+    { "flag": "status", "description": "查看启用状态与规则列表；加 verbose 显示默认策略，加 numbered 显示编号便于删除。", "example": "sudo ufw status" },
+    { "flag": "allow 端口", "description": "放行入站，可写 22/tcp、8443，或使用应用配置名。", "example": "sudo ufw allow 8443/tcp" },
+    { "flag": "deny 端口", "description": "明确拒绝某端口的入站，优先于默认策略生效。", "example": "sudo ufw deny 3306/tcp" },
+    { "flag": "limit 端口", "description": "同一来源 30 秒内超过 6 次连接即拒绝，适合 SSH 防爆破。", "example": "sudo ufw limit 22/tcp" },
+    { "flag": "delete 规则", "description": "按规则内容或编号删除规则。", "example": "sudo ufw delete allow 8443/tcp" },
+    { "flag": "insert 编号 规则", "description": "把规则插入到指定位置，控制匹配顺序。", "example": "sudo ufw insert 1 allow from 10.20.0.0/24 to any port 5432" },
+    { "flag": "default 策略", "description": "设置默认入站/出站策略，如 deny incoming、allow outgoing。", "example": "sudo ufw default deny incoming" },
+    { "flag": "logging on / off", "description": "开启或关闭防火墙日志，被拒流量会进入内核日志。", "example": "sudo ufw logging on" },
+    { "flag": "enable", "description": "启用防火墙；已存在 SSH 规则时仍要确认端口已放行。", "example": "sudo ufw enable" },
+    { "flag": "disable", "description": "停用防火墙，所有规则保留但不生效。", "example": "sudo ufw disable" },
+    { "flag": "reload", "description": "重载规则，不中断已建立的连接。", "example": "sudo ufw reload" },
+    { "flag": "reset", "description": "清空所有规则并恢复初始状态，会要求确认。", "example": "sudo ufw reset" },
+    { "flag": "app list / app info", "description": "列出可用的应用配置及其端口定义。", "example": "sudo ufw app list" }
+  ],
+  "examples": [
+    {
+      "title": "检查防火墙是否启用及现有规则",
+      "code": "sudo ufw status verbose",
+      "explanation": "inactive 表示未启用。启用后默认 deny incoming、allow outgoing，依次列出每条允许规则（To / Action / From）。"
+    },
+    {
+      "title": "启用前先放行 SSH 并开启限速",
+      "code": "sudo ufw limit 22/tcp && sudo ufw enable",
+      "explanation": "先加规则再启用。启用后现有会话保持，但新的 SSH 连接必须已在放行列表里。limit 规则在放行的同时限制暴力破解尝试。",
+      "note": "远程主机启用防火墙前务必确认 SSH 端口已放行；改过 SSH 端口的话同步更新规则。"
+    },
+    {
+      "title": "只对某来源网段放行数据库端口",
+      "code": "sudo ufw allow from 10.20.0.0/24 to any port 5432 proto tcp",
+      "explanation": "规则只允许 10.20.0.0/24 访问 5432，比直接开放端口更稳妥。用 ufw status numbered 复核规则顺序。"
+    }
+  ]
+}

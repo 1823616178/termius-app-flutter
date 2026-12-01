@@ -1,0 +1,33 @@
+{
+  "command": "top",
+  "summary": "实时查看负载、CPU 与内存占用和进程列表。",
+  "category": "进程排查",
+  "platform": "Linux · procps-ng",
+  "syntax": "top [选项]",
+  "options": [
+    { "flag": "-b", "description": "批处理模式输出，适合脚本或重定向到文件。", "example": "top -b" },
+    { "flag": "-n 次数", "description": "与 -b 搭配，采集指定轮数后退出。", "example": "top -b -n 3" },
+    { "flag": "-d 秒数", "description": "设置刷新间隔，脚本采样或降低负载时使用。", "example": "top -d 2" },
+    { "flag": "-o 字段", "description": "按指定字段排序，如 %CPU、%MEM。", "example": "top -o %MEM" },
+    { "flag": "-p PID", "description": "只监控指定进程。", "example": "top -p 1" },
+    { "flag": "-u 用户", "description": "只显示指定用户的进程。", "example": "top -u www-data" },
+    { "flag": "-H", "description": "展开线程视图，定位进程内的热点线程。", "example": "top -H -p 1234" },
+    { "flag": "-c", "description": "显示完整命令行而非仅进程名。", "example": "top -c" },
+    { "flag": "-i", "description": "只显示正在活动的进程，过滤空闲任务。", "example": "top -i" },
+    { "flag": "-E 单位", "description": "设置内存显示单位：k、m、g。", "example": "top -E m" },
+    { "flag": "运行中按 M / P", "description": "内存占用排序 / CPU 占用排序，快速定位大户。", "example": "top" },
+    { "flag": "运行中按 k / q", "description": "向进程发送信号（默认 TERM）/ 退出界面。", "example": "top -p 4321" }
+  ],
+  "examples": [
+    {
+      "title": "一次性采样判断整体负载",
+      "code": "top -b -n 1 -o %CPU | head -20",
+      "explanation": "表头 load average 三项是 1/5/15 分钟平均负载，超过 CPU 核数说明进程在排队。再往下看 %CPU 最高的进程。"
+    },
+    {
+      "title": "持续盯住一个排查目标",
+      "code": "top -p 1234",
+      "explanation": "只显示该 PID 的 %CPU、%MEM 和 RES（常驻内存）。按 c 键展开完整命令行，确认进程实际运行的内容。"
+    }
+  ]
+}

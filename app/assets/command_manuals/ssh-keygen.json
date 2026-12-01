@@ -1,0 +1,32 @@
+{
+  "command": "ssh-keygen",
+  "summary": "生成、查看和修改 SSH 密钥对。",
+  "category": "SSH 密钥",
+  "platform": "Linux / macOS · OpenSSH",
+  "syntax": "ssh-keygen [选项]",
+  "options": [
+    { "flag": "-t 类型", "description": "指定密钥算法：ed25519（推荐）、ecdsa、rsa。", "example": "ssh-keygen -t ecdsa -C 'ci@runner'" },
+    { "flag": "-b 位数", "description": "指定密钥长度，rsa 至少 3072；ed25519 固定长度无需设置。", "example": "ssh-keygen -t rsa -b 4096" },
+    { "flag": "-C 注释", "description": "在公钥末尾附加标识，便于区分来源。", "example": "ssh-keygen -t ed25519 -C 'deploy@ci'" },
+    { "flag": "-f 路径", "description": "指定密钥文件的生成路径。", "example": "ssh-keygen -t ed25519 -f ~/.ssh/ci_key" },
+    { "flag": "-N 口令", "description": "非交互设置私钥口令；空字符串表示不加密。", "example": "ssh-keygen -t ed25519 -N \"\" -f ~/.ssh/ci_key" },
+    { "flag": "-q", "description": "安静模式，不输出生成过程提示。", "example": "ssh-keygen -q -t ed25519 -f ~/.ssh/quiet_key" },
+    { "flag": "-l", "description": "查看密钥的 SHA-256 指纹。", "example": "ssh-keygen -lf ~/.ssh/orbit_ed25519.pub" },
+    { "flag": "-y", "description": "从私钥推导出公钥，找回丢失的公钥。", "example": "ssh-keygen -y -f ~/.ssh/orbit_ed25519" },
+    { "flag": "-p", "description": "修改私钥口令。", "example": "ssh-keygen -p -f ~/.ssh/orbit_ed25519" },
+    { "flag": "-R 主机", "description": "从 known_hosts 中移除指定主机（换机后清旧指纹）。", "example": "ssh-keygen -R 10.0.0.8" },
+    { "flag": "-H", "description": "把 known_hosts 中的主机名哈希化，减少信息泄露。", "example": "ssh-keygen -H -f ~/.ssh/known_hosts" }
+  ],
+  "examples": [
+    {
+      "title": "生成新的密钥对",
+      "code": "ssh-keygen -t ed25519 -C 'ops@laptop' -f ~/.ssh/orbit_ed25519",
+      "explanation": "口令留空则私钥不加密；生产环境建议设置口令并配合 ssh-agent 使用。私钥文件权限必须是 600。"
+    },
+    {
+      "title": "核对服务器主机指纹",
+      "code": "ssh-keyscan -t ed25519 10.0.0.8 | ssh-keygen -lf -",
+      "explanation": "输出服务器的 SHA-256 指纹。首次连接提示 host key 时，与管理方提供的值逐位核对，防止中间人攻击。"
+    }
+  ]
+}

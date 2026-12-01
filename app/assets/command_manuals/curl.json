@@ -1,0 +1,42 @@
+{
+  "command": "curl",
+  "summary": "请求 HTTP(S) 接口，检查状态码、响应头和耗时。",
+  "category": "网络诊断",
+  "platform": "Linux · curl（多数发行版预装）",
+  "syntax": "curl [选项] URL",
+  "options": [
+    { "flag": "-i", "description": "连同响应头一起输出，第一行就能看到状态码。", "example": "curl -i https://api.example.com/health" },
+    { "flag": "-I", "description": "只发 HEAD 请求，仅看响应头，不下载正文。", "example": "curl -I https://api.example.com" },
+    { "flag": "-X 方法", "description": "指定 HTTP 方法，如 PUT、DELETE、PATCH。", "example": "curl -X DELETE https://api.example.com/items/42" },
+    { "flag": "-H 请求头", "description": "附加请求头，可多次使用，如认证或内容类型。", "example": "curl -H \"Authorization: Bearer TOKEN\" https://api.example.com/me" },
+    { "flag": "-d 数据", "description": "发送请求体，默认按表单编码并以 POST 提交。", "example": "curl -d \"name=orbit\" https://api.example.com/items" },
+    { "flag": "-F 字段", "description": "以 multipart/form-data 上传表单或文件。", "example": "curl -F \"file=@build.zip\" https://upload.example.com" },
+    { "flag": "-u 用户:密码", "description": "使用 HTTP Basic 认证，凭据会在命令行历史中可见。", "example": "curl -u deploy:secret https://api.example.com/private" },
+    { "flag": "-o 文件", "description": "把响应体保存到指定文件。", "example": "curl -o release.tgz https://download.example.com/app.tgz" },
+    { "flag": "-O", "description": "用 URL 最后一段作为文件名保存。", "example": "curl -O https://download.example.com/app.tgz" },
+    { "flag": "-L", "description": "跟随 3xx 重定向，检测跳转链路时使用。", "example": "curl -L -o page.html https://example.com/latest" },
+    { "flag": "-k", "description": "跳过 TLS 证书校验，仅用于临时排查自签名证书。", "example": "curl -k https://self-signed.example.com" },
+    { "flag": "-sS", "description": "-s 隐藏进度条，-S 保留错误提示，脚本中最常用组合。", "example": "curl -sS https://api.example.com/ping" },
+    { "flag": "-v", "description": "输出请求与响应的完整过程，包含 TLS 握手细节。", "example": "curl -v https://api.example.com/health" },
+    { "flag": "--resolve 域名:端口:IP", "description": "把域名直连到指定 IP，证书校验仍按域名进行。", "example": "curl --resolve api.example.com:443:10.0.0.8 https://api.example.com/health" },
+    { "flag": "-w 格式", "description": "按模板输出状态码、耗时等指标，配合 -o /dev/null 只取指标。", "example": "curl -w \"%{http_code}\" -o /dev/null https://api.example.com/ping" },
+    { "flag": "--connect-timeout / --max-time", "description": "分别限制连接阶段与整个请求的秒数，避免长时间卡住。", "example": "curl --connect-timeout 3 --max-time 10 https://api.example.com/health" }
+  ],
+  "examples": [
+    {
+      "title": "检查接口健康状态",
+      "code": "curl -sS -i https://api.example.com/health",
+      "explanation": "第一行是 HTTP 状态码：200 正常，502 表示网关后面的服务不可用，503 可能是服务正在启动或过载。"
+    },
+    {
+      "title": "绕过 DNS 直连某台后端",
+      "code": "curl -sS --resolve api.example.com:443:10.0.0.8 https://api.example.com/health",
+      "explanation": "不改 DNS 直接把域名解析到目标 IP，逐个验证后端节点是否正常。"
+    },
+    {
+      "title": "输出耗时指标用于对比",
+      "code": "curl -sS -o /dev/null -w 'status=%{http_code} connect=%{time_connect}s total=%{time_total}s\\n' https://api.example.com/health",
+      "explanation": "connect 是建立连接（含 TLS 握手）的时间，total 是完整响应耗时。-o /dev/null 丢弃正文，只看指标。"
+    }
+  ]
+}

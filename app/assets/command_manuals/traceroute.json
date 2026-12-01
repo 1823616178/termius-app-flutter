@@ -1,0 +1,31 @@
+{
+  "command": "traceroute",
+  "summary": "逐跳显示到目标地址经过的路由和每跳延迟。",
+  "category": "网络诊断",
+  "platform": "Linux · traceroute（多数发行版需另行安装）",
+  "syntax": "traceroute [选项] 目标",
+  "options": [
+    { "flag": "-n", "description": "直接显示 IP，不做反向域名解析，更快也更干净。", "example": "traceroute -n 192.0.2.10" },
+    { "flag": "-m 跳数", "description": "限制最大跳数，默认 30，接近上限时提前结束。", "example": "traceroute -m 10 192.0.2.10" },
+    { "flag": "-q 次数", "description": "每跳的探测次数，默认 3 次，减少可加速输出。", "example": "traceroute -q 1 192.0.2.10" },
+    { "flag": "-w 秒数", "description": "每跳等待回应的秒数，默认 5 秒。", "example": "traceroute -w 2 192.0.2.10" },
+    { "flag": "-I", "description": "使用 ICMP 回显请求探测，适合屏蔽 UDP 的网络。", "example": "traceroute -I 192.0.2.10" },
+    { "flag": "-T -p 端口", "description": "使用 TCP SYN 探测指定端口，最接近真实业务流量。", "example": "sudo traceroute -T -p 8443 api.example.com" },
+    { "flag": "-U -p 端口", "description": "使用 UDP 探测（默认方式），可指定起始端口。", "example": "traceroute -U -p 33434 192.0.2.10" },
+    { "flag": "-A", "description": "显示每跳 IP 所属的自治系统号（ASN），判断跨运营商路径。", "example": "traceroute -A api.example.com" },
+    { "flag": "-4 / -6", "description": "强制使用 IPv4 或 IPv6 探测。", "example": "traceroute -4 api.example.com" }
+  ],
+  "examples": [
+    {
+      "title": "定位路径在哪里断开",
+      "code": "traceroute -n 10.0.0.8",
+      "explanation": "每行是一跳。某跳显示 * * * 表示没有收到回应，可能被过滤或路由器不返回超时消息；若后面的跳恢复显示，说明路径本身仍然通畅。"
+    },
+    {
+      "title": "用 TCP 探测穿透只放行 Web 的防火墙",
+      "code": "sudo traceroute -T -p 443 api.example.com",
+      "explanation": "不少网络丢弃 UDP 和 ICMP，TCP 模式走真实业务端口，结果更接近实际连接路径。",
+      "note": "TCP 和 ICMP 模式需要 root 或 CAP_NET_RAW 权限。"
+    }
+  ]
+}

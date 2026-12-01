@@ -1,0 +1,40 @@
+{
+  "command": "tar",
+  "summary": "打包、压缩与解包归档文件，常用于备份和迁移。",
+  "category": "文件与磁盘",
+  "platform": "Linux / macOS · GNU tar 或 bsdtar",
+  "syntax": "tar [选项] [归档文件] [路径]",
+  "options": [
+    { "flag": "-c", "description": "创建新归档。", "example": "tar -cf backup.tar ./notes" },
+    { "flag": "-x", "description": "从归档中解包文件。", "example": "tar -xf backup.tar" },
+    { "flag": "-t", "description": "只列出归档内容，不解包。", "example": "tar -tf backup.tar" },
+    { "flag": "-z", "description": "使用 gzip 压缩或解压，最常用的压缩格式。", "example": "tar -czf logs.tgz ./logs" },
+    { "flag": "-j", "description": "使用 bzip2 压缩，压缩率略高、速度较慢。", "example": "tar -cjf logs.tbz ./logs" },
+    { "flag": "-J", "description": "使用 xz 压缩，压缩率最高、最耗 CPU。", "example": "tar -cJf logs.txz ./logs" },
+    { "flag": "-f 文件", "description": "指定归档文件名，放在选项最后紧跟文件名。", "example": "tar -tvf backup.tar" },
+    { "flag": "-v", "description": "显示处理过程，列出每个文件。", "example": "tar -xvf backup.tar" },
+    { "flag": "-C 目录", "description": "打包或解压时切换到指定目录。", "example": "tar -xzf site-2024.tgz -C /tmp" },
+    { "flag": "--exclude 模式", "description": "打包时排除匹配的路径。", "example": "tar -czf app.tgz --exclude='*.log' ./app" },
+    { "flag": "-p", "description": "保留文件权限，root 备份系统目录时使用。", "example": "sudo tar -czpf etc.tgz /etc" },
+    { "flag": "--strip-components 层数", "description": "解包时剥掉最前面的目录层级。", "example": "tar -xzf release.tgz -C /srv/app --strip-components=1" },
+    { "flag": "-T 文件", "description": "从列表文件读取要打包的路径。", "example": "tar -czf site.tgz -T filelist.txt" }
+  ],
+  "examples": [
+    {
+      "title": "打包站点目录且不带绝对路径",
+      "code": "tar -czf site-2024.tgz -C /srv/www site",
+      "explanation": "先切到 /srv/www 再打包 site，归档内路径是相对的，在别的机器解压不会散落到系统目录。"
+    },
+    {
+      "title": "解压前先看包里有什么",
+      "code": "tar -tzf site-2024.tgz | head -20",
+      "explanation": "-t 只列表。确认目录结构和文件来源，再决定解压到哪里。"
+    },
+    {
+      "title": "解压到指定目录",
+      "code": "sudo mkdir -p /srv/www && sudo tar -xzf site-2024.tgz -C /srv/www",
+      "explanation": "-C 指定解压目标目录，路径不存在时先建好。",
+      "note": "用 sudo 解压来历不明的归档前先 -t 查看内容，避免覆盖系统文件。"
+    }
+  ]
+}

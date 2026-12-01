@@ -1,0 +1,38 @@
+{
+  "command": "journalctl",
+  "summary": "按服务、时间或级别过滤查询 systemd 日志。",
+  "category": "系统服务",
+  "platform": "systemd 发行版",
+  "syntax": "journalctl [选项]",
+  "options": [
+    { "flag": "-u 单元", "description": "只看指定服务的日志。", "example": "journalctl -u nginx --no-pager" },
+    { "flag": "-f", "description": "持续跟踪并输出新日志，Ctrl+C 退出。", "example": "journalctl -f" },
+    { "flag": "-n 数量", "description": "只显示最近若干行，默认 10 行。", "example": "journalctl -n 100 --no-pager" },
+    { "flag": "--since 时间", "description": "限定起始时间，支持相对时间如 1 hour ago。", "example": "journalctl --since '2 hours ago' --no-pager" },
+    { "flag": "--until 时间", "description": "限定结束时间，与 --since 组合作时间窗。", "example": "journalctl --since today --until '10:00' --no-pager" },
+    { "flag": "-p 级别", "description": "只显示指定级别及以上，如 err、warning、info。", "example": "journalctl -p warning -b --no-pager" },
+    { "flag": "-b", "description": "限定本次系统启动以来的日志；-b -1 表示上一次启动。", "example": "journalctl -b -1 --no-pager" },
+    { "flag": "-k", "description": "只看内核消息，等价于 -d kern。", "example": "journalctl -k -b --no-pager" },
+    { "flag": "-o 格式", "description": "设置输出格式，如 json-pretty、short-iso。", "example": "journalctl -o json-pretty -n 5" },
+    { "flag": "--disk-usage", "description": "查看日志占用的磁盘空间。", "example": "journalctl --disk-usage" },
+    { "flag": "--vacuum-time 时间", "description": "清理早于指定时间的日志，如 7d、2weeks。", "example": "sudo journalctl --vacuum-time=7d" },
+    { "flag": "--grep 文本", "description": "按内容关键词过滤（systemd 237+）。", "example": "journalctl --grep 'timeout' -u nginx" }
+  ],
+  "examples": [
+    {
+      "title": "实时跟踪服务日志",
+      "code": "journalctl -u nginx -f",
+      "explanation": "从当前时刻起跟随输出，适合一边复现问题一边观察，Ctrl+C 退出。"
+    },
+    {
+      "title": "只看本次启动以来的报错",
+      "code": "journalctl -b -p err --no-pager",
+      "explanation": "-p err 过滤出 error 及以上级别，-b 只看本次启动，开机故障排查可以快速缩小范围。"
+    },
+    {
+      "title": "复盘某个时间段的登录事件",
+      "code": "journalctl --since '30 min ago' -u sshd --no-pager",
+      "explanation": "结合时间范围和服务过滤，适合检查刚刚发生的故障或异常登录。"
+    }
+  ]
+}

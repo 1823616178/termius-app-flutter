@@ -1,0 +1,27 @@
+{
+  "command": "ssh-copy-id",
+  "summary": "把本机公钥安装到远端账户，启用密钥登录。",
+  "category": "SSH 密钥",
+  "platform": "Linux / macOS · OpenSSH 客户端",
+  "syntax": "ssh-copy-id [-i 公钥] [-p 端口] 用户@主机",
+  "options": [
+    { "flag": "-i 公钥", "description": "指定要安装的公钥文件。", "example": "ssh-copy-id -i ~/.ssh/ci_key.pub deploy@10.0.0.8" },
+    { "flag": "-p 端口", "description": "指定 SSH 端口。", "example": "ssh-copy-id -p 2200 deploy@10.0.0.8" },
+    { "flag": "-n", "description": "预演：只显示将要安装的密钥，不实际写入。", "example": "ssh-copy-id -n deploy@10.0.0.8" },
+    { "flag": "-f", "description": "跳过重复检查，强制安装。", "example": "ssh-copy-id -f -i ~/.ssh/ci_key.pub deploy@10.0.0.8" },
+    { "flag": "-o SSH 选项", "description": "透传 ssh_option，如首次连接自动接受主机指纹。", "example": "ssh-copy-id -o 'StrictHostKeyChecking=accept-new' deploy@10.0.0.8" }
+  ],
+  "examples": [
+    {
+      "title": "为部署账户安装默认公钥",
+      "code": "ssh-copy-id -p 2222 deploy@10.0.0.8",
+      "explanation": "默认安装 ~/.ssh/id_*.pub 中最新的公钥，追加到远端 ~/.ssh/authorized_keys 并修复权限。之后 ssh -p 2222 deploy@10.0.0.8 即可免密登录。"
+    },
+    {
+      "title": "安装指定的公钥文件",
+      "code": "ssh-copy-id -i ~/.ssh/orbit_ed25519.pub deploy@10.0.0.8",
+      "explanation": "明确指定公钥，避免自动选中最新的那把不是要用的密钥。",
+      "note": "装完仍要求密码时，检查远端 ~/.ssh 是否为 700、authorized_keys 是否为 600，以及 sshd 是否允许 PubkeyAuthentication。"
+    }
+  ]
+}

@@ -5,16 +5,23 @@
   "platform": "Linux · procps-ng",
   "syntax": "ps [选择条件] [输出选项]",
   "options": [
-    { "flag": "-p PID", "description": "只查看指定进程号。" },
-    { "flag": "-C 名称", "description": "按可执行文件的命令名选择进程。" },
-    { "flag": "-o 列名列表", "description": "按指定顺序输出字段，多列用逗号分隔。" },
-    { "flag": "-ww", "description": "放宽输出宽度限制，便于查看较长的命令行。" }
+    { "flag": "-p PID", "description": "只查看指定进程号，多进程用逗号分隔。", "example": "ps -p 1234" },
+    { "flag": "-C 名称", "description": "按可执行文件的命令名选择进程，名称需精确匹配。", "example": "ps -C nginx" },
+    { "flag": "-o 列名列表", "description": "按指定顺序输出字段，多列用逗号分隔，可自定义表头排查。", "example": "ps -o pid,ppid,stat -p 1234" },
+    { "flag": "-e", "description": "选择所有进程，常与 -f 组合为 ps -ef。", "example": "ps -e" },
+    { "flag": "-f", "description": "显示完整格式：UID、PID、PPID、启动时间与命令行。", "example": "ps -ef" },
+    { "flag": "-u 用户", "description": "查看指定用户运行的进程。", "example": "ps -u www-data" },
+    { "flag": "--sort 字段", "description": "按字段排序输出，字段前加 - 表示降序。", "example": "ps -eo pid,%cpu --sort=-%cpu | head" },
+    { "flag": "-L", "description": "显示线程级信息，每行一个 LWP，适合排查多线程占用。", "example": "ps -eLf" },
+    { "flag": "-ww", "description": "放宽输出宽度限制，便于查看较长的命令行。", "example": "ps -ww -p 1234" },
+    { "flag": "--forest", "description": "以树形缩进显示父子进程关系。", "example": "ps -ef --forest" },
+    { "flag": "aux（BSD 语法）", "description": "用 BSD 风格显示所有进程，含 %CPU、%MEM 两列。", "example": "ps aux" }
   ],
   "examples": [
     {
       "title": "根据端口排查得到的 PID 查看服务",
       "code": "ps -ww -p 1234 -o pid,user,etime,args",
-      "explanation": "把 1234 替换为实际 PID。USER 是有效用户，ELAPSED 是已运行时间，COMMAND 显示命令行及参数。"
+      "explanation": "把 1234 替换为实际 PID。USER 是有效用户，ELAPSED/ETIME 是已运行时间，COMMAND/ARGS 显示命令行及参数。"
     },
     {
       "title": "查看 nginx 进程之间的父子关系",

@@ -1,0 +1,31 @@
+{
+  "command": "pkill",
+  "summary": "按名称或命令行结束进程，pgrep 用相同条件只查 PID。",
+  "category": "进程排查",
+  "platform": "Linux · procps-ng",
+  "syntax": "pkill [选项] 模式",
+  "options": [
+    { "flag": "-f", "description": "匹配完整命令行，而不只是进程名。", "example": "pkill -f 'myapp --queue'" },
+    { "flag": "-x", "description": "要求进程名与模式完全一致，避免前缀误伤。", "example": "pkill -x nginx" },
+    { "flag": "-u 用户", "description": "只匹配指定用户的进程。", "example": "pkill -u deploy -f worker" },
+    { "flag": "-n", "description": "只处理匹配结果中最新的进程。", "example": "pkill -n nginx" },
+    { "flag": "-o", "description": "只处理匹配结果中最旧的进程。", "example": "pkill -o nginx" },
+    { "flag": "-e", "description": "输出实际被结束的进程，便于核对操作。", "example": "pkill -e -f worker" },
+    { "flag": "-TERM / -KILL", "description": "指定发送的信号：TERM 是默认值，可被进程捕获并优雅退出；KILL 无法被捕获，进程没有清理机会；此外还有 HUP 等。", "example": "pkill -KILL -f hung-worker" },
+    { "flag": "pgrep -a", "description": "列出匹配的 PID 和完整命令行，只查不杀。", "example": "pgrep -a nginx" },
+    { "flag": "pgrep -c", "description": "只输出匹配进程的数量，用于判断是否存活。", "example": "pgrep -c sshd" }
+  ],
+  "examples": [
+    {
+      "title": "先确认匹配列表再结束进程",
+      "code": "pgrep -af 'worker'",
+      "explanation": "核对输出的 PID 和命令行，确认无误后执行 pkill -TERM 'worker'。"
+    },
+    {
+      "title": "通知进程优雅退出",
+      "code": "pkill -TERM -f 'myapp --queue'",
+      "explanation": "TERM 给进程保存数据和清理资源的机会；没有响应时再考虑 KILL 信号，但它不给任何清理机会，可能损坏正在写入的数据。",
+      "note": "-f 的模式过宽容易误伤其他进程甚至 shell 自身，先 pgrep -af 检查列表。"
+    }
+  ]
+}

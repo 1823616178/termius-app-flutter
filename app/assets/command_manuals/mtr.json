@@ -1,0 +1,32 @@
+{
+  "command": "mtr",
+  "summary": "持续探测到目标的每一跳，汇总丢包率和延迟抖动。",
+  "category": "网络诊断",
+  "platform": "Linux · mtr（多数发行版需另行安装）",
+  "syntax": "mtr [选项] 目标",
+  "options": [
+    { "flag": "-r", "description": "报告模式：采集若干轮后输出统计并退出，无需交互。", "example": "mtr -r -c 10 192.0.2.10" },
+    { "flag": "-c 次数", "description": "指定探测轮数，常与 -r 搭配使用。", "example": "mtr -r -c 50 api.example.com" },
+    { "flag": "-n", "description": "不解析域名，直接显示 IP，输出更快。", "example": "mtr -n -r -c 10 192.0.2.10" },
+    { "flag": "-w", "description": "使用宽屏报告格式，避免域名被截断。", "example": "mtr -w -r -c 10 192.0.2.10" },
+    { "flag": "-i 秒数", "description": "设置探测间隔，默认 1 秒。", "example": "mtr -i 2 -r -c 10 192.0.2.10" },
+    { "flag": "-s 字节", "description": "设置探测包大小，用于测试特定 MTU 下的稳定性。", "example": "mtr -s 64 -r -c 10 192.0.2.10" },
+    { "flag": "--tcp --port 端口", "description": "改用 TCP SYN 探测指定端口，贴近真实 HTTPS 流量。", "example": "sudo mtr --tcp --port 8443 --report -c 10 api.example.com" },
+    { "flag": "-u", "description": "改用 UDP 探测，部分网络仅放行 UDP 时可尝试。", "example": "sudo mtr -u -r -c 10 192.0.2.10" },
+    { "flag": "-4 / -6", "description": "强制使用 IPv4 或 IPv6。", "example": "mtr -4 -r -c 10 api.example.com" },
+    { "flag": "--json", "description": "以 JSON 输出报告，便于脚本采集与比对。", "example": "mtr --json -c 5 192.0.2.10" }
+  ],
+  "examples": [
+    {
+      "title": "采集 20 轮链路质量报告",
+      "code": "mtr -r -c 20 10.0.0.8",
+      "explanation": "逐跳列出 Loss%、平均延迟和 StDev。中间某跳有丢包但后续跳正常通常无需处理；从某一跳开始持续丢包，问题多半出在该跳之后。"
+    },
+    {
+      "title": "TCP 模式确认业务端口路径",
+      "code": "sudo mtr --tcp --port 443 --report -c 30 api.example.com",
+      "explanation": "ICMP 被屏蔽时用 TCP 443 探测，结果更贴近真实 HTTPS 流量。",
+      "note": "TCP/UDP 模式需要 root 权限。"
+    }
+  ]
+}

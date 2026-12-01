@@ -1,0 +1,32 @@
+{
+  "command": "ping",
+  "summary": "测试目标主机的可达性、往返延迟和丢包情况。",
+  "category": "网络诊断",
+  "platform": "Linux · iputils",
+  "syntax": "ping [选项] 目标",
+  "options": [
+    { "flag": "-c 次数", "description": "发送指定数量的探测包后退出，避免一直运行。", "example": "ping -c 2 192.0.2.10" },
+    { "flag": "-i 秒数", "description": "设置发包间隔，普通用户最小 0.2 秒，root 可更小。", "example": "ping -i 0.2 -c 10 192.0.2.10" },
+    { "flag": "-W 秒数", "description": "等待每个回复的超时时间，影响丢包判定的速度。", "example": "ping -W 2 -c 3 192.0.2.10" },
+    { "flag": "-w 秒数", "description": "整个命令的总时限，到时无论是否结束都退出。", "example": "ping -w 10 192.0.2.10" },
+    { "flag": "-s 字节", "description": "设置 ICMP 负载大小，默认 56 字节（合计 64 字节）。", "example": "ping -s 1000 -c 3 192.0.2.10" },
+    { "flag": "-M do / dont", "description": "控制 IP 分片：do 禁止分片用于探测路径 MTU，dont 允许分片。", "example": "ping -M do -s 1472 -c 3 192.0.2.10" },
+    { "flag": "-t TTL", "description": "设置探测包 TTL，可用来观察经过多少跳后超时。", "example": "ping -t 5 -c 3 192.0.2.10" },
+    { "flag": "-4 / -6", "description": "强制使用 IPv4 或 IPv6。", "example": "ping -4 -c 3 192.0.2.10" },
+    { "flag": "-q", "description": "静默模式，只输出开始与统计行，适合脚本采集。", "example": "ping -q -c 20 192.0.2.10" },
+    { "flag": "-f", "description": "洪泛发送，每秒塞入大量探测包，用于压测链路。", "example": "sudo ping -f -c 1000 192.0.2.10" }
+  ],
+  "examples": [
+    {
+      "title": "快速确认连通性",
+      "code": "ping -c 4 10.0.0.8",
+      "explanation": "看 4 个包是否全部返回。time 是往返延迟，丢包体现在底部 packet loss 百分比；TTL 每经过一跳路由减一，可粗略判断目标距离。"
+    },
+    {
+      "title": "探测路径上的最大传输单元",
+      "code": "ping -c 3 -M do -s 1472 10.0.0.8",
+      "explanation": "禁分片发出 1472 字节负载，加 28 字节 IP/ICMP 头正好 1500 字节。若提示 message too long，说明路径上的 MTU 小于 1500，可逐步缩小 -s 找到上限。",
+      "note": "ICMP 探测常被云主机安全组或防火墙默认屏蔽；-M do 需要 root 或 CAP_NET_RAW 权限。"
+    }
+  ]
+}

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
-typedef ManualOption = ({String flag, String description});
+typedef ManualOption = ({String flag, String description, String? example});
 typedef ManualExample = ({
   String title,
   String code,
@@ -22,6 +22,7 @@ class CommandManual {
           (
             flag: option['flag'] as String,
             description: option['description'] as String,
+            example: option['example'] as String?,
           ),
       ],
       examples = [

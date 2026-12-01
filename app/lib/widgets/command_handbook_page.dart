@@ -10,6 +10,8 @@ import '../theme/flutter_material.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
 
+typedef _ManualFocus = ({String command, int? option, int? example});
+
 class CommandHandbookPage extends StatefulWidget {
   const CommandHandbookPage({super.key, required this.controller});
 
@@ -25,6 +27,7 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
   String? _selectedCategory;
+  _ManualFocus? _focus;
 
   @override
   void initState() {
@@ -63,34 +66,19 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
     }
   }
 
-  bool _matches(CommandManual m, String needle) {
-    if (_selectedCategory != null && m.category != _selectedCategory) {
-      return false;
-    }
-    if (needle.isEmpty) return true;
-    final q = needle.toLowerCase();
-    if (m.command.toLowerCase().contains(q) ||
-        m.summary.toLowerCase().contains(q) ||
-        m.category.toLowerCase().contains(q) ||
-        m.platform.toLowerCase().contains(q) ||
-        m.syntax.toLowerCase().contains(q)) {
-      return true;
-    }
-    for (final opt in m.options) {
-      if (opt.flag.toLowerCase().contains(q) ||
-          opt.description.toLowerCase().contains(q)) {
-        return true;
-      }
-    }
-    for (final ex in m.examples) {
-      if (ex.title.toLowerCase().contains(q) ||
-          ex.code.toLowerCase().contains(q) ||
-          ex.explanation.toLowerCase().contains(q) ||
-          (ex.note?.toLowerCase().contains(q) ?? false)) {
-        return true;
-      }
-    }
-    return false;
+  void _openManual(CommandManual manual) {
+    _focus = null;
+    widget.controller.selectManual(manual);
+  }
+
+  void _openManualAtOption(CommandManual manual, int index) {
+    _focus = (command: manual.command, option: index, example: null);
+    widget.controller.selectManual(manual);
+  }
+
+  void _openManualAtExample(CommandManual manual, int index) {
+    _focus = (command: manual.command, option: null, example: index);
+    widget.controller.selectManual(manual);
   }
 
   Future<void> _copyCode(String code) async {
@@ -115,6 +103,11 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
     final reduced = OrbitMotion.reduced(context);
     final activePane = controller.focusedPane;
     final canSendToTerminal = activePane != null && activePane.state == 'running';
+    final focus = _focus;
+    final focusOption =
+        focus != null && focus.command == selected?.command ? focus.option : null;
+    final focusExample =
+        focus != null && focus.command == selected?.command ? focus.example : null;
 
     return ColoredBox(
       color: c.appBg,
@@ -161,6 +154,8 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
                           compact: compact,
                           activeTerminalLabel:
                               canSendToTerminal ? activePane.title : null,
+                          focusOptionIndex: focusOption,
+                          focusExampleIndex: focusExample,
                           onBack: () => controller.selectManual(null),
                           onCopy: _copyCode,
                           onInsertToTerminal:
@@ -174,11 +169,12 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
                           searchController: _searchCtrl,
                           query: _query,
                           selectedCategory: _selectedCategory,
-                          matches: _matches,
                           onSelectCategory: (cat) =>
                               setState(() => _selectedCategory = cat),
                           onResetFilters: _resetFilters,
-                          onOpenManual: controller.selectManual,
+                          onOpenManual: _openManual,
+                          onOpenManualAtOption: _openManualAtOption,
+                          onOpenManualAtExample: _openManualAtExample,
                           onCopySyntax: _copyCode,
                         ),
                 ),
@@ -196,6 +192,9 @@ const _codeStyle = TextStyle(fontFamily: 'JetBrains Mono');
 typedef _CategoryStyle = ({IconData icon, Color accent});
 
 _CategoryStyle _styleForCategory(String category, OrbitColorTokens c) {
+  if (category.contains('诊断')) {
+    return (icon: LucideIcons.radar, accent: const Color(0xFF4FB3C4));
+  }
   if (category.contains('网络') || category.toLowerCase().contains('net')) {
     return (icon: LucideIcons.network, accent: c.accentPrimary);
   }
@@ -206,6 +205,17 @@ _CategoryStyle _styleForCategory(String category, OrbitColorTokens c) {
   }
   if (category.contains('进程') || category.toLowerCase().contains('proc')) {
     return (icon: LucideIcons.cpu, accent: const Color(0xFF67A8E5));
+  }
+  if (category.contains('密钥') || category.contains('安全')) {
+    return (icon: LucideIcons.keyRound, accent: c.warning);
+  }
+  if (category.contains('服务') || category.contains('日志')) {
+    return (icon: LucideIcons.server, accent: const Color(0xFF9C8CE0));
+  }
+  if (category.contains('文件') ||
+      category.contains('磁盘') ||
+      category.contains('存储')) {
+    return (icon: LucideIcons.hardDrive, accent: const Color(0xFF8FB573));
   }
   return (icon: LucideIcons.terminal, accent: c.accentPrimary);
 }
@@ -219,10 +229,11 @@ class _ManualCatalog extends StatelessWidget {
     required this.searchController,
     required this.query,
     required this.selectedCategory,
-    required this.matches,
     required this.onSelectCategory,
     required this.onResetFilters,
     required this.onOpenManual,
+    required this.onOpenManualAtOption,
+    required this.onOpenManualAtExample,
     required this.onCopySyntax,
   });
 
@@ -232,11 +243,179 @@ class _ManualCatalog extends StatelessWidget {
   final TextEditingController searchController;
   final String query;
   final String? selectedCategory;
-  final bool Function(CommandManual, String) matches;
   final ValueChanged<String?> onSelectCategory;
   final VoidCallback onResetFilters;
   final ValueChanged<CommandManual> onOpenManual;
+  final void Function(CommandManual manual, int index) onOpenManualAtOption;
+  final void Function(CommandManual manual, int index) onOpenManualAtExample;
   final Future<void> Function(String) onCopySyntax;
+
+  Widget _buildCatalogList(
+    BuildContext context,
+    List<CommandManual> filtered,
+  ) {
+    if (filtered.isEmpty) {
+      return _HandbookStatusState(
+        icon: LucideIcons.searchX,
+        accent: context.orbit.textMuted,
+        message: strings.t('handbook.noMatch'),
+        actionLabel: strings.t('handbook.resetFilter'),
+        onAction: onResetFilters,
+      );
+    }
+    return ListView(
+      key: const PageStorageKey('command-handbook-list'),
+      primary: false,
+      padding: const EdgeInsets.only(top: 6, bottom: 20),
+      children: [
+        for (var i = 0; i < filtered.length; i++) ...[
+          if (i == 0 || filtered[i].category != filtered[i - 1].category)
+            _CategorySectionHeader(
+              title: filtered[i].category,
+              count: filtered
+                  .where((m) => m.category == filtered[i].category)
+                  .length,
+              strings: strings,
+              first: i == 0,
+            ),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _CommandCatalogCard(
+              manual: filtered[i],
+              strings: strings,
+              compact: compact,
+              onTap: () => onOpenManual(filtered[i]),
+              onCopySyntax: () => onCopySyntax(filtered[i].syntax),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSearchResults(
+    BuildContext context,
+    List<CommandManual> scoped,
+  ) {
+    final c = context.orbit;
+    final needle = query.trim().toLowerCase();
+    final commandMatches = <CommandManual>[];
+    final optionMatches = <(CommandManual, int)>[];
+    final exampleMatches = <(CommandManual, int)>[];
+    for (final manual in scoped) {
+      if (manual.command.toLowerCase().contains(needle) ||
+          manual.summary.toLowerCase().contains(needle) ||
+          manual.category.toLowerCase().contains(needle) ||
+          manual.platform.toLowerCase().contains(needle) ||
+          manual.syntax.toLowerCase().contains(needle)) {
+        commandMatches.add(manual);
+      }
+      for (var i = 0; i < manual.options.length; i++) {
+        final option = manual.options[i];
+        if (option.flag.toLowerCase().contains(needle) ||
+            option.description.toLowerCase().contains(needle) ||
+            (option.example?.toLowerCase().contains(needle) ?? false)) {
+          optionMatches.add((manual, i));
+        }
+      }
+      for (var i = 0; i < manual.examples.length; i++) {
+        final example = manual.examples[i];
+        if (example.title.toLowerCase().contains(needle) ||
+            example.code.toLowerCase().contains(needle) ||
+            example.explanation.toLowerCase().contains(needle) ||
+            (example.note?.toLowerCase().contains(needle) ?? false)) {
+          exampleMatches.add((manual, i));
+        }
+      }
+    }
+    if (commandMatches.isEmpty &&
+        optionMatches.isEmpty &&
+        exampleMatches.isEmpty) {
+      return _HandbookStatusState(
+        icon: LucideIcons.searchX,
+        accent: c.textMuted,
+        message: strings.t('handbook.noMatch'),
+        actionLabel: strings.t('handbook.resetFilter'),
+        onAction: onResetFilters,
+      );
+    }
+    return ListView(
+      key: const ValueKey('handbook-search-results'),
+      primary: false,
+      padding: const EdgeInsets.only(top: 6, bottom: 20),
+      children: [
+        if (commandMatches.isNotEmpty) ...[
+          _SearchSectionHeader(
+            icon: LucideIcons.terminal,
+            accent: c.accentPrimary,
+            title: strings.t('handbook.searchCommands'),
+            count: commandMatches.length,
+            first: true,
+          ),
+          for (final manual in commandMatches)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _CommandCatalogCard(
+                manual: manual,
+                strings: strings,
+                compact: compact,
+                onTap: () => onOpenManual(manual),
+                onCopySyntax: () => onCopySyntax(manual.syntax),
+              ),
+            ),
+        ],
+        if (optionMatches.isNotEmpty) ...[
+          _SearchSectionHeader(
+            icon: LucideIcons.slidersHorizontal,
+            accent: c.accentSecondary,
+            title: strings.t('handbook.searchOptions'),
+            count: optionMatches.length,
+            first: commandMatches.isEmpty,
+          ),
+          for (final (manual, index) in optionMatches)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: _SearchResultRow(
+                key: ValueKey('search-option-${manual.command}-$index'),
+                command: manual.command,
+                title: manual.options[index].flag,
+                titleStyle: _codeStyle.copyWith(
+                  color: c.accentPrimary,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w700,
+                ),
+                subtitle: manual.options[index].description,
+                code: manual.options[index].example,
+                accent: c.accentSecondary,
+                onTap: () => onOpenManualAtOption(manual, index),
+              ),
+            ),
+        ],
+        if (exampleMatches.isNotEmpty) ...[
+          _SearchSectionHeader(
+            icon: LucideIcons.codeXml,
+            accent: c.warning,
+            title: strings.t('handbook.searchExamples'),
+            count: exampleMatches.length,
+            first: commandMatches.isEmpty && optionMatches.isEmpty,
+          ),
+          for (final (manual, index) in exampleMatches)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: _SearchResultRow(
+                key: ValueKey('search-example-${manual.command}-$index'),
+                command: manual.command,
+                title: manual.examples[index].title,
+                subtitle: manual.examples[index].explanation,
+                code: manual.examples[index].code,
+                accent: c.warning,
+                onTap: () => onOpenManualAtExample(manual, index),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -280,9 +459,12 @@ class _ManualCatalog extends StatelessWidget {
         }
         final categories = categoryCounts.keys.toList(growable: false);
 
-        final filtered = manuals
-            .where((m) => matches(m, query))
-            .toList(growable: false);
+        final scoped = selectedCategory == null
+            ? manuals
+            : manuals
+                .where((m) => m.category == selectedCategory)
+                .toList(growable: false);
+        final isSearching = query.trim().isNotEmpty;
 
         final searchField = SizedBox(
           width: compact ? double.infinity : 290,
@@ -442,45 +624,11 @@ class _ManualCatalog extends StatelessWidget {
             const SizedBox(height: 12),
             Divider(height: 1, thickness: 1, color: c.borderSubtle),
             const SizedBox(height: 6),
-            // Grouped command catalog list
+            // Global search results or grouped command catalog list
             Expanded(
-              child: filtered.isEmpty
-                  ? _HandbookStatusState(
-                      icon: LucideIcons.searchX,
-                      accent: c.textMuted,
-                      message: strings.t('handbook.noMatch'),
-                      actionLabel: strings.t('handbook.resetFilter'),
-                      onAction: onResetFilters,
-                    )
-                  : ListView(
-                      key: const PageStorageKey('command-handbook-list'),
-                      primary: false,
-                      padding: const EdgeInsets.only(top: 6, bottom: 20),
-                      children: [
-                        for (var i = 0; i < filtered.length; i++) ...[
-                          if (i == 0 ||
-                              filtered[i].category != filtered[i - 1].category)
-                            _CategorySectionHeader(
-                              title: filtered[i].category,
-                              count: filtered
-                                  .where((m) => m.category == filtered[i].category)
-                                  .length,
-                              strings: strings,
-                              first: i == 0,
-                            ),
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 10),
-                            child: _CommandCatalogCard(
-                              manual: filtered[i],
-                              strings: strings,
-                              compact: compact,
-                              onTap: () => onOpenManual(filtered[i]),
-                              onCopySyntax: () => onCopySyntax(filtered[i].syntax),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
+              child: isSearching
+                  ? _buildSearchResults(context, scoped)
+                  : _buildCatalogList(context, scoped),
             ),
           ],
         );
@@ -633,6 +781,202 @@ class _CategorySectionHeader extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _SearchSectionHeader extends StatelessWidget {
+  const _SearchSectionHeader({
+    required this.icon,
+    required this.accent,
+    required this.title,
+    required this.count,
+    required this.first,
+  });
+
+  final IconData icon;
+  final Color accent;
+  final String title;
+  final int count;
+  final bool first;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Padding(
+      padding: EdgeInsets.only(top: first ? 4 : 14, bottom: 10),
+      child: Semantics(
+        header: true,
+        child: Row(
+          children: [
+            Container(
+              width: 3,
+              height: 15,
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Icon(icon, size: 14, color: accent),
+            const SizedBox(width: 6),
+            Text(
+              title,
+              style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                    color: c.textPrimary,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Container(
+                height: 1,
+                color: c.borderSubtle.withValues(alpha: 0.7),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: c.surface2,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: c.borderSubtle),
+              ),
+              child: Text(
+                '$count',
+                style: TextStyle(
+                  color: c.textMuted,
+                  fontSize: 10.5,
+                  fontFamily: 'JetBrains Mono',
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SearchResultRow extends StatelessWidget {
+  const _SearchResultRow({
+    super.key,
+    required this.command,
+    required this.title,
+    this.titleStyle,
+    this.subtitle,
+    this.code,
+    required this.accent,
+    required this.onTap,
+  });
+
+  final String command;
+  final String title;
+  final TextStyle? titleStyle;
+  final String? subtitle;
+  final String? code;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitInteractiveCard(
+      onTap: onTap,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      borderRadius: 7,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: titleStyle ??
+                      TextStyle(
+                        color: c.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: accent.withValues(alpha: 0.35)),
+                ),
+                child: Text(
+                  command,
+                  style: _codeStyle.copyWith(
+                    color: accent,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(LucideIcons.cornerDownLeft, size: 12, color: c.textMuted),
+            ],
+          ),
+          if (subtitle != null) ...[
+            const SizedBox(height: 5),
+            Text(
+              subtitle!,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: c.textSecondary,
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+          ],
+          if (code != null) ...[
+            const SizedBox(height: 7),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              decoration: BoxDecoration(
+                color: c.terminalBg,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: c.borderSubtle),
+              ),
+              child: Row(
+                children: [
+                  Text(
+                    r'$',
+                    style: _codeStyle.copyWith(
+                      color: accent.withValues(alpha: 0.85),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      code!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _codeStyle.copyWith(
+                        color: c.textSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -906,7 +1250,7 @@ class _MiniStatTag extends StatelessWidget {
   }
 }
 
-class _ManualDetail extends StatelessWidget {
+class _ManualDetail extends StatefulWidget {
   const _ManualDetail({
     super.key,
     required this.manual,
@@ -916,6 +1260,8 @@ class _ManualDetail extends StatelessWidget {
     required this.onBack,
     required this.onCopy,
     required this.onInsertToTerminal,
+    this.focusOptionIndex,
+    this.focusExampleIndex,
   });
 
   final CommandManual manual;
@@ -925,9 +1271,92 @@ class _ManualDetail extends StatelessWidget {
   final VoidCallback onBack;
   final Future<void> Function(String) onCopy;
   final Future<void> Function(String)? onInsertToTerminal;
+  final int? focusOptionIndex;
+  final int? focusExampleIndex;
+
+  @override
+  State<_ManualDetail> createState() => _ManualDetailState();
+}
+
+class _ManualDetailState extends State<_ManualDetail> {
+  late final List<GlobalKey> _optionKeys = List.generate(
+    widget.manual.options.length,
+    (_) => GlobalKey(),
+  );
+  late final List<GlobalKey> _exampleKeys = List.generate(
+    widget.manual.examples.length,
+    (_) => GlobalKey(),
+  );
+  int? _highlightedOption;
+  int? _highlightedExample;
+  Timer? _highlightTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleFocus();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ManualDetail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusOptionIndex != widget.focusOptionIndex ||
+        oldWidget.focusExampleIndex != widget.focusExampleIndex) {
+      _scheduleFocus();
+    }
+  }
+
+  @override
+  void dispose() {
+    _highlightTimer?.cancel();
+    super.dispose();
+  }
+
+  void _scheduleFocus() {
+    final option = widget.focusOptionIndex;
+    final example = widget.focusExampleIndex;
+    if (option == null && example == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final GlobalKey? key;
+      if (option != null) {
+        key = option < _optionKeys.length ? _optionKeys[option] : null;
+      } else {
+        key = example! < _exampleKeys.length ? _exampleKeys[example] : null;
+      }
+      final ctx = key?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.08,
+          duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+          curve: OrbitMotion.out,
+        );
+      }
+      _highlightTimer?.cancel();
+      setState(() {
+        _highlightedOption = option;
+        _highlightedExample = example;
+      });
+      _highlightTimer = Timer(const Duration(milliseconds: 2200), () {
+        if (!mounted) return;
+        setState(() {
+          _highlightedOption = null;
+          _highlightedExample = null;
+        });
+      });
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
+    final manual = widget.manual;
+    final strings = widget.strings;
+    final compact = widget.compact;
+    final activeTerminalLabel = widget.activeTerminalLabel;
+    final onBack = widget.onBack;
+    final onCopy = widget.onCopy;
+    final onInsertToTerminal = widget.onInsertToTerminal;
     final c = context.orbit;
     final catStyle = _styleForCategory(manual.category, c);
 
@@ -996,7 +1425,7 @@ class _ManualDetail extends StatelessWidget {
                       ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 200),
                         child: Text(
-                          activeTerminalLabel!,
+                          activeTerminalLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -1014,12 +1443,15 @@ class _ManualDetail extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 14),
-        // Scrollable manual body (MUST remain the first Scrollable descendant)
+        // Scrollable manual body (MUST remain the first Scrollable descendant).
+        // A Column instead of a lazy list so option/example rows are always
+        // laid out and can be scrolled to by key when jumping from search.
         Expanded(
-          child: ListView(
-            primary: false,
+          child: SingleChildScrollView(
             padding: const EdgeInsets.only(bottom: 28),
-            children: [
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
               // Hero Command Header Card
               Container(
                 padding: EdgeInsets.all(compact ? 16 : 20),
@@ -1182,8 +1614,12 @@ class _ManualDetail extends StatelessWidget {
                             color: c.borderSubtle,
                           ),
                         _OptionRow(
+                          key: _optionKeys[i],
                           option: manual.options[i],
                           compact: compact,
+                          strings: strings,
+                          highlighted: _highlightedOption == i,
+                          onCopyExample: onCopy,
                         ),
                       ],
                     ],
@@ -1204,16 +1640,19 @@ class _ManualDetail extends StatelessWidget {
                     bottom: i == manual.examples.length - 1 ? 0 : 14,
                   ),
                   child: _ExampleCard(
+                    key: _exampleKeys[i],
                     index: i + 1,
                     example: manual.examples[i],
                     strings: strings,
+                    highlighted: _highlightedExample == i,
                     onCopy: () => onCopy(manual.examples[i].code),
                     onInsertToTerminal: onInsertToTerminal == null
                         ? null
-                        : () => onInsertToTerminal!(manual.examples[i].code),
+                        : () => onInsertToTerminal(manual.examples[i].code),
                   ),
                 ),
-            ],
+              ],
+            ),
           ),
         ),
       ],
@@ -1334,10 +1773,20 @@ class _DetailSectionHeading extends StatelessWidget {
 }
 
 class _OptionRow extends StatelessWidget {
-  const _OptionRow({required this.option, required this.compact});
+  const _OptionRow({
+    super.key,
+    required this.option,
+    required this.compact,
+    required this.strings,
+    required this.highlighted,
+    required this.onCopyExample,
+  });
 
   final ManualOption option;
   final bool compact;
+  final OrbitStrings strings;
+  final bool highlighted;
+  final Future<void> Function(String) onCopyExample;
 
   @override
   Widget build(BuildContext context) {
@@ -1368,8 +1817,19 @@ class _OptionRow extends StatelessWidget {
       ),
     );
 
+    final example = option.example == null
+        ? null
+        : _OptionExampleLine(
+            code: option.example!,
+            strings: strings,
+            onCopy: () => onCopyExample(option.example!),
+          );
+
     if (compact) {
-      return Padding(
+      return AnimatedContainer(
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        curve: OrbitMotion.out,
+        color: highlighted ? c.accentPrimarySoft : Colors.transparent,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1377,12 +1837,19 @@ class _OptionRow extends StatelessWidget {
             flagBadge,
             const SizedBox(height: 6),
             desc,
+            if (example != null) ...[
+              const SizedBox(height: 8),
+              example,
+            ],
           ],
         ),
       );
     }
 
-    return Padding(
+    return AnimatedContainer(
+      duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+      curve: OrbitMotion.out,
+      color: highlighted ? c.accentPrimarySoft : Colors.transparent,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1398,7 +1865,83 @@ class _OptionRow extends StatelessWidget {
           Expanded(
             child: Padding(
               padding: const EdgeInsets.only(top: 2),
-              child: desc,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  desc,
+                  if (example != null) ...[
+                    const SizedBox(height: 8),
+                    example,
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OptionExampleLine extends StatelessWidget {
+  const _OptionExampleLine({
+    required this.code,
+    required this.strings,
+    required this.onCopy,
+  });
+
+  final String code;
+  final OrbitStrings strings;
+  final Future<void> Function() onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: c.terminalBg,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: c.borderSubtle),
+      ),
+      child: Row(
+        children: [
+          Text(
+            r'$',
+            style: _codeStyle.copyWith(
+              color: c.accentSecondary.withValues(alpha: 0.9),
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: SelectionArea(
+              child: Text(
+                code,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: _codeStyle.copyWith(
+                  color: c.textSecondary,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Tooltip(
+            message: strings.t('handbook.copy'),
+            child: OrbitPressable(
+              onTap: onCopy,
+              builder: (context, hovered, _) => Padding(
+                padding: const EdgeInsets.all(2),
+                child: Icon(
+                  LucideIcons.copy,
+                  size: 11.5,
+                  color: hovered ? c.accentPrimary : c.textMuted,
+                ),
+              ),
             ),
           ),
         ],
@@ -1409,9 +1952,11 @@ class _OptionRow extends StatelessWidget {
 
 class _ExampleCard extends StatelessWidget {
   const _ExampleCard({
+    super.key,
     required this.index,
     required this.example,
     required this.strings,
+    required this.highlighted,
     required this.onCopy,
     required this.onInsertToTerminal,
   });
@@ -1419,6 +1964,7 @@ class _ExampleCard extends StatelessWidget {
   final int index;
   final ManualExample example;
   final OrbitStrings strings;
+  final bool highlighted;
   final Future<void> Function() onCopy;
   final Future<void> Function()? onInsertToTerminal;
 
@@ -1427,12 +1973,25 @@ class _ExampleCard extends StatelessWidget {
     final c = context.orbit;
     final badgeNum = index.toString().padLeft(2, '0');
 
-    return Container(
+    return AnimatedContainer(
+      duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+      curve: OrbitMotion.out,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: c.surface1,
         borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: c.border),
+        border: Border.all(
+          color: highlighted ? c.accentSecondary : c.border,
+        ),
+        boxShadow: highlighted
+            ? [
+                BoxShadow(
+                  color: c.accentSecondary.withValues(alpha: 0.18),
+                  blurRadius: 16,
+                  offset: const Offset(0, 3),
+                ),
+              ]
+            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

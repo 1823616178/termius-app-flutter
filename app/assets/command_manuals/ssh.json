@@ -1,0 +1,43 @@
+{
+  "command": "ssh",
+  "summary": "建立到远端主机的加密连接，也可做端口转发和连接排障。",
+  "category": "连接与端口",
+  "platform": "Linux / macOS · OpenSSH 客户端",
+  "syntax": "ssh [选项] 用户@主机 [远程命令]",
+  "options": [
+    { "flag": "-p 端口", "description": "指定 SSH 端口，默认 22。", "example": "ssh -p 2222 deploy@10.0.0.8" },
+    { "flag": "-i 私钥", "description": "使用指定私钥文件认证，跳过默认的 id_* 搜索顺序。", "example": "ssh -i ~/.ssh/orbit_ed25519 deploy@10.0.0.8" },
+    { "flag": "-v", "description": "输出调试信息，可叠加为 -vvv 定位失败环节。", "example": "ssh -v deploy@10.0.0.8" },
+    { "flag": "-L 本地端口:目标主机:目标端口", "description": "本地端口转发，经服务器访问内网服务。", "example": "ssh -L 15432:db.internal:5432 deploy@10.0.0.8" },
+    { "flag": "-R 远程端口:目标主机:目标端口", "description": "远程端口转发，把本机或内网服务暴露到服务器侧。", "example": "ssh -R 9000:localhost:3000 deploy@10.0.0.8" },
+    { "flag": "-D 端口", "description": "开启 SOCKS5 动态代理，浏览器可通过它访问远端网络。", "example": "ssh -D 1080 deploy@10.0.0.8" },
+    { "flag": "-J 跳板", "description": "经跳板机连接最终目标，无需手写 ProxyCommand。", "example": "ssh -J ops@jump.example.com deploy@10.10.0.8" },
+    { "flag": "-N", "description": "不打开远程 shell，只保留转发通道。", "example": "ssh -N -L 5000:internal.web:80 deploy@10.0.0.8" },
+    { "flag": "-T", "description": "禁用伪终端分配，适合 git 等只需要数据通道的场景。", "example": "ssh -T deploy@10.0.0.8" },
+    { "flag": "-o 选项", "description": "以命令行方式传入任意配置项，如超时与主机密钥策略。", "example": "ssh -o ConnectTimeout=5 deploy@10.0.0.8" },
+    { "flag": "-C", "description": "开启压缩，慢速链路上可提升交互体验。", "example": "ssh -C deploy@10.0.0.8" },
+    { "flag": "-4 / -6", "description": "强制使用 IPv4 或 IPv6。", "example": "ssh -4 deploy@10.0.0.8" },
+    { "flag": "-q", "description": "安静模式，抑制横幅与警告输出，适合脚本。", "example": "ssh -q deploy@10.0.0.8" },
+    { "flag": "-A", "description": "转发本机 ssh-agent，便于在服务器上继续使用密钥。", "example": "ssh -A deploy@10.0.0.8" },
+    { "flag": "-F 配置文件", "description": "使用指定 ssh_config，隔离不同项目的连接参数。", "example": "ssh -F ./config deploy@10.0.0.8" },
+    { "flag": "-t", "description": "强制分配伪终端，远程执行交互式 sudo 命令时需要。", "example": "ssh -t deploy@10.0.0.8 sudo systemctl status nginx" }
+  ],
+  "examples": [
+    {
+      "title": "排查连接失败原因",
+      "code": "ssh -vvv -p 2222 deploy@10.0.0.8",
+      "explanation": "调试输出会显示版本协商、算法选择和认证顺序。Permission denied (publickey) 说明密钥未配置或被拒绝；卡在密钥交换阶段则多半是网络或防火墙问题。"
+    },
+    {
+      "title": "本地端口转发访问内网服务",
+      "code": "ssh -N -L 8080:internal.db:5432 deploy@10.0.0.8",
+      "explanation": "连接本机 8080 端口即相当于经服务器访问 internal.db:5432。转发随会话存在，-N 表示只建通道不登录。",
+      "note": "-L 默认只监听 127.0.0.1，避免把内网服务暴露到公网；转发敏感服务前先确认监听地址。"
+    },
+    {
+      "title": "经跳板机直连",
+      "code": "ssh -J ops@jump.example.com deploy@10.0.0.8",
+      "explanation": "先登录跳板机再握手目标主机，无需修改 ~/.ssh/config 或手写 ProxyCommand。"
+    }
+  ]
+}

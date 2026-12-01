@@ -1,0 +1,35 @@
+{
+  "command": "df",
+  "summary": "按文件系统查看容量、已用空间和挂载点。",
+  "category": "文件与磁盘",
+  "platform": "Linux · coreutils",
+  "syntax": "df [选项] [路径]",
+  "options": [
+    { "flag": "-h", "description": "以人类可读单位显示容量。", "example": "df -h /" },
+    { "flag": "-H", "description": "以 1000 进制显示容量，与磁盘厂商口径一致。", "example": "df -H" },
+    { "flag": "-i", "description": "查看 inode 使用率。", "example": "df -i /var" },
+    { "flag": "-T", "description": "同时显示文件系统类型。", "example": "df -hT" },
+    { "flag": "-x 类型", "description": "排除指定文件系统，如 -x tmpfs。", "example": "df -h -x tmpfs" },
+    { "flag": "-a", "description": "包含伪文件系统与 0 容量挂载点。", "example": "df -a -h" },
+    { "flag": "--total", "description": "在末尾追加一行总计。", "example": "df -h --total" },
+    { "flag": "-P", "description": "使用 POSIX 格式输出，设备名过长时不会换行。", "example": "df -P" }
+  ],
+  "examples": [
+    {
+      "title": "检查各挂载点的剩余空间",
+      "code": "df -h",
+      "explanation": "Use% 是已用比例，Mounted on 是挂载点。Use% 达到 100% 的挂载点会直接导致写入失败，优先处理。"
+    },
+    {
+      "title": "空间没满却报 No space left on device",
+      "code": "df -i",
+      "explanation": "IUse% 是 inode 使用率，100% 时即使还有容量也无法创建新文件，常见于大量小文件或会话目录。",
+      "note": "删除大量文件后容量不下降，检查是否有已被删除但被进程占用的文件，见 lsof +L1。"
+    },
+    {
+      "title": "确认某个目录属于哪个文件系统",
+      "code": "df -h /var/log",
+      "explanation": "输出该路径所在的文件系统和挂载点，写满告警时用它定位具体分区。"
+    }
+  ]
+}

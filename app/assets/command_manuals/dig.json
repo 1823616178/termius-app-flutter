@@ -1,0 +1,37 @@
+{
+  "command": "dig",
+  "summary": "查询 DNS 记录，可指定服务器并逐级追踪解析过程。",
+  "category": "网络诊断",
+  "platform": "Linux · 安装 bind-utils 或 dnsutils",
+  "syntax": "dig [@服务器] 域名 [类型] [查询选项]",
+  "options": [
+    { "flag": "@服务器", "description": "向指定的 DNS 服务器发起查询，绕过本机配置对比结果。", "example": "dig @8.8.8.8 api.example.com" },
+    { "flag": "+short", "description": "只输出应答内容，适合脚本和快速查看。", "example": "dig +short MX example.com" },
+    { "flag": "+trace", "description": "从根服务器开始逐级追踪，定位是权威记录还是本地缓存问题。", "example": "dig +trace example.com NS" },
+    { "flag": "-x 地址", "description": "反向解析 IP 到 PTR 记录。", "example": "dig -x 192.0.2.10" },
+    { "flag": "+tcp", "description": "强制使用 TCP 查询，验证防火墙对 53/TCP 的放行情况。", "example": "dig +tcp api.example.com" },
+    { "flag": "+noall +answer", "description": "只显示 ANSWER 段，去掉其余段落让输出更聚焦。", "example": "dig +noall +answer api.example.com" },
+    { "flag": "+dnssec", "description": "请求并显示 DNSSEC 签名与验证结果。", "example": "dig +dnssec api.example.com" },
+    { "flag": "+time 秒数", "description": "设置查询超时，快速发现解析服务器无响应。", "example": "dig +time 2 api.example.com" },
+    { "flag": "+tries 次数", "description": "设置重试次数，默认 3 次。", "example": "dig +tries 1 api.example.com" },
+    { "flag": "+norecurse", "description": "关闭递归，直接询问权威服务器是否持有记录。", "example": "dig +norecurse @8.8.8.8 example.com" },
+    { "flag": "-4 / -6", "description": "强制使用 IPv4 或 IPv6 传输查询。", "example": "dig -4 api.example.com" }
+  ],
+  "examples": [
+    {
+      "title": "查看域名的解析结果",
+      "code": "dig +short A api.example.com",
+      "explanation": "逐行输出每个 A 记录的地址。想对比不同递归服务器，用 dig @8.8.8.8 api.example.com 指定服务器再查一次。"
+    },
+    {
+      "title": "判断问题出在权威记录还是本地缓存",
+      "code": "dig +trace api.example.com",
+      "explanation": "输出从根域、顶级域到权威服务器的完整查询链。逐级结果一致说明权威记录正常，异常多半出在本地或运营商 DNS。"
+    },
+    {
+      "title": "反向解析一个内网地址",
+      "code": "dig -x 10.0.0.8 +short",
+      "explanation": "输出该地址的 PTR 记录；结果为空说明没有配置反向域名，日志里会一直显示 IP。"
+    }
+  ]
+}

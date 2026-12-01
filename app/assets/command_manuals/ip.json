@@ -1,0 +1,40 @@
+{
+  "command": "ip",
+  "summary": "查看和管理接口地址、链路状态与路由表。",
+  "category": "网络配置",
+  "platform": "Linux · iproute2",
+  "syntax": "ip [对象] [命令] [参数]",
+  "options": [
+    { "flag": "addr show", "description": "查看接口与地址，取代旧命令 ifconfig。", "example": "ip addr show dev eth0" },
+    { "flag": "addr add", "description": "为接口临时添加地址，立即生效、重启后丢失。", "example": "sudo ip addr add 10.0.1.5/24 dev eth1" },
+    { "flag": "addr del", "description": "删除接口上的指定地址。", "example": "sudo ip addr del 10.0.0.9/24 dev eth0" },
+    { "flag": "link show", "description": "查看链路层状态与 MAC 地址。", "example": "ip link show eth0" },
+    { "flag": "link set up / down", "description": "启用或停用接口。", "example": "sudo ip link set eth0 down" },
+    { "flag": "route show", "description": "查看内核路由表。", "example": "ip route show" },
+    { "flag": "route get 地址", "description": "查询到目标地址实际使用的出口路由。", "example": "ip route get 1.1.1.1" },
+    { "flag": "route add default", "description": "添加默认路由，指定下一跳网关。", "example": "sudo ip route add default via 10.0.0.1" },
+    { "flag": "route del default", "description": "删除默认路由。", "example": "sudo ip route del default" },
+    { "flag": "neigh show", "description": "查看 ARP/邻居表，定位二层地址解析问题。", "example": "ip neigh show" },
+    { "flag": "-br", "description": "紧凑输出，一屏查看所有接口状态。", "example": "ip -br link" },
+    { "flag": "-4 / -6", "description": "限制只显示 IPv4 或 IPv6 信息。", "example": "ip -6 addr show" },
+    { "flag": "-s link", "description": "显示接口的收发包、错误和丢弃统计。", "example": "ip -s link show eth0" }
+  ],
+  "examples": [
+    {
+      "title": "一屏总览接口状态",
+      "code": "ip -br addr",
+      "explanation": "每行一个接口。UP 表示管理状态启用，LOWER_UP 表示链路可用；后面的地址区分 IPv4 与 IPv6。"
+    },
+    {
+      "title": "查看到某地址走哪条出口",
+      "code": "ip route get 10.20.0.8",
+      "explanation": "dev 是出接口，via 是下一跳，src 是本机选定的源地址。多网卡、多路由场景排查首选。"
+    },
+    {
+      "title": "临时添加一个地址",
+      "code": "sudo ip addr add 10.0.0.9/24 dev eth0",
+      "explanation": "立即生效，重启或网络服务重载后丢失。持久化配置应修改 Netplan 等网络管理配置。",
+      "note": "远程主机上修改接口地址可能中断当前 SSH 连接，先准备控制台入口。"
+    }
+  ]
+}

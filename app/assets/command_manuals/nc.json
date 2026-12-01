@@ -1,0 +1,29 @@
+{
+  "command": "nc",
+  "summary": "用最小交互测试 TCP/UDP 端口是否连通。",
+  "category": "连接与端口",
+  "platform": "Linux · netcat（netcat-openbsd 或 ncat）",
+  "syntax": "nc [选项] 主机 端口",
+  "options": [
+    { "flag": "-z", "description": "只探测端口，不发送任何数据。", "example": "nc -z 10.0.0.8 22" },
+    { "flag": "-v", "description": "输出连接过程和结果，排查时建议始终开启。", "example": "nc -zv 10.0.0.8 80" },
+    { "flag": "-w 秒数", "description": "连接超时时间，避免在网络不通时长时间等待。", "example": "nc -zv -w 1 10.0.0.9 9200" },
+    { "flag": "-u", "description": "改用 UDP 探测，需结合 -z 使用。", "example": "nc -zuv -w 2 10.0.0.8 53" },
+    { "flag": "-l", "description": "监听本地端口，充当一次性服务端接收数据。", "example": "nc -l 9000" },
+    { "flag": "-p 端口", "description": "指定本机源端口，个别防火墙按源端口放行时使用。", "example": "nc -p 40000 10.0.0.8 22" },
+    { "flag": "-k", "description": "保持监听，处理完一个连接后继续等待下一个。", "example": "nc -lk 9000" },
+    { "flag": "-N", "description": "从标准输入读到 EOF 后关闭写方向，适合脚本发送请求。", "example": "nc -N 10.0.0.8 9001 < payload.bin" }
+  ],
+  "examples": [
+    {
+      "title": "测试远端 SSH 端口是否开放",
+      "code": "nc -zv -w 3 10.0.0.8 22",
+      "explanation": "输出 succeeded 表示三次握手成功。Connection refused 通常是主机可达但端口没有监听；一直超时则多为防火墙拦截或主机不可达。"
+    },
+    {
+      "title": "一次检查多个业务端口",
+      "code": "for p in 22 80 443; do nc -zv -w 2 10.0.0.8 $p; done",
+      "explanation": "逐个输出每个端口的探测结果。UDP 端口加 -u，但 UDP 无握手，成功只代表数据已发出，不代表服务真的在监听。"
+    }
+  ]
+}

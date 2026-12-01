@@ -1,0 +1,31 @@
+{
+  "command": "du",
+  "summary": "统计目录占用的磁盘空间，定位占空间的大目录。",
+  "category": "文件与磁盘",
+  "platform": "Linux · coreutils",
+  "syntax": "du [选项] [路径]",
+  "options": [
+    { "flag": "-h", "description": "以人类可读单位显示。", "example": "du -h --max-depth=1 /srv" },
+    { "flag": "-s", "description": "只输出汇总总量。", "example": "du -sh /var/log" },
+    { "flag": "-d 深度", "description": "限制统计的目录层级，等价于 --max-depth。", "example": "du -h -d 1 /home" },
+    { "flag": "-x", "description": "不跨越文件系统边界。", "example": "du -h -x -d 1 /mnt/data" },
+    { "flag": "--exclude 模式", "description": "排除匹配的路径，如跳过归档与缓存。", "example": "du -sh --exclude='*.log' /var/log/app" },
+    { "flag": "-c", "description": "在末尾追加总计行。", "example": "du -ch /var/log/*.log" },
+    { "flag": "-a", "description": "连文件一起列出，而不只是目录。", "example": "du -ah -d 1 /srv/share" },
+    { "flag": "-S", "description": "不把子目录大小计入父目录，单独展示各自占用。", "example": "du -hS -d 1 /srv" },
+    { "flag": "--apparent-size", "description": "按文件表面大小统计，而不是实际磁盘块占用。", "example": "du --apparent-size -sh /srv/vm" }
+  ],
+  "examples": [
+    {
+      "title": "找出 /var 下最占空间的目录",
+      "code": "sudo du -h -d 2 /var | sort -rh | head -20",
+      "explanation": "-d 2 统计到两级目录，sort -rh 按人类可读大小倒序，最上面几行就是重点清理对象。"
+    },
+    {
+      "title": "查看单个目录的总大小",
+      "code": "du -sh /var/log/nginx",
+      "explanation": "-s 只输出一行汇总。与 df 结果差距过大时，考虑被删除但仍被进程占用的文件。",
+      "note": "统计大量小文件较慢；加 -x 避免把挂载在该目录下的其他文件系统也算进来。"
+    }
+  ]
+}
