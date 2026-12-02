@@ -623,7 +623,7 @@ void main() {
     await expectCursor(find.byTooltip('最小化'), SystemMouseCursors.click);
     await expectCursor(find.text('Test host'), SystemMouseCursors.click);
     await expectCursor(find.text('Test group'), SystemMouseCursors.click);
-    await expectCursor(find.text('Graphite Orbit'), SystemMouseCursors.move);
+    await expectCursor(find.text('剑来'), SystemMouseCursors.move);
     await expectCursor(
       find.descendant(of: find.byType(HostSidebar), matching: find.byType(TextField)),
       SystemMouseCursors.text,
@@ -686,6 +686,10 @@ void main() {
     expect(tokens.accentPrimary.toARGB32(), 0xFFD4AF63);
     expect(tokens.accentSecondary.toARGB32(), 0xFF5EC4A6);
 
+    expect(OrbitStrings('zh-CN').t('app.name'), '剑来');
+    expect(OrbitStrings('en-US').t('app.name'), '剑来');
+    expect(OrbitStrings('zh-CN').t('typography.headingSample'), '剑来 · 标题预览');
+    expect(OrbitStrings('en-US').t('typography.headingSample'), '剑来 · Heading 标题预览');
     expect(OrbitStrings('zh-CN').t('nav.workspace'), '工作台');
     expect(OrbitStrings('en-US').t('nav.workspace'), 'Workspace');
     expect(formatBytes(1536), '1.50 KB');
@@ -4224,6 +4228,39 @@ void main() {
     expect(controller.noticeMessage, '已复制 ${'tmux osc52 你好'.length} 个字符');
 
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Application brand name displays 剑来 across desktop, mobile, and locales', (
+    tester,
+  ) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1280, 760));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.title, '剑来');
+    expect(find.text('剑来'), findsNWidgets(2));
+
+    // Switch locale to en-US: brand name remains unified as 剑来.
+    await controller.updatePreferences(
+      controller.preferences.copyWith(locale: 'en-US'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('剑来'), findsNWidgets(2));
+
+    // Compact mobile width renders top bar workspace title as 剑来.
+    await tester.binding.setSurfaceSize(const Size(420, 820));
+    await tester.pumpAndSettle();
+    expect(find.text('剑来'), findsAtLeastNWidgets(1));
+
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

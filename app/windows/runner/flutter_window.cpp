@@ -21,7 +21,7 @@ namespace {
 
 constexpr UINT_PTR kFlutterViewKeyGuardSubclassId = 0x4F524249;  // 'ORBI'
 constexpr wchar_t kAppUserModelId[] = L"com.graphite.orbit.GraphiteOrbit";
-constexpr wchar_t kAppDisplayName[] = L"Graphite Orbit";
+constexpr wchar_t kAppDisplayName[] = L"\u5251\u6765";
 
 std::wstring GetCurrentExecutablePath() noexcept {
   std::wstring buffer(MAX_PATH, L'\0');

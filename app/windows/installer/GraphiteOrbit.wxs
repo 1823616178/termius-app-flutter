@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="Graphite Orbit" Manufacturer="Graphite Orbit"
+  <Package Name="剑来" Manufacturer="剑来"
            Version="$(var.ProductVersion)" Scope="perMachine"
            UpgradeCode="E54C39D1-7BF4-4988-A835-C75FF293D410">
     <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="此计算机上已安装更新版本的 Graphite Orbit。" />
+                  DowngradeErrorMessage="此计算机上已安装更新版本的剑来。" />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="OrbitIcon.ico" SourceFile="!(bindpath.payload)\app_icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="OrbitIcon.ico" />
@@ -37,7 +37,7 @@
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
     </UI>
 
-    <Feature Id="GraphiteOrbit" Title="Graphite Orbit">
+    <Feature Id="GraphiteOrbit" Title="剑来">
       <ComponentGroupRef Id="ApplicationFiles" />
     </Feature>
   </Package>
@@ -50,14 +50,14 @@
                exposes "Pin to taskbar" on both Start Menu and Desktop shortcuts, and uses
                the icon embedded in graphite_orbit.exe so pinned icons survive MajorUpgrade. -->
           <Shortcut Id="OrbitStartMenu" Directory="ProgramMenuFolder"
-                    Name="Graphite Orbit" Advertise="no"
-                    Description="Graphite Orbit SSH &amp; SFTP Terminal"
+                    Name="剑来" Advertise="no"
+                    Description="剑来 SSH &amp; SFTP 终端"
                     WorkingDirectory="INSTALLFOLDER">
             <ShortcutProperty Key="System.AppUserModel.ID" Value="com.graphite.orbit.GraphiteOrbit" />
           </Shortcut>
           <Shortcut Id="OrbitDesktop" Directory="DesktopFolder"
-                    Name="Graphite Orbit" Advertise="no"
-                    Description="Graphite Orbit SSH &amp; SFTP Terminal"
+                    Name="剑来" Advertise="no"
+                    Description="剑来 SSH &amp; SFTP 终端"
                     WorkingDirectory="INSTALLFOLDER">
             <ShortcutProperty Key="System.AppUserModel.ID" Value="com.graphite.orbit.GraphiteOrbit" />
           </Shortcut>

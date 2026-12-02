@@ -115,7 +115,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'Graphite Orbit',
+                              s.t('app.name'),
                               style: Theme.of(context).textTheme.titleLarge?.copyWith(fontSize: 22),
                             ),
                             Text(

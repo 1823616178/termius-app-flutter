@@ -41,7 +41,7 @@ Future<void> main() async {
       center: true,
       backgroundColor: Color(0xFF080B0A),
       titleBarStyle: TitleBarStyle.hidden,
-      title: 'Graphite Orbit',
+      title: '剑来',
     );
     await windowManager.waitUntilReadyToShow(options, () async {
       await windowManager.setPreventClose(true);
@@ -170,7 +170,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       iconRequested = true;
       await trayManager.setIcon(Platform.isMacOS ? iconPath : File(iconPath).absolute.path);
       if (Platform.isWindows || Platform.isMacOS) {
-        await trayManager.setToolTip('Graphite Orbit');
+        await trayManager.setToolTip('剑来');
       }
       await _writeTrayMenu(_activityCounts);
       if (!mounted || _quitting) {
@@ -208,7 +208,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     await trayManager.setContextMenu(
       Menu(
         items: [
-          MenuItem(key: 'show', label: '显示 Graphite Orbit'),
+          MenuItem(key: 'show', label: '显示 剑来'),
           MenuItem.separator(),
           MenuItem(
             key: 'status',
@@ -496,7 +496,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         context: ctx,
         animationStyle: OrbitMotion.animationStyleOf(ctx),
         builder: (dialogCtx) => AlertDialog(
-          title: const Text('退出 Graphite Orbit？'),
+          title: const Text('退出 剑来？'),
           content: Text(
             '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
           ),
@@ -795,7 +795,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     return MaterialApp(
       navigatorKey: _navigatorKey,
       debugShowCheckedModeBanner: false,
-      title: 'Graphite Orbit',
+      title: '剑来',
       scrollBehavior: const OrbitScrollBehavior(),
       themeAnimationDuration: OrbitMotion.durationOf(context, kThemeAnimationDuration),
       theme: buildOrbitTheme(
@@ -1021,7 +1021,7 @@ class _MobileTopBar extends StatelessWidget {
   String _pageTitle(WorkbenchController ctrl) {
     final s = ctrl.strings;
     return switch (ctrl.page) {
-      OrbitPage.workspace => 'Graphite Orbit',
+      OrbitPage.workspace => s.t('app.name'),
       OrbitPage.hosts => s.t('nav.hosts'),
       OrbitPage.sftp => s.t('nav.sftp'),
       OrbitPage.handbook => s.t('nav.handbook'),
