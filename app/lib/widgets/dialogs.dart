@@ -1715,13 +1715,10 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                             ElevatedButton.icon(
                               onPressed: _saving ? null : _submit,
                               icon: _saving
-                                  ? SizedBox(
-                                      width: 13,
-                                      height: 13,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 1.8,
-                                        color: c.textOnAccent,
-                                      ),
+                                  ? OrbitMini3dIndicator(
+                                      size: 14,
+                                      color: c.textOnAccent,
+                                      coreColor: c.textOnAccent,
                                     )
                                   : const Icon(LucideIcons.check, size: 15),
                               label: Text(_saving ? '保存中...' : '保存主机'),

@@ -2148,7 +2148,7 @@ class _SftpPageState extends State<SftpPage> {
                                               ? const Center(
                                                   child: Orbit3dLoadingIndicator(
                                                     key: ValueKey('sftp-page-dir-loading-3d'),
-                                                    size: 78,
+                                                    size: 124,
                                                     label: '正在加载目录...',
                                                   ),
                                                 )

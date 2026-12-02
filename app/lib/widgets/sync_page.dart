@@ -8,6 +8,7 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 
 class SyncPage extends StatefulWidget {
   const SyncPage({super.key, required this.controller});
@@ -350,7 +351,14 @@ class _SyncPageState extends State<SyncPage> {
                               (busy || st.phase == 'syncing' || st.readOnlyRemoteSchema)
                                   ? null
                                   : ctrl.syncNow,
-                          icon: const Icon(LucideIcons.refreshCw, size: 14),
+                          icon: st.phase == 'syncing'
+                              ? OrbitMini3dIndicator(
+                                  size: 14,
+                                  authenticating: true,
+                                  color: c.accentPrimary,
+                                  coreColor: c.accentSecondary,
+                                )
+                              : const Icon(LucideIcons.refreshCw, size: 14),
                           label: Text(
                             st.phase == 'syncing' ? '同步中...' : '立即同步',
                           ),
@@ -730,13 +738,22 @@ class _SyncPageState extends State<SyncPage> {
                     onPressed: busy || (insecureWarn && !_allowInsecureHttp)
                         ? null
                         : _submitAuth,
-                    child: Text(
-                      busy
-                          ? '正在连接...'
-                          : _authMode == 'register'
-                              ? '注册并连接'
-                              : '登录并连接',
-                    ),
+                    child: busy
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              OrbitMini3dIndicator(
+                                size: 14,
+                                color: c.accentPrimary,
+                                coreColor: c.accentSecondary,
+                              ),
+                              const SizedBox(width: 8),
+                              const Text('正在连接...'),
+                            ],
+                          )
+                        : Text(
+                            _authMode == 'register' ? '注册并连接' : '登录并连接',
+                          ),
                   ),
                 ),
               ],
@@ -1318,13 +1335,28 @@ class _SyncPageState extends State<SyncPage> {
               OutlinedButton.icon(
                 onPressed:
                     ctrl.syncManageLoading ? null : ctrl.loadSyncManageData,
-                icon: const Icon(LucideIcons.refreshCw, size: 13),
+                icon: ctrl.syncManageLoading
+                    ? const OrbitMini3dIndicator(size: 13)
+                    : const Icon(LucideIcons.refreshCw, size: 13),
                 label: const Text('刷新'),
               ),
             ],
           ),
           const SizedBox(height: 12),
-          if (_manageTab == 'devices')
+          if (ctrl.syncManageLoading &&
+              ((_manageTab == 'devices' && ctrl.syncDevices.isEmpty) ||
+                  (_manageTab != 'devices' && ctrl.syncRevisions.isEmpty)))
+            const Center(
+              child: Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Orbit3dLoadingIndicator(
+                  key: ValueKey('sync-manage-loading-3d'),
+                  size: 100,
+                  label: '正在加载同步记录...',
+                ),
+              ),
+            )
+          else if (_manageTab == 'devices')
             ctrl.syncDevices.isEmpty
                 ? Text(
                     '暂无设备记录',

@@ -9,6 +9,7 @@ import '../state/workbench_controller.dart';
 import '../theme/flutter_material.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
+import 'ssh_connecting_3d.dart';
 
 typedef _ManualFocus = ({String command, int? option, int? example});
 
@@ -433,14 +434,10 @@ class _ManualCatalog extends StatelessWidget {
         }
         final manuals = snapshot.data;
         if (manuals == null) {
-          return Center(
-            child: SizedBox(
-              width: 24,
-              height: 24,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: c.accentPrimary,
-              ),
+          return const Center(
+            child: Orbit3dLoadingIndicator(
+              key: ValueKey('handbook-loading-3d'),
+              size: 120,
             ),
           );
         }

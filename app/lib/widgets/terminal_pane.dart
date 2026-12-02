@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -873,9 +874,7 @@ class _MobileExtraKeysBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+            child: _DesktopExtraKeysScrollView(
               children: [
                 _ExtraKeyChip(label: 'ESC', onTap: () => onSend('\x1b')),
                 _ExtraKeyChip(label: 'TAB', onTap: () => onSend('\t')),
@@ -925,6 +924,70 @@ class _MobileExtraKeysBar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _DesktopExtraKeysScrollView extends StatefulWidget {
+  const _DesktopExtraKeysScrollView({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  State<_DesktopExtraKeysScrollView> createState() =>
+      _DesktopExtraKeysScrollViewState();
+}
+
+class _DesktopExtraKeysScrollViewState
+    extends State<_DesktopExtraKeysScrollView> {
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _scrollBy(double delta) {
+    final position = _scrollController.position;
+    if (!position.hasContentDimensions) return;
+    final next = (position.pixels + delta).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if (next == position.pixels) return;
+    _scrollController.jumpTo(next);
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (!isDesktopPlatform ||
+        event is! PointerScrollEvent ||
+        event.scrollDelta.dx != 0 ||
+        event.scrollDelta.dy == 0 ||
+        !_scrollController.hasClients) {
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      _scrollBy(event.scrollDelta.dy);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final behavior = ScrollConfiguration.of(context);
+    final dragDevices = <PointerDeviceKind>{...behavior.dragDevices};
+    if (isDesktopPlatform) dragDevices.add(PointerDeviceKind.mouse);
+    return Listener(
+      onPointerSignal: _handlePointerSignal,
+      child: ScrollConfiguration(
+        behavior: behavior.copyWith(dragDevices: dragDevices),
+        child: ListView(
+          controller: _scrollController,
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          children: widget.children,
+        ),
       ),
     );
   }

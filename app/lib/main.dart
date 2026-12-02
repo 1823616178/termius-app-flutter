@@ -26,6 +26,7 @@ import 'widgets/orbit_ui.dart';
 import 'widgets/settings_page.dart';
 import 'widgets/sftp_page.dart';
 import 'widgets/split_workspace.dart';
+import 'widgets/ssh_connecting_3d.dart';
 import 'widgets/sync_page.dart';
 import 'widgets/title_bar.dart';
 import 'widgets/workspace_drag.dart';
@@ -770,7 +771,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                             ),
                           )
                         : !ctrl.initialized
-                            ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                            ? const Center(
+                                child: Orbit3dLoadingIndicator(
+                                  key: ValueKey('app-init-loading-3d'),
+                                  size: 156,
+                                  label: '正在唤醒 剑来 内核...',
+                                ),
+                              )
                             : _buildActivePage(shellCtx, horizontal: true),
                   ),
                 ],
@@ -850,7 +857,11 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                     )
                                   : !ctrl.initialized
                                       ? const Center(
-                                          child: CircularProgressIndicator(strokeWidth: 2),
+                                          child: Orbit3dLoadingIndicator(
+                                            key: ValueKey('app-init-loading-3d'),
+                                            size: 184,
+                                            label: '正在唤醒 剑来 内核...',
+                                          ),
                                         )
                                       : Row(
                                           children: [

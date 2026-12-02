@@ -1049,7 +1049,7 @@ class _SftpDrawerState extends State<SftpDrawer> {
                                     ? const Center(
                                         child: Orbit3dLoadingIndicator(
                                           key: ValueKey('sftp-drawer-dir-loading-3d'),
-                                          size: 72,
+                                          size: 108,
                                           label: '正在加载目录...',
                                         ),
                                       )

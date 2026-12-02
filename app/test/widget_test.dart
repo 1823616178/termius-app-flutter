@@ -137,6 +137,31 @@ Future<TestGesture> _startTerminalDrag(WidgetTester tester, Finder source) async
   return gesture;
 }
 
+Future<(_FakeOrbitBridge, ScrollableState, Finder)> _pumpDesktopExtraKeys(
+  WidgetTester tester,
+) async {
+  _mockSupportDirectory();
+  await tester.binding.setSurfaceSize(const Size(700, 500));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final bridge = _FakeOrbitBridge();
+  final controller = WorkbenchController(bridge);
+  addTearDown(controller.dispose);
+  addTearDown(() => tester.pumpWidget(const SizedBox.shrink()));
+  await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+  await tester.pumpAndSettle();
+  await _openTerminal(controller, 'deploy');
+  await tester.pumpAndSettle();
+  final list = find.descendant(
+    of: find.byType(TerminalPaneWidget),
+    matching: find.byWidgetPredicate(
+      (widget) => widget is ListView && widget.scrollDirection == Axis.horizontal,
+    ),
+  );
+  expect(list, findsOneWidget);
+  final scrollable = find.descendant(of: list, matching: find.byType(Scrollable));
+  return (bridge, tester.state<ScrollableState>(scrollable), list);
+}
+
 void main() {
   // Asset futures must belong to the current widget test's fake async zone.
   setUp(() => rootBundle.clear());
@@ -1554,6 +1579,43 @@ void main() {
     expect(find.byType(SyncPage), findsOneWidget);
     expect(bridge.calls.any((c) => c.$1 == 'syncListDevices'), isTrue);
     expect(bridge.calls.any((c) => c.$1 == 'syncListRevisions'), isTrue);
+  });
+
+  testWidgets('Desktop terminal extra keys scroll horizontally with the mouse wheel', (tester) async {
+    final (bridge, scrollable, list) = await _pumpDesktopExtraKeys(tester);
+    expect(scrollable.position.maxScrollExtent, greaterThan(0));
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: tester.getCenter(list)));
+
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, 120)));
+    await tester.pump();
+    expect(scrollable.position.pixels, closeTo(120, 0.001));
+
+    await tester.sendEventToBinding(mouse.scroll(const Offset(0, -240)));
+    await tester.pump();
+    expect(scrollable.position.pixels, 0);
+    expect(
+      bridge.calls.where((call) => call.$1 == 'scrollTerminal'),
+      isEmpty,
+    );
+    await tester.sendEventToBinding(mouse.removePointer());
+  });
+
+  testWidgets('Desktop terminal extra keys can be dragged with the mouse', (tester) async {
+    final (_, scrollable, list) = await _pumpDesktopExtraKeys(tester);
+    expect(scrollable.position.maxScrollExtent, greaterThan(0));
+    expect(
+      ScrollConfiguration.of(tester.element(list)).dragDevices,
+      contains(PointerDeviceKind.mouse),
+    );
+    await tester.drag(
+      list,
+      const Offset(-140, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pump();
+
+    expect(scrollable.position.pixels, greaterThan(0));
   });
 
   testWidgets('Compact mobile layout renders all pages and terminal extra keys without overflow', (tester) async {

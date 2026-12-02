@@ -1027,7 +1027,7 @@ class _SftpPreviewEditorDialogState extends State<SftpPreviewEditorDialog> {
                 child: _loading
                     ? const Center(
                         child: Orbit3dLoadingIndicator(
-                          size: 72,
+                          size: 116,
                           label: '正在加载文件预览...',
                         ),
                       )

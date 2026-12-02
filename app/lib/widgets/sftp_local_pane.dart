@@ -743,7 +743,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                   axis: Axis.vertical,
                   distance: 6.0,
                   child: _showLoadingIndicator
-                      ? const Center(child: Orbit3dLoadingIndicator(size: 64))
+                      ? const Center(child: Orbit3dLoadingIndicator(size: 104))
                       : visible.isEmpty
                           ? Center(
                               child: Text(
