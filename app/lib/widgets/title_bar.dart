@@ -44,7 +44,7 @@ class OrbitTitleBar extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Text(
-            'Graphite Orbit',
+            controller.strings.t('app.name'),
             style: TextStyle(
               color: c.textPrimary,
               fontSize: 12.5,

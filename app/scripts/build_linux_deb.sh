@@ -28,7 +28,7 @@ usage() {
   cat <<'EOF'
 Usage: bash scripts/build_linux_deb.sh [options]
 
-Build Graphite Orbit for Linux x86_64 and package it as an amd64 DEB.
+Build 剑来 (graphite-orbit) for Linux x86_64 and package it as an amd64 DEB.
 
 Options:
   --version major.minor.patch  Override the version from pubspec.yaml
@@ -287,8 +287,8 @@ cat > "$desktop_dir/$APP_ID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Graphite Orbit
-Comment=SSH and SFTP terminal workbench
+Name=剑来
+Comment=剑来 SSH and SFTP terminal workbench
 Exec=$INSTALL_DIR/graphite_orbit
 Icon=$APP_ID
 Terminal=false
@@ -305,7 +305,7 @@ chmod 0755 "$app_install_dir/graphite_orbit"
 mkdir -p -- "$work_dir/debian"
 cat > "$work_dir/debian/control" <<EOF
 Source: $PACKAGE_NAME
-Maintainer: Graphite Orbit
+Maintainer: 剑来
 
 Package: $PACKAGE_NAME
 Architecture: $DEB_ARCH
@@ -331,11 +331,11 @@ Version: $version
 Section: utils
 Priority: optional
 Architecture: $DEB_ARCH
-Maintainer: Graphite Orbit
+Maintainer: 剑来
 Installed-Size: $installed_size
 Depends: $dependencies
-Description: Graphite Orbit SSH and SFTP terminal
- Graphite Orbit is a lightweight desktop SSH and SFTP terminal workbench.
+Description: 剑来 SSH and SFTP terminal
+ 剑来 is a lightweight desktop SSH and SFTP terminal workbench.
 EOF
 
 printf '[4/4] Building and checking the DEB\n'
