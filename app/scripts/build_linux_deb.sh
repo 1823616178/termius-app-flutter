@@ -6,6 +6,8 @@ readonly APP_ID="com.graphite.orbit.graphite_orbit"
 readonly RUST_TARGET="x86_64-unknown-linux-gnu"
 readonly DEB_ARCH="amd64"
 readonly INSTALL_DIR="/opt/graphite-orbit"
+readonly FLUTTER_INSTALL_VERSION="3.50.1"
+readonly FLUTTER_INSTALL_CHANNEL="stable"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source_app_dir="$(cd -- "$script_dir/.." && pwd -P)"
@@ -17,7 +19,9 @@ build_dir="$app_dir/build"
 output_dir="$source_app_dir/build/installers"
 version=""
 flutter_sdk=""
+install_flutter_requested=false
 work_dir=""
+install_work_dir=""
 output_tmp=""
 
 usage() {
@@ -28,7 +32,8 @@ Build Graphite Orbit for Linux x86_64 and package it as an amd64 DEB.
 
 Options:
   --version major.minor.patch  Override the version from pubspec.yaml
-  --flutter-sdk PATH          Use PATH/bin/flutter instead of PATH lookup
+  --flutter-sdk PATH          Use or install a native Linux Flutter SDK at PATH
+  --install-flutter           Install Flutter 3.50.1 stable if the SDK is missing
   -h, --help                  Show this help
 EOF
 }
@@ -39,6 +44,9 @@ die() {
 }
 
 cleanup() {
+  if [[ -n "$install_work_dir" && -d "$install_work_dir" ]]; then
+    rm -rf -- "$install_work_dir"
+  fi
   if [[ -n "$work_dir" && -d "$work_dir" ]]; then
     rm -rf -- "$work_dir"
   fi
@@ -60,6 +68,34 @@ assert_control_line() {
   grep -Fqx -- "$2" "$1" || die "DEB control is missing: $2"
 }
 
+install_flutter() {
+  local destination="$1"
+  local archive_url="https://storage.googleapis.com/flutter_infra_release/releases/$FLUTTER_INSTALL_CHANNEL/linux/flutter_linux_${FLUTTER_INSTALL_VERSION}-${FLUTTER_INSTALL_CHANNEL}.tar.xz"
+  local archive
+
+  [[ ! -e "$destination" ]] || \
+    die "Flutter SDK destination already exists and is not a valid SDK; refusing to overwrite: $destination"
+  for tool in curl tar xz; do
+    require_command "$tool"
+  done
+  mkdir -p -- "$(dirname -- "$destination")"
+  install_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/graphite-orbit-flutter-XXXXXXXX")"
+  archive="$install_work_dir/flutter.tar.xz"
+  printf 'Downloading Flutter %s %s\n' "$FLUTTER_INSTALL_VERSION" "$FLUTTER_INSTALL_CHANNEL"
+  curl -fL --retry 3 --output "$archive" "$archive_url"
+  tar -xJf "$archive" -C "$install_work_dir"
+  [[ -x "$install_work_dir/flutter/bin/flutter" ]] || \
+    die "the Flutter archive does not contain an executable bin/flutter"
+  [[ -x "$install_work_dir/flutter/bin/cache/dart-sdk/bin/dart" ]] || \
+    die "the Flutter archive does not contain a native Linux Dart SDK"
+  [[ ! -e "$install_work_dir/flutter/bin/cache/dart-sdk/bin/dart.exe" ]] || \
+    die "the downloaded archive contains a Windows Dart SDK"
+  mv -T -- "$install_work_dir/flutter" "$destination"
+  printf 'Installed Flutter SDK: %s\n' "$destination"
+  rm -rf -- "$install_work_dir"
+  install_work_dir=""
+}
+
 while (($# > 0)); do
   case "$1" in
     --version)
@@ -71,6 +107,10 @@ while (($# > 0)); do
       (($# >= 2)) || die "--flutter-sdk requires a path"
       flutter_sdk="$2"
       shift 2
+      ;;
+    --install-flutter)
+      install_flutter_requested=true
+      shift
       ;;
     -h|--help)
       usage
@@ -100,21 +140,71 @@ if [[ -x "$HOME/.cargo/bin/cargo" ]]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-if [[ -n "$flutter_sdk" ]]; then
-  [[ -d "$flutter_sdk" ]] || die "Flutter SDK directory was not found: $flutter_sdk"
-  flutter_sdk="$(cd -- "$flutter_sdk" && pwd -P)"
-  flutter="$flutter_sdk/bin/flutter"
-  [[ -f "$flutter" && -x "$flutter" ]] || die "Flutter executable was not found: $flutter"
-else
-  flutter="$(command -v flutter || true)"
-  [[ -n "$flutter" ]] || die "Flutter was not found; use --flutter-sdk PATH"
-  flutter_sdk="$(cd -- "$(dirname -- "$flutter")/.." && pwd -P)"
+require_command readlink
+
+if [[ -z "$flutter_sdk" && -x "$HOME/.local/opt/flutter/bin/flutter" ]]; then
+  flutter_sdk="$HOME/.local/opt/flutter"
 fi
+if [[ -z "$flutter_sdk" ]]; then
+  flutter="$(command -v flutter || true)"
+  if [[ -n "$flutter" ]]; then
+    flutter="$(readlink -f -- "$flutter")"
+    flutter_sdk="$(cd -- "$(dirname -- "$flutter")/.." && pwd -P)"
+    if [[ "$install_flutter_requested" == true && -f "$flutter_sdk/bin/cache/dart-sdk/bin/dart.exe" ]]; then
+      flutter_sdk="$HOME/.local/opt/flutter"
+    fi
+  fi
+fi
+if [[ -n "$flutter_sdk" ]]; then
+  flutter_sdk="$(readlink -m -- "$flutter_sdk")"
+  if [[ ! -d "$flutter_sdk" ]]; then
+    if [[ "$install_flutter_requested" == true ]]; then
+      install_flutter "$flutter_sdk"
+    else
+      die "Flutter SDK not found: $flutter_sdk; rerun with --install-flutter to install it"
+    fi
+  fi
+else
+  if [[ "$install_flutter_requested" == true ]]; then
+    flutter_sdk="$HOME/.local/opt/flutter"
+    install_flutter "$flutter_sdk"
+  else
+    die "Flutter was not found; use --flutter-sdk PATH or --install-flutter"
+  fi
+fi
+
+flutter="$flutter_sdk/bin/flutter"
+[[ -f "$flutter" && -x "$flutter" ]] || die "Flutter executable was not found: $flutter"
+flutter="$(readlink -f -- "$flutter")"
+flutter_sdk="$(cd -- "$(dirname -- "$flutter")/.." && pwd -P)"
+dart_executable="$flutter_sdk/bin/cache/dart-sdk/bin/dart"
 if [[ -f "$flutter_sdk/bin/cache/dart-sdk/bin/dart.exe" ]]; then
   die "Windows Flutter SDK detected: $flutter_sdk; use a native Linux Flutter SDK with --flutter-sdk PATH"
 fi
+[[ -f "$dart_executable" && -x "$dart_executable" ]] || \
+  die "native Linux Dart executable was not found: $dart_executable"
 
-for tool in cargo cmake ninja clang clang++ pkg-config dpkg-deb dpkg-shlibdeps sha256sum grep readlink tar; do
+if ! flutter_version_output="$("$flutter" --version 2>&1)"; then
+  printf '%s\n' "$flutter_version_output" >&2
+  die "Flutter SDK could not run on this Linux host: $flutter_sdk"
+fi
+[[ "$flutter_version_output" =~ Flutter[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]] || \
+  die "could not determine the Flutter version for: $flutter_sdk"
+flutter_version="${BASH_REMATCH[1]}"
+if ! dart_version_output="$("$dart_executable" --version 2>&1)"; then
+  printf '%s\n' "$dart_version_output" >&2
+  die "Dart SDK could not run on this Linux host: $dart_executable"
+fi
+[[ "$dart_version_output" =~ Dart[[:space:]]SDK[[:space:]]version:[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]] || \
+  die "could not determine the Dart version for: $flutter_sdk"
+dart_version="${BASH_REMATCH[1]}"
+export PATH="$flutter_sdk/bin:$PATH"
+printf 'Flutter SDK: %s\nFlutter version: %s\nDart version: %s\n' \
+  "$flutter_sdk" "$flutter_version" "$dart_version"
+"$flutter" doctor -v || \
+  printf 'warning: flutter doctor did not complete; continuing with direct Linux toolchain checks\n' >&2
+
+for tool in cargo cmake ninja clang clang++ pkg-config dpkg-deb dpkg-shlibdeps sha256sum grep tar; do
   require_command "$tool"
 done
 pkg-config --exists gtk+-3.0 || die "GTK3 development files are required (libgtk-3-dev)"
