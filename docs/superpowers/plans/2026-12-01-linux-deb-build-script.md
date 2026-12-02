@@ -439,3 +439,337 @@ find /mnt/g/code/termius-app-flutter/app/build -maxdepth 1 -name ".deb-*" -print
 ```
 
 Expected: 测试安装被移除，没有遗留 `.deb-*` staging 目录；不触碰用户已有的源代码修改。保留最终 DEB 和被 `.gitignore` 排除的构建产物，删除本次测试产生的临时日志和解包目录。
+
+---
+
+## Flutter 环境检查与安装补充计划
+
+以下任务在现有脚本上迭代。保持当前 main 工作区，不创建 worktree，不派生子代理，不执行 git commit。
+
+### Task 4: 原生 Linux Flutter 环境检查
+
+**Files:**
+- Modify: `app/scripts/build_linux_deb.sh`
+- Test: 命令行黑盒测试，不新增测试脚手架
+
+- [ ] **Step 1: 先运行默认 SDK 选择的失败测试**
+
+在 WSL 中用 Cargo 桩截断后续构建，只验证 Flutter 环境阶段：
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+cargo() { return 97; }
+export -f cargo
+set +e
+output="$(bash scripts/build_linux_deb.sh 2>&1)"
+status=$?
+set -e
+printf "%s\n" "$output"
+[[ "$status" -eq 97 ]]
+[[ "$output" == *"Flutter SDK: $HOME/.local/opt/flutter"* ]]
+[[ "$output" == *"Flutter version: 3.50.1"* ]]
+[[ "$output" == *"Dart version: 3.14.0"* ]]
+[[ "$output" != *"not inside your current Flutter SDK"* ]]
+'
+```
+
+Expected: FAIL；旧脚本默认选择 `/mnt/c/tools/flutter`，尚未选择并验证原生 SDK。随后验证显式 Windows SDK 仍在 Cargo 前失败：
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+cargo() { return 97; }
+export -f cargo
+set +e
+output="$(bash scripts/build_linux_deb.sh --flutter-sdk /mnt/c/tools/flutter 2>&1)"
+status=$?
+set -e
+printf "%s\n" "$output"
+[[ "$status" -eq 1 ]]
+[[ "$output" == *"Windows Flutter SDK detected"* ]]
+[[ "$output" != *"Building Rust"* ]]
+'
+```
+
+- [ ] **Step 2: 实现参数、SDK 选择和实际版本检查**
+
+在脚本顶部增加：
+
+```bash
+readonly FLUTTER_INSTALL_VERSION="3.50.1"
+readonly FLUTTER_INSTALL_CHANNEL="stable"
+```
+
+在 `work_dir=""` 附近增加：
+
+```bash
+install_flutter_requested=false
+install_work_dir=""
+```
+
+帮助中增加：
+
+```text
+  --flutter-sdk PATH          Use or install a native Linux Flutter SDK at PATH
+  --install-flutter           Install Flutter 3.50.1 stable if the SDK is missing
+```
+
+参数解析增加：
+
+```bash
+    --install-flutter)
+      install_flutter_requested=true
+      shift
+      ;;
+```
+
+cleanup 开头增加：
+
+```bash
+  if [[ -n "$install_work_dir" && -d "$install_work_dir" ]]; then
+    rm -rf -- "$install_work_dir"
+  fi
+```
+
+将原来的 Flutter 选择块替换为以下逻辑。`install_flutter` 函数由 Task 5 定义；本任务测试不请求安装，因此不会提前调用它。
+
+```bash
+require_command readlink
+
+if [[ -z "$flutter_sdk" && -x "$HOME/.local/opt/flutter/bin/flutter" ]]; then
+  flutter_sdk="$HOME/.local/opt/flutter"
+fi
+if [[ -z "$flutter_sdk" ]]; then
+  flutter="$(command -v flutter || true)"
+  if [[ -n "$flutter" ]]; then
+    flutter="$(readlink -f -- "$flutter")"
+    flutter_sdk="$(cd -- "$(dirname -- "$flutter")/.." && pwd -P)"
+  fi
+fi
+if [[ -n "$flutter_sdk" ]]; then
+  flutter_sdk="$(readlink -m -- "$flutter_sdk")"
+  if [[ ! -d "$flutter_sdk" ]]; then
+    if [[ "$install_flutter_requested" == true ]]; then
+      install_flutter "$flutter_sdk"
+    else
+      die "Flutter SDK not found: $flutter_sdk; rerun with --install-flutter to install it"
+    fi
+  fi
+else
+  if [[ "$install_flutter_requested" == true ]]; then
+    flutter_sdk="$HOME/.local/opt/flutter"
+    install_flutter "$flutter_sdk"
+  else
+    die "Flutter was not found; use --flutter-sdk PATH or --install-flutter"
+  fi
+fi
+
+flutter="$flutter_sdk/bin/flutter"
+[[ -f "$flutter" && -x "$flutter" ]] || die "Flutter executable was not found: $flutter"
+flutter="$(readlink -f -- "$flutter")"
+flutter_sdk="$(cd -- "$(dirname -- "$flutter")/.." && pwd -P)"
+dart_executable="$flutter_sdk/bin/cache/dart-sdk/bin/dart"
+if [[ -f "$flutter_sdk/bin/cache/dart-sdk/bin/dart.exe" ]]; then
+  die "Windows Flutter SDK detected: $flutter_sdk; use a native Linux Flutter SDK with --flutter-sdk PATH"
+fi
+[[ -f "$dart_executable" && -x "$dart_executable" ]] || \
+  die "native Linux Dart executable was not found: $dart_executable"
+
+if ! flutter_version_output="$("$flutter" --version 2>&1)"; then
+  printf '%s\n' "$flutter_version_output" >&2
+  die "Flutter SDK could not run on this Linux host: $flutter_sdk"
+fi
+[[ "$flutter_version_output" =~ Flutter[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]] || \
+  die "could not determine the Flutter version for: $flutter_sdk"
+flutter_version="${BASH_REMATCH[1]}"
+if ! dart_version_output="$("$dart_executable" --version 2>&1)"; then
+  printf '%s\n' "$dart_version_output" >&2
+  die "Dart SDK could not run on this Linux host: $dart_executable"
+fi
+[[ "$dart_version_output" =~ Dart[[:space:]]SDK[[:space:]]version:[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]] || \
+  die "could not determine the Dart version for: $flutter_sdk"
+dart_version="${BASH_REMATCH[1]}"
+export PATH="$flutter_sdk/bin:$PATH"
+printf 'Flutter SDK: %s\nFlutter version: %s\nDart version: %s\n' \
+  "$flutter_sdk" "$flutter_version" "$dart_version"
+"$flutter" doctor -v || \
+  printf 'warning: flutter doctor did not complete; continuing with direct Linux toolchain checks\n' >&2
+```
+
+在后面的工具检查列表中移除重复的 `readlink`，保留 `tar`。不要调用 `flutter config`，也不要要求 Android SDK 或 Chrome。
+
+- [ ] **Step 3: 重跑默认与 Windows SDK 测试并检查语法**
+
+运行 Step 1 的两段命令，再运行：
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+bash -n scripts/build_linux_deb.sh
+bash scripts/build_linux_deb.sh --help
+'
+```
+
+Expected: 默认调用选中 `$HOME/.local/opt/flutter`、打印 Flutter/Dart 版本、doctor 不再报告 PATH 指向其他 SDK，并到达 Cargo 桩状态 97；Windows SDK 在 Cargo 前退出 1；帮助包含 `--install-flutter`。
+
+### Task 5: 显式 Flutter 下载安装
+
+**Files:**
+- Modify: `app/scripts/build_linux_deb.sh`
+- Test: WSL 独立临时 SDK，不改动现有 `$HOME/.local/opt/flutter`
+
+- [ ] **Step 1: 验证缺失 SDK 且未授权安装时失败**
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+test_root="$(mktemp -d "$HOME/.cache/graphite-orbit-flutter-missing-XXXXXXXX")"
+trap '\''rm -rf -- "$test_root"'\'' EXIT
+cargo() { return 97; }
+export -f cargo
+set +e
+output="$(bash scripts/build_linux_deb.sh --flutter-sdk "$test_root/flutter" 2>&1)"
+status=$?
+set -e
+printf "%s\n" "$output"
+[[ "$status" -eq 1 ]]
+[[ "$output" == *"--install-flutter"* ]]
+[[ "$output" != *"Building Rust"* ]]
+'
+```
+
+Expected: PASS；明确提示 `--install-flutter`，没有下载、安装或 Cargo 构建。
+
+- [ ] **Step 2: 在真实安装前确认当前实现失败**
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+test_root="$(mktemp -d "$HOME/.cache/graphite-orbit-flutter-install-XXXXXXXX")"
+trap '\''rm -rf -- "$test_root"'\'' EXIT
+cargo() { return 97; }
+export -f cargo
+set +e
+output="$(TMPDIR="$test_root" bash scripts/build_linux_deb.sh --flutter-sdk "$test_root/flutter" --install-flutter 2>&1)"
+status=$?
+set -e
+printf "%s\n" "$output"
+[[ "$status" -eq 97 ]]
+[[ -x "$test_root/flutter/bin/flutter" ]]
+[[ "$output" == *"Installed Flutter SDK: $test_root/flutter"* ]]
+'
+```
+
+Expected: FAIL；安装函数尚未实现。若意外进入下载，停止该测试并检查函数定义顺序，不保留临时 SDK。
+
+- [ ] **Step 3: 实现不覆盖现有目录的安装函数**
+
+在参数解析前定义：
+
+```bash
+install_flutter() {
+  local destination="$1"
+  local archive_url="https://storage.googleapis.com/flutter_infra_release/releases/$FLUTTER_INSTALL_CHANNEL/linux/flutter_linux_${FLUTTER_INSTALL_VERSION}-${FLUTTER_INSTALL_CHANNEL}.tar.xz"
+  local archive
+
+  [[ ! -e "$destination" ]] || \
+    die "Flutter SDK destination already exists and is not a valid SDK; refusing to overwrite: $destination"
+  for tool in curl tar xz; do
+    require_command "$tool"
+  done
+  mkdir -p -- "$(dirname -- "$destination")"
+  install_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/graphite-orbit-flutter-XXXXXXXX")"
+  archive="$install_work_dir/flutter.tar.xz"
+  printf 'Downloading Flutter %s %s\n' "$FLUTTER_INSTALL_VERSION" "$FLUTTER_INSTALL_CHANNEL"
+  curl -fL --retry 3 --output "$archive" "$archive_url"
+  tar -xJf "$archive" -C "$install_work_dir"
+  [[ -x "$install_work_dir/flutter/bin/flutter" ]] || \
+    die "the Flutter archive does not contain an executable bin/flutter"
+  [[ -x "$install_work_dir/flutter/bin/cache/dart-sdk/bin/dart" ]] || \
+    die "the Flutter archive does not contain a native Linux Dart SDK"
+  [[ ! -e "$install_work_dir/flutter/bin/cache/dart-sdk/bin/dart.exe" ]] || \
+    die "the downloaded archive contains a Windows Dart SDK"
+  mv -T -- "$install_work_dir/flutter" "$destination"
+  printf 'Installed Flutter SDK: %s\n' "$destination"
+  rm -rf -- "$install_work_dir"
+  install_work_dir=""
+}
+```
+
+安装目录由调用者通过 `readlink -m` 规范化。成功或失败由 `cleanup` 清理下载和解压目录；目标目录无效时不删除用户文件。
+
+- [ ] **Step 4: 实际下载安装并验证**
+
+运行 Step 2 的相同命令。这次允许完整下载约 1.52 GB 的官方压缩包，安装在 `$HOME/.cache/graphite-orbit-flutter-install-*` 下的独立目录。
+
+Expected: 下载、解压、版本和 doctor 检查成功，到达 Cargo 桩状态 97，输出 `Installed Flutter SDK:`；trap 删除临时 SDK。另用空现有目录验证不覆盖：
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+test_root="$(mktemp -d "$HOME/.cache/graphite-orbit-flutter-existing-XXXXXXXX")"
+trap '\''rm -rf -- "$test_root"'\'' EXIT
+mkdir "$test_root/flutter"
+set +e
+output="$(bash scripts/build_linux_deb.sh --flutter-sdk "$test_root/flutter" --install-flutter 2>&1)"
+status=$?
+set -e
+printf "%s\n" "$output"
+[[ "$status" -eq 1 ]]
+[[ "$output" == *"refusing to overwrite"* || "$output" == *"Flutter executable was not found"* ]]
+[[ -d "$test_root/flutter" ]]
+test -x "$HOME/.local/opt/flutter/bin/flutter"
+'
+```
+
+### Task 6: 最终构建与清理
+
+**Files:**
+- Create: `.gitattributes`，将 `app/scripts/*.sh` 固定为 LF
+- Test: `app/scripts/build_linux_deb.sh`
+- Output: `app/build/installers/Graphite-Orbit-1.0.0-amd64.deb`
+
+- [ ] **Step 1: 使用默认原生 SDK 完整构建**
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+cd /mnt/g/code/termius-app-flutter/app
+bash scripts/build_linux_deb.sh
+'
+```
+
+Expected: 不传 `--flutter-sdk` 也选择 `$HOME/.local/opt/flutter`，完整 Cargo、Flutter、DEB 构建和内置解包校验通过。安装函数不运行，现有 SDK 不被重新安装或下载。
+
+- [ ] **Step 2: 检查最终产物和测试残留**
+
+```bash
+wsl.exe -d Ubuntu-26.04 -- bash -lc '
+set -e
+test -f /mnt/g/code/termius-app-flutter/app/build/installers/Graphite-Orbit-1.0.0-amd64.deb
+test -x "$HOME/.local/opt/flutter/bin/flutter"
+shopt -s nullglob
+leftovers=(
+  /mnt/g/code/termius-app-flutter/app/build/.deb-*
+  /mnt/g/code/termius-app-flutter/app/build/installers/.deb-copy-*
+  /tmp/graphite-orbit-deb-*
+  /tmp/graphite-orbit-flutter-*
+  "$HOME"/.cache/graphite-orbit-flutter-install-*
+  "$HOME"/.cache/graphite-orbit-flutter-missing-*
+  "$HOME"/.cache/graphite-orbit-flutter-existing-*
+  "$HOME"/.cache/graphite-orbit-flutter-failure-*
+)
+((${#leftovers[@]} == 0))
+'
+git check-attr text eol -- app/scripts/build_linux_deb.sh
+git status --short
+```
+
+Expected: 最终 DEB 和原有 Linux Flutter 保留；没有本次测试的 SDK、下载、解包或 staging 残留；不修改或提交无关业务代码。

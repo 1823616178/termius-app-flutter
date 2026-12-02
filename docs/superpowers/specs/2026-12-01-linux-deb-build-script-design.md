@@ -13,17 +13,17 @@
 - 可从任意工作目录调用，项目路径由脚本位置推导。
 - `--version major.minor.patch` 覆盖版本；默认读取 `app/pubspec.yaml` 的 `version` 前三段。
 - `--flutter-sdk PATH` 指定原生 Linux Flutter SDK；默认优先使用 `~/.local/opt/flutter`，不存在时再查找 `PATH`。发现包含 `dart.exe` 的 Windows SDK 时提前报错并提示指定 Linux SDK，避免 WSL 继承 Windows PATH 后执行 CRLF shell 脚本。
-- `--install-flutter` 允许在 SDK 缺失时安装已验证的 Flutter 3.50.1 stable。默认安装到 `~/.local/opt/flutter`，与 `--flutter-sdk PATH` 同用时安装到指定路径。
+- `--install-flutter` 允许在 SDK 缺失时安装已验证的 Flutter 3.50.1 stable。默认安装到 `~/.local/opt/flutter`，与 `--flutter-sdk PATH` 同用时安装到指定路径。PATH 仅发现 Windows SDK 且未显式指定 `--flutter-sdk` 时，该选项改为安装到默认 Linux 路径；显式 Windows 路径仍然报错。
 - 仅支持 `x86_64`/`amd64`，发现其他架构或缺少必要工具时提前报错。
 - 最终文件为 `app/build/installers/Graphite-Orbit-<version>-amd64.deb`。
-- 原生 Linux 的临时 staging 目录位于 `app/build`。WSL 中的 Windows 挂载目录（DrvFS/9p）不支持构建所需的 POSIX 权限操作，因此自动复制 `app/`、`rust/`（排除构建缓存）到 WSL 原生临时目录构建，再把 Rust 库和最终 DEB 复制回项目。临时目录在正常结束或失败时均清理；已有最终包仅在新包构建并验证成功后替换。
+- 原生 Linux 的临时 staging 目录位于 `app/build`。WSL 中的 Windows 挂载目录（DrvFS/9p）不支持构建所需的 POSIX 权限操作，因此自动复制 `app/`、`rust/`（排除构建缓存）到 WSL 原生临时目录构建，再把 Rust 库和最终 DEB 复制回项目。临时目录在正常结束或失败时均清理；已有最终包仅在新包构建并验证成功后替换。根目录 `.gitattributes` 将 `app/scripts/*.sh` 固定为 LF，避免 Windows 检出后 WSL 执行失败。
 
 ## Flutter 环境检查与安装
 
 1. 解析 SDK 路径中的符号链接，检查 `bin/flutter` 和原生 `bin/cache/dart-sdk/bin/dart`；包含 Windows `dart.exe`、缺少原生 Dart 或脚本无法执行时，在 Cargo 构建前报错。
 2. 实际执行 `flutter --version` 和 `dart --version`，解析并显示 Flutter、Dart 版本和 SDK 路径。已有原生 Linux SDK 不要求重新下载；项目 Dart 约束由后续依赖解析保证。
 3. 将所选 SDK 的 `bin` 放到脚本进程 PATH 前端，避免 `flutter doctor` 误用 Windows Flutter。执行 `flutter doctor -v` 输出诊断；Android、Chrome 等无关缺项不阻止 Linux DEB 构建，Linux 编译仍由现有 clang、CMake、Ninja、pkg-config 和 GTK/Ayatana 检查严格保证。
-4. 只有指定 `--install-flutter` 且找不到可用 SDK 时才联网。安装前检查 curl、tar 和 xz，从 Flutter 官方地址下载 `flutter_linux_3.50.1-stable.tar.xz` 到临时目录，解压并验证后再移动到目标路径。
+4. 只有指定 `--install-flutter` 且找不到可用 SDK 时才下载安装。安装前检查 curl、tar 和 xz，从 Flutter 官方地址下载 `flutter_linux_3.50.1-stable.tar.xz` 到临时目录，解压并验证后再移动到目标路径。
 5. 默认构建和检查不安装 Flutter，不使用 sudo，不自动运行 apt，不修改 Windows SDK。安装目标已经存在但无效时直接报错，不自动删除或覆盖；有效安装直接复用。下载和解压临时目录在成功或失败后均清理。
 
 验证包括：现有 Linux SDK 无需安装即可通过；默认 PATH 和显式 Windows SDK 均在编译前拒绝；未安装且未指定安装选项时给出安装提示；在空临时路径实际执行一次下载安装并运行版本与 doctor 检查；最后使用现有 SDK 完整构建 DEB。安装测试结束后删除临时 SDK，不卸载用户已有的 Flutter。
