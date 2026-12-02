@@ -4,6 +4,7 @@ members = [
     "crates/orbit-core",
     "crates/orbit-vt",
     "crates/orbit-ssh",
+    "crates/orbit-local",
     "crates/orbit-sftp",
     "crates/orbit-sync",
     "crates/orbit-ffi",

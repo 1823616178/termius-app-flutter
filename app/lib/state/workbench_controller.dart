@@ -118,6 +118,8 @@ class TerminalPaneState {
     required this.paneId,
     required this.sessionId,
     this.hostId,
+    this.sessionKind = 'ssh',
+    this.localProfile,
     required this.title,
     required this.address,
     required this.port,
@@ -129,10 +131,15 @@ class TerminalPaneState {
   final String paneId;
   String sessionId;
   final String? hostId;
+  final String sessionKind; // 'ssh' | 'local'
+  final LocalShellProfileModel? localProfile;
   String title;
   final String address;
   final int port;
   final String username;
+
+  bool get isLocal => sessionKind == 'local';
+  String get protocolBadge => isLocal ? (localProfile?.badge ?? 'LOCAL') : 'SSH';
 
   String state = 'connecting';
   String statusMessage = '';
@@ -238,6 +245,9 @@ class WorkbenchController extends ChangeNotifier {
   List<HostModel> hosts = [];
   List<HostGroupModel> groups = [];
   List<KnownHostModel> knownHosts = [];
+  List<LocalShellProfileModel> localShells = [];
+  bool localShellsLoading = false;
+  String hostPlatform = Platform.operatingSystem;
   AppPreferencesModel preferences = const AppPreferencesModel();
   Future<void> _preferenceWrites = Future.value();
   bool encryptionAvailable = false;
@@ -459,22 +469,42 @@ class WorkbenchController extends ChangeNotifier {
     return filtered;
   }
 
-  int get activeSessionCount {
+  LocalShellProfileModel? get defaultLocalShell =>
+      localShells.where((s) => s.isDefault).firstOrNull ?? localShells.firstOrNull;
+
+  int get activeLocalSessionCount {
     var count = 0;
     for (final tab in tabs) {
       for (final p in tab.panes) {
-        if (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating') {
+        if (p.isLocal &&
+            (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating')) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  int get activeSshSessionCount {
+    var count = 0;
+    for (final tab in tabs) {
+      for (final p in tab.panes) {
+        if (!p.isLocal &&
+            (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating')) {
           count++;
         }
       }
     }
     for (final ft in sftpTabs) {
-      if (ft.ownsSshSession && (ft.state == 'running' || ft.state == 'connecting' || ft.state == 'authenticating')) {
+      if (ft.ownsSshSession &&
+          (ft.state == 'running' || ft.state == 'connecting' || ft.state == 'authenticating')) {
         count++;
       }
     }
     return count;
   }
+
+  int get activeSessionCount => activeSshSessionCount + activeLocalSessionCount;
 
   int get activeTransferCount => _activeTransferCount.value;
 
@@ -552,9 +582,11 @@ class WorkbenchController extends ChangeNotifier {
       bridge.onFrameDirty = _handleFrameDirty;
       _eventSub = bridge.events.listen(_handleCoreEvent);
       final boot = await bridge.initialize(dataDir.path);
+      hostPlatform = boot.platform;
       hosts = boot.hosts;
       groups = boot.groups;
       knownHosts = boot.knownHosts;
+      localShells = boot.localShells;
       preferences = boot.preferences;
       encryptionAvailable = boot.encryptionAvailable;
       encryptionBackend = boot.encryptionBackend;
@@ -1195,10 +1227,152 @@ class WorkbenchController extends ChangeNotifier {
     await _connectPane(pane, passwordOverride: password);
   }
 
+  // ---- Local Terminal Environments ----
+
+  Future<void> refreshLocalShells({bool showNoticeOnComplete = false}) async {
+    if (localShellsLoading) return;
+    localShellsLoading = true;
+    notifyListeners();
+    try {
+      final raw = await bridge.invoke('listLocalShells', {'refresh': true});
+      if (_disposed) return;
+      if (raw is List) {
+        localShells = raw
+            .whereType<Map<String, dynamic>>()
+            .map(LocalShellProfileModel.fromJson)
+            .toList();
+      }
+      if (showNoticeOnComplete) {
+        showNotice(
+          localShells.isEmpty
+              ? strings.t('local.empty')
+              : '${strings.t('local.detectedCount')} ${localShells.length} 个本地终端环境',
+        );
+      }
+    } catch (e) {
+      if (showNoticeOnComplete && !_disposed) {
+        showNotice('嗅探本地终端环境失败：$e');
+      }
+    } finally {
+      if (!_disposed) {
+        localShellsLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> openDefaultLocalTerminal({
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+    String? cwd,
+  }) async {
+    var profile = defaultLocalShell;
+    if (profile == null) {
+      await refreshLocalShells();
+      profile = defaultLocalShell;
+    }
+    if (profile == null) {
+      showNotice(strings.t('local.empty'));
+      return;
+    }
+    await openLocalShellTab(
+      profile,
+      splitInActiveTab: splitInActiveTab,
+      splitAxis: splitAxis,
+      cwd: cwd,
+    );
+  }
+
+  Future<void> openLocalShellTab(
+    LocalShellProfileModel profile, {
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+    String? cwd,
+  }) async {
+    final pane = TerminalPaneState(
+      paneId: _nextId('pane'),
+      sessionId: _nextId('local'),
+      sessionKind: 'local',
+      localProfile: profile,
+      title: profile.name,
+      address: profile.executable,
+      port: 0,
+      username: profile.badge,
+      cols: _lastTerminalCols,
+      rows: _lastTerminalRows,
+    );
+
+    final cur = activeTab;
+    if (splitInActiveTab && cur != null && cur.canAddPane) {
+      cur.splitAxis = splitAxis;
+      cur.panes.add(pane);
+      cur.focusedPaneId = pane.paneId;
+    } else {
+      final tab = WorkspaceTabState(
+        tabId: _nextId('tab'),
+        panes: [pane],
+        focusedPaneId: pane.paneId,
+      );
+      tabs.add(tab);
+      activeTabId = tab.tabId;
+    }
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+
+    await _connectLocalPane(pane, cwdOverride: cwd);
+  }
+
+  Future<void> _connectLocalPane(
+    TerminalPaneState pane, {
+    String? cwdOverride,
+  }) async {
+    final attemptSid = pane.sessionId;
+    final initialSize = (pane.cols, pane.rows);
+    final profile = pane.localProfile;
+    pane._inputTail = Future.value();
+    pane._pendingInputBytes = 0;
+    pane.state = 'connecting';
+    if (pane == focusedPane) unawaited(_followDrawerPane(pane));
+    pane.statusMessage = '正在启动 ${pane.title}...';
+    notifyListeners();
+    try {
+      await bridge.invoke('openLocalSession', {
+        'sessionId': attemptSid,
+        if (profile != null && profile.id.isNotEmpty) 'profileId': profile.id,
+        if (profile == null || profile.id.isEmpty) 'executable': pane.address,
+        if (cwdOverride != null && cwdOverride.isNotEmpty) 'cwd': cwdOverride,
+        'title': pane.title,
+        'cols': initialSize.$1,
+        'rows': initialSize.$2,
+      });
+      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      pane._registeredSessionId = attemptSid;
+      pane._appliedSize = initialSize;
+      if (pane.state != 'exited' && pane.state != 'error') {
+        pane.state = 'running';
+        pane.statusMessage = '';
+      }
+      unawaited(_syncPaneSize(pane));
+      notifyListeners();
+      pane._appliedVisibility = null;
+      _syncVisibilities();
+    } catch (e) {
+      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      pane.state = 'error';
+      pane.statusMessage = e.toString().replaceFirst('Exception: ', '');
+      notifyListeners();
+    }
+  }
+
   Future<void> _connectPane(
     TerminalPaneState pane, {
     String? passwordOverride,
   }) async {
+    if (pane.isLocal) {
+      await _connectLocalPane(pane);
+      return;
+    }
     final attemptSid = pane.sessionId;
     final initialSize = (pane.cols, pane.rows);
     pane._inputTail = Future.value();
@@ -1257,7 +1431,7 @@ class WorkbenchController extends ChangeNotifier {
     pane.searchStep = 0;
     pane.searchTotal = 0;
     pane.searchActiveIndex = -1;
-    pane.sessionId = _nextId('ssh');
+    pane.sessionId = _nextId(pane.isLocal ? 'local' : 'ssh');
     pane.frameTick.value = 0;
     await _connectPane(pane, passwordOverride: passwordOverride);
   }
@@ -1426,6 +1600,10 @@ class WorkbenchController extends ChangeNotifier {
     final cur = activeTab;
     if (cur == null || !cur.canAddPane) return;
     final src = cur.focusedPane;
+    if (src.isLocal && src.localProfile != null) {
+      await openLocalShellTab(src.localProfile!, splitInActiveTab: true, splitAxis: axis);
+      return;
+    }
     if (src.hostId != null) {
       final host = hosts.where((h) => h.id == src.hostId).firstOrNull;
       if (host != null) {
@@ -1433,7 +1611,7 @@ class WorkbenchController extends ChangeNotifier {
         return;
       }
     }
-    showNotice('请从左侧主机栏选择已保存主机进行分屏');
+    showNotice('请从左侧主机栏选择已保存主机或本地终端进行分屏');
   }
 
   bool _endTerminalSftp(String sshSessionId) {
@@ -1839,11 +2017,11 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> _followDrawerPane(TerminalPaneState? pane) async {
     if (!sftpDrawerOpen || page != OrbitPage.workspace) return;
-    if (pane != null && pane.state == 'running') {
+    if (pane != null && !pane.isLocal && pane.state == 'running') {
       await attachSftpToSshSession(pane.sessionId, pane.title);
     } else {
       _drawerTab = null;
-      _waitingDrawerPane = pane;
+      _waitingDrawerPane = (pane != null && pane.isLocal) ? null : pane;
       notifyListeners();
     }
   }

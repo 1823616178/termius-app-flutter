@@ -152,6 +152,9 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
         _ => '正在建立 SFTP 安全通道...',
       };
     }
+    if (widget.protocol != 'SSH') {
+      return '正在启动本地终端环境...';
+    }
     return switch (widget.state) {
       'verifying' => '等待确认服务器主机指纹...',
       'authenticating' => '正在校验 SSH 身份凭据...',
@@ -332,7 +335,8 @@ class _SshConnecting3dOverlayState extends State<SshConnecting3dOverlay>
                                 ],
                               ),
                             ),
-                            if (!veryCompact) ...[
+                            if (!veryCompact &&
+                                (widget.protocol == 'SSH' || widget.protocol == 'SFTP')) ...[
                               SizedBox(height: shortPane ? 7 : 10),
                               // 3-step handshake stepper
                               Container(

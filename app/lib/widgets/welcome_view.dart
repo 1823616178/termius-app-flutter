@@ -5,6 +5,7 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
+import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
 
 /// Lightweight 2D quick-connect workspace welcome view (zero 3D/WebGL overhead).
@@ -231,6 +232,11 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                       ],
                     ),
                   ),
+                  if (widget.controller.localShells.isNotEmpty ||
+                      widget.controller.localShellsLoading) ...[
+                    const SizedBox(height: 16),
+                    LocalShellEnvironmentsCard(controller: widget.controller),
+                  ],
                   const SizedBox(height: 20),
                   if (compact) ...[
                     _HostCardSection(

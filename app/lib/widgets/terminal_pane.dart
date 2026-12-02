@@ -175,16 +175,17 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           icon: LucideIcons.rotateCcw,
           label: s.t('terminal.reset'),
         ),
-        OrbitPopupMenuItem(
-          value: 'sftp',
-          icon: LucideIcons.folderOpen,
-          label: s.t('terminal.sftp'),
-          shortcut: 'Ctrl+Shift+E',
-        ),
+        if (!widget.pane.isLocal)
+          OrbitPopupMenuItem(
+            value: 'sftp',
+            icon: LucideIcons.folderOpen,
+            label: s.t('terminal.sftp'),
+            shortcut: 'Ctrl+Shift+E',
+          ),
         OrbitPopupMenuItem(
           value: 'reconnect',
           icon: LucideIcons.refreshCw,
-          label: s.t('terminal.reconnect'),
+          label: widget.pane.isLocal ? s.t('local.restart') : s.t('terminal.reconnect'),
         ),
       ],
     );
@@ -322,13 +323,17 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                                   Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                                     decoration: BoxDecoration(
-                                      color: c.accentSecondarySoft,
+                                      color: pane.isLocal
+                                          ? c.accentPrimarySoft
+                                          : c.accentSecondarySoft,
                                       borderRadius: BorderRadius.circular(3),
                                     ),
                                     child: Text(
-                                      'SSH',
+                                      pane.protocolBadge,
                                       style: TextStyle(
-                                        color: c.accentSecondary,
+                                        color: pane.isLocal
+                                            ? c.accentPrimary
+                                            : c.accentSecondary,
                                         fontSize: 10,
                                         fontWeight: FontWeight.w700,
                                       ),
@@ -377,15 +382,16 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         ),
                       ),
                     ),
-                    _HeaderBtn(
-                      icon: LucideIcons.folderOpen,
-                      tooltip: pendingSftpConflict
-                          ? '${s.t('terminal.sftp')}（有文件冲突待确认）'
-                          : s.t('terminal.sftp'),
-                      active: drawerShowsPane,
-                      badge: pendingSftpConflict,
-                      onTap: () => widget.controller.toggleSftpDrawer(pane: pane),
-                    ),
+                    if (!pane.isLocal)
+                      _HeaderBtn(
+                        icon: LucideIcons.folderOpen,
+                        tooltip: pendingSftpConflict
+                            ? '${s.t('terminal.sftp')}（有文件冲突待确认）'
+                            : s.t('terminal.sftp'),
+                        active: drawerShowsPane,
+                        badge: pendingSftpConflict,
+                        onTap: () => widget.controller.toggleSftpDrawer(pane: pane),
+                      ),
                     _HeaderBtn(
                       icon: LucideIcons.search,
                       tooltip: s.t('terminal.search'),
@@ -421,7 +427,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     ),
                     _HeaderBtn(
                       icon: LucideIcons.rotateCw,
-                      tooltip: s.t('terminal.reconnect'),
+                      tooltip: pane.isLocal ? s.t('local.restart') : s.t('terminal.reconnect'),
                       onTap: () {
                         widget.controller.reconnectPane(pane);
                         _restoreTerminalFocus();
@@ -477,8 +483,11 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                           child: isConnecting
                               ? SshConnecting3dOverlay(
                                   key: const ValueKey('pane-connecting-3d'),
+                                  protocol: pane.protocolBadge,
                                   title: pane.title,
-                                  endpoint: '${pane.username}@${pane.address}:${pane.port}',
+                                  endpoint: pane.isLocal
+                                      ? (pane.localProfile?.description ?? pane.address)
+                                      : '${pane.username}@${pane.address}:${pane.port}',
                                   state: pane.state,
                                   statusMessage: pane.statusMessage,
                                 )

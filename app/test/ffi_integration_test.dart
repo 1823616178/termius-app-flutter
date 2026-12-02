@@ -230,6 +230,67 @@ void main() {
         await sub.cancel();
         await stalledServer.close();
       }
+
+      // Verify auto-sniffed local shell environments + live local PTY session via real FFI.
+      expect(boot.localShells, isNotEmpty);
+      expect(boot.localShells.where((s) => s.isDefault), hasLength(1));
+      final refreshedRaw =
+          await bridge.invoke('listLocalShells', {'refresh': true}) as List<dynamic>;
+      final refreshedShells = refreshedRaw
+          .whereType<Map<String, dynamic>>()
+          .map(LocalShellProfileModel.fromJson)
+          .toList();
+      expect(refreshedShells, isNotEmpty);
+      final targetShell = refreshedShells.where((s) => s.id == 'cmd').firstOrNull ??
+          refreshedShells.first;
+
+      const localSid = 'ffi-local-pty-test';
+      final opened = await bridge.invoke('openLocalSession', {
+        'sessionId': localSid,
+        'profileId': targetShell.id,
+        'cols': 100,
+        'rows': 30,
+      }) as Map<String, dynamic>;
+      expect(opened['id'], localSid);
+      expect(opened['mode'], 'local');
+
+      await bridge.invoke('resizeTerminal', {
+        'sessionId': localSid,
+        'cols': 110,
+        'rows': 32,
+      });
+      await bridge.invoke('sendTerminalInput', {
+        'sessionId': localSid,
+        'data': 'echo FFI_LOCAL_PTY_ROUNDTRIP_OK\r\n',
+      });
+
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      var foundToken = false;
+      while (DateTime.now().isBefore(deadline)) {
+        await bridge.invoke('selectAllTerminal', {'sessionId': localSid});
+        final sel = await bridge.invoke('extractSelection', {'sessionId': localSid})
+            as Map<String, dynamic>;
+        final text = sel['text'] as String? ?? '';
+        if (text.contains('FFI_LOCAL_PTY_ROUNDTRIP_OK')) {
+          foundToken = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+      }
+      expect(foundToken, isTrue);
+
+      final snapshot = bridge.getViewportSnapshot(localSid, 0);
+      expect(snapshot, isNotNull);
+      expect(snapshot!.cols, 110);
+      expect(snapshot.rows, 32);
+
+      // SFTP must cleanly reject local terminal sessions.
+      await expectLater(
+        bridge.invoke('openSftp', {'sshSessionId': localSid}),
+        throwsA(isA<Exception>()),
+      );
+
+      await bridge.invoke('closeSession', {'sessionId': localSid});
     } finally {
       bridge.dispose();
       await tempDir.delete(recursive: true);

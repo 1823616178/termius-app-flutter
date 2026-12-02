@@ -277,6 +277,25 @@ pub struct EncryptionStatus {
     pub backend: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalShellProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub badge: String,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    pub platform: String,
+    pub description: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapSnapshot {
@@ -288,6 +307,8 @@ pub struct BootstrapSnapshot {
     pub encryption: EncryptionStatus,
     pub agent_available: bool,
     pub legacy_db_detected: bool,
+    #[serde(default)]
+    pub local_shells: Vec<LocalShellProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

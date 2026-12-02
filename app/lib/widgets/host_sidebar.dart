@@ -5,6 +5,7 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
+import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
 
 typedef _HostSession = ({WorkspaceTabState tab, TerminalPaneState pane});
@@ -104,6 +105,10 @@ class _HostSidebarState extends State<HostSidebar> {
       ),
       child: Column(
         children: [
+          SidebarLocalShellsSection(
+            controller: controller,
+            onLaunched: widget.onHostAction,
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
             child: OrbitFocusRing(

@@ -15,11 +15,12 @@ use orbit_core::known_hosts::{
 };
 use orbit_core::models::{
     AppPreferences, AuthKind, BootstrapSnapshot, CoreEvent, Host, HostGroupInput, HostInput,
-    KnownHostEntry, SftpConflictDecision,
+    KnownHostEntry, LocalShellProfile, SftpConflictDecision,
 };
 #[cfg(not(windows))]
 use orbit_core::vault::KeyedAesGcmVault;
 use orbit_core::vault::{SecretVault, SystemVault};
+use orbit_local::{detect_local_shells, open_local_session, LiveLocalSession, LocalConnectParams};
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
     connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
@@ -29,7 +30,7 @@ use orbit_sync::{
     SyncConflictResolutionItem, SyncLoginInput, SyncPreferencesUpdate, SyncRegisterInput,
     SyncService, SyncVaultCreateInput, SyncVaultRecoverInput, SyncVaultUnlockInput,
 };
-use orbit_vt::{themes::TerminalAppearance, SearchQuery, SnapshotEncodeResult};
+use orbit_vt::{themes::TerminalAppearance, HeadlessTerminal, SearchQuery, SnapshotEncodeResult};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -289,6 +290,63 @@ impl SftpLeaseRegistry {
     }
 }
 
+#[derive(Clone)]
+enum LiveTerminalSession {
+    Ssh(Arc<LiveSshSession>),
+    Local(Arc<LiveLocalSession>),
+}
+
+impl LiveTerminalSession {
+    fn vt(&self) -> Option<&Arc<HeadlessTerminal>> {
+        match self {
+            Self::Ssh(s) => s.vt.as_ref(),
+            Self::Local(l) => Some(&l.vt),
+        }
+    }
+
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Ssh(s) => &s.info.id,
+            Self::Local(l) => &l.info.id,
+        }
+    }
+
+    fn set_frame_rate(&self, fps: u16) {
+        match self {
+            Self::Ssh(s) => s.set_frame_rate(fps),
+            Self::Local(l) => l.set_frame_rate(fps),
+        }
+    }
+
+    async fn send_input(&self, data: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Ssh(s) => s.send_input(data).await.map_err(Into::into),
+            Self::Local(l) => l.send_input(data).await.map_err(Into::into),
+        }
+    }
+
+    async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        match self {
+            Self::Ssh(s) => s.resize(cols, rows).await.map_err(Into::into),
+            Self::Local(l) => l.resize(cols, rows).await.map_err(Into::into),
+        }
+    }
+
+    async fn close(&self) {
+        match self {
+            Self::Ssh(s) => s.close().await,
+            Self::Local(l) => l.close().await,
+        }
+    }
+
+    fn as_ssh(&self) -> Option<&Arc<LiveSshSession>> {
+        match self {
+            Self::Ssh(s) => Some(s),
+            Self::Local(_) => None,
+        }
+    }
+}
+
 struct CoreRuntime {
     rt: Runtime,
     state: Arc<CoreState>,
@@ -301,7 +359,8 @@ struct CoreState {
     conflict_broker: Arc<ConflictBroker>,
     sftp_limiter: Arc<AsyncRateLimiter>,
     sync: Arc<SyncService>,
-    sessions: Arc<SessionRegistry<Arc<LiveSshSession>>>,
+    sessions: Arc<SessionRegistry<LiveTerminalSession>>,
+    local_shells: Mutex<Option<Vec<LocalShellProfile>>>,
     probe_cancels: Mutex<HashMap<String, CancellationToken>>,
     preferences_lock: Mutex<()>,
     sftp_sessions: Arc<SftpLeaseRegistry>,
@@ -469,6 +528,7 @@ pub unsafe extern "C" fn orbit_init(
         sftp_limiter: Arc::new(AsyncRateLimiter::new(initial_speed_limit)),
         sync,
         sessions: Arc::new(SessionRegistry::new()),
+        local_shells: Mutex::new(None),
         probe_cancels: Mutex::new(HashMap::new()),
         preferences_lock: Mutex::new(()),
         sftp_sessions: Arc::new(SftpLeaseRegistry::new()),
@@ -589,7 +649,7 @@ unsafe fn viewport_snapshot(
             core.sessions.slots.lock()
         };
         let Some(SessionSlot::Connected(session)) = slots.get(sid) else { return -1 };
-        let Some(vt) = session.vt.clone() else { return -1 };
+        let Some(vt) = session.vt().cloned() else { return -1 };
         vt
     };
     let out = std::slice::from_raw_parts_mut(out_buf, out_cap as usize);
@@ -688,6 +748,10 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let preferences = core.db.load_preferences()?;
             let encryption = core.db.vault().status();
             let legacy_db_detected = default_legacy_electron_db_path().is_some_and(|p| p.exists());
+            let local_shells = tokio::task::spawn_blocking(detect_local_shells)
+                .await
+                .unwrap_or_default();
+            *core.local_shells.lock() = Some(local_shells.clone());
             let sync_resume = Arc::clone(&core.sync);
             tokio::spawn(async move {
                 sync_resume.resume_session().await;
@@ -701,8 +765,30 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 encryption,
                 agent_available: is_ssh_agent_available(),
                 legacy_db_detected,
+                local_shells,
             };
             Ok(serde_json::to_value(snap)?)
+        }
+        "listLocalShells" => {
+            let refresh = payload
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cached = if refresh {
+                None
+            } else {
+                core.local_shells.lock().clone()
+            };
+            let shells = if let Some(cached) = cached {
+                cached
+            } else {
+                let detected = tokio::task::spawn_blocking(detect_local_shells)
+                    .await
+                    .unwrap_or_default();
+                *core.local_shells.lock() = Some(detected.clone());
+                detected
+            };
+            Ok(serde_json::to_value(shells)?)
         }
         "listHosts" => Ok(serde_json::to_value(core.db.list_hosts()?)?),
         "saveHost" => {
@@ -756,10 +842,10 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let appearance = terminal_appearance(&prefs);
             for sess in core.sessions.connected_values() {
                 sess.set_frame_rate(prefs.terminal_frame_rate);
-                if let Some(vt) = &sess.vt {
+                if let Some(vt) = sess.vt() {
                     if let Some(gen) = vt.set_appearance(appearance).filter(|_| vt.is_visible()) {
                         events(CoreEvent::FrameDirty {
-                            session_id: sess.info.id.clone(),
+                            session_id: sess.session_id().to_string(),
                             generation: gen,
                         });
                     }
@@ -943,11 +1029,149 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                         vt.set_appearance(terminal_appearance(&latest));
                     }
                 }
-                core.sessions.finish_connect(&session_id, attempt_id, Arc::clone(&session))
+                core.sessions.finish_connect(
+                    &session_id,
+                    attempt_id,
+                    LiveTerminalSession::Ssh(Arc::clone(&session)),
+                )
             };
             if !connected {
                 session.close().await;
                 return Err(anyhow!("SSH 连接已取消"));
+            }
+            Ok(serde_json::to_value(info)?)
+        }
+        "openLocalSession" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                session_id: Option<String>,
+                profile_id: Option<String>,
+                executable: Option<String>,
+                args: Option<Vec<String>>,
+                env: Option<std::collections::BTreeMap<String, String>>,
+                cwd: Option<String>,
+                title: Option<String>,
+                cols: Option<u16>,
+                rows: Option<u16>,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let prefs = core.db.load_preferences()?;
+
+            let cached_shells = {
+                let existing = core.local_shells.lock().clone();
+                if let Some(list) = existing {
+                    list
+                } else {
+                    let detected = tokio::task::spawn_blocking(detect_local_shells)
+                        .await
+                        .unwrap_or_default();
+                    *core.local_shells.lock() = Some(detected.clone());
+                    detected
+                }
+            };
+
+            let mut profile = if let Some(pid) = req
+                .profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(found) = cached_shells.iter().find(|s| s.id == pid).cloned() {
+                    found
+                } else {
+                    // Refresh once in case a WSL distro or shell was just installed.
+                    let refreshed = tokio::task::spawn_blocking(detect_local_shells)
+                        .await
+                        .unwrap_or_default();
+                    *core.local_shells.lock() = Some(refreshed.clone());
+                    refreshed
+                        .into_iter()
+                        .find(|s| s.id == pid)
+                        .ok_or_else(|| anyhow!("未找到本地终端环境: {pid}"))?
+                }
+            } else if let Some(exe) = req
+                .executable
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                LocalShellProfile {
+                    id: "custom".into(),
+                    name: req.title.clone().unwrap_or_else(|| exe.to_string()),
+                    kind: "sh".into(),
+                    badge: "LOCAL".into(),
+                    executable: exe.to_string(),
+                    args: req.args.clone().unwrap_or_default(),
+                    env: req.env.clone().unwrap_or_default(),
+                    cwd: req.cwd.clone(),
+                    platform: std::env::consts::OS.to_string(),
+                    description: exe.to_string(),
+                    is_default: false,
+                }
+            } else {
+                cached_shells
+                    .iter()
+                    .find(|s| s.is_default)
+                    .or_else(|| cached_shells.first())
+                    .cloned()
+                    .ok_or_else(|| anyhow!("当前设备未检测到可用的本地终端环境"))?
+            };
+
+            if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
+                profile.name = title;
+            }
+            if let Some(args) = req.args {
+                profile.args = args;
+            }
+            if let Some(extra_env) = req.env {
+                profile.env.extend(extra_env);
+            }
+
+            let session_id = req.session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let Some((attempt_id, cancel_token)) = core.sessions.begin_connect(&session_id) else {
+                return Err(anyhow!("本地终端启动已取消"));
+            };
+
+            let open_res = open_local_session(
+                LocalConnectParams {
+                    session_id: Some(session_id.clone()),
+                    profile,
+                    cwd_override: req.cwd,
+                    cols: req.cols.unwrap_or(120),
+                    rows: req.rows.unwrap_or(36),
+                    appearance: terminal_appearance(&prefs),
+                    frame_rate: prefs.terminal_frame_rate,
+                    cancel: Some(cancel_token),
+                },
+                events,
+            )
+            .await;
+
+            let session = match open_res {
+                Ok(sess) => sess,
+                Err(err) => {
+                    core.sessions.abort_connect(&session_id, attempt_id);
+                    return Err(err.into());
+                }
+            };
+
+            let info = session.info.clone();
+            let connected = {
+                let _guard = core.preferences_lock.lock();
+                if let Ok(latest) = core.db.load_preferences() {
+                    session.set_frame_rate(latest.terminal_frame_rate);
+                    session.vt.set_appearance(terminal_appearance(&latest));
+                }
+                core.sessions.finish_connect(
+                    &session_id,
+                    attempt_id,
+                    LiveTerminalSession::Local(Arc::clone(&session)),
+                )
+            };
+            if !connected {
+                session.close().await;
+                return Err(anyhow!("本地终端启动已取消"));
             }
             Ok(serde_json::to_value(info)?)
         }
@@ -1139,7 +1363,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if clear_selection || scroll_to_bottom {
-                if let Some(vt) = &sess.vt {
+                if let Some(vt) = sess.vt() {
                     if let Some(generation) = vt
                         .prepare_for_input(clear_selection, scroll_to_bottom)
                         .filter(|_| vt.is_visible())
@@ -1157,7 +1381,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
             let sess = get_session(core, &sid)?;
             sess.resize(cols, rows).await?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 if vt.is_visible() {
                     events(CoreEvent::FrameDirty {
                         session_id: sid,
@@ -1171,7 +1395,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sid = req_str(&payload, "sessionId")?;
             let visible = payload.get("visible").and_then(Value::as_bool).unwrap_or(true);
             if let Ok(sess) = get_session(core, &sid) {
-                if let Some(vt) = &sess.vt {
+                if let Some(vt) = sess.vt() {
                     let gen = vt.set_visible(visible);
                     if visible {
                         events(CoreEvent::FrameDirty {
@@ -1188,7 +1412,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let to_bottom = payload.get("toBottom").and_then(Value::as_bool) == Some(true);
             let delta = payload.get("deltaLines").and_then(Value::as_i64).unwrap_or(0) as i32;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 if to_bottom {
                     if let Some(gen) = vt.prepare_for_input(false, true).filter(|_| vt.is_visible()) {
                         events(CoreEvent::FrameDirty {
@@ -1208,7 +1432,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "clearTerminal" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 let gen = vt.clear();
                 events(CoreEvent::FrameDirty {
                     session_id: sid,
@@ -1220,7 +1444,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "resetTerminal" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 let gen = vt.reset_terminal();
                 events(CoreEvent::FrameDirty {
                     session_id: sid,
@@ -1236,7 +1460,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let er = payload.get("endRow").and_then(Value::as_i64).unwrap_or(0) as i32;
             let ec = payload.get("endCol").and_then(Value::as_u64).unwrap_or(0) as usize;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 let gen = vt.set_viewport_selection(sr, sc, er, ec);
                 events(CoreEvent::FrameDirty {
                     session_id: sid,
@@ -1248,7 +1472,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "clearTerminalSelection" => {
             let sid = req_str(&payload, "sessionId")?;
             if let Ok(sess) = get_session(core, &sid) {
-                if let Some(vt) = &sess.vt {
+                if let Some(vt) = sess.vt() {
                     if let Some(generation) = vt.clear_selection().filter(|_| vt.is_visible()) {
                         events(CoreEvent::FrameDirty { session_id: sid, generation });
                     }
@@ -1259,7 +1483,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "selectAllTerminal" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 let gen = vt.select_all();
                 events(CoreEvent::FrameDirty {
                     session_id: sid,
@@ -1274,7 +1498,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let col = payload.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
             let sess = get_session(core, &sid)?;
             let mut selected = false;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 if let Some(gen) = vt.select_word_at(row, col) {
                     selected = true;
                     if vt.is_visible() {
@@ -1291,7 +1515,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sid = req_str(&payload, "sessionId")?;
             let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
             let sess = get_session(core, &sid)?;
-            if let Some(vt) = &sess.vt {
+            if let Some(vt) = sess.vt() {
                 let gen = vt.select_line_at(row);
                 if vt.is_visible() {
                     events(CoreEvent::FrameDirty {
@@ -1307,15 +1531,14 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
             let col = payload.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
             let sess = get_session(core, &sid)?;
-            let link = sess.vt.as_ref().and_then(|vt| vt.link_at(row, col));
+            let link = sess.vt().and_then(|vt| vt.link_at(row, col));
             Ok(json!({ "link": link }))
         }
         "extractSelection" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
             let text = sess
-                .vt
-                .as_ref()
+                .vt()
                 .map(|vt| vt.extract_selection_text())
                 .unwrap_or_default();
             Ok(json!({ "text": text }))
@@ -1340,7 +1563,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             };
             let step = payload.get("step").and_then(Value::as_i64).unwrap_or(0) as i32;
             let sess = get_session(core, &sid)?;
-            let Some(vt) = &sess.vt else {
+            let Some(vt) = sess.vt() else {
                 return Err(anyhow!("该会话不包含终端"));
             };
             let sequence = payload.get("sequence").and_then(Value::as_u64);
@@ -1371,7 +1594,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "getTerminalWorkingDir" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
-            let cwd = sess.vt.as_ref().and_then(|vt| vt.current_working_dir());
+            let cwd = sess.vt().and_then(|vt| vt.current_working_dir());
             Ok(json!({ "cwd": cwd }))
         }
         "openSftp" => {
@@ -1380,8 +1603,11 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 let home = sftp.resolve_home().await?;
                 return Ok(json!({ "sftpSessionId": lease_id, "home": home }));
             }
-            let ssh = get_session(core, &ssh_session_id)?;
-            let fresh = LiveSftpSession::open_from_ssh(&ssh).await?;
+            let sess = get_session(core, &ssh_session_id)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("本地终端会话不支持 SFTP"))?;
+            let fresh = LiveSftpSession::open_from_ssh(ssh).await?;
             let (lease_id, active_sftp, redundant) = {
                 let _guard = core.preferences_lock.lock();
                 let prefs = core.db.load_preferences().unwrap_or_default();
@@ -1685,10 +1911,10 @@ fn terminal_input_bytes(payload: &Value) -> Result<Vec<u8>> {
     Ok(req_str(payload, "data")?.into_bytes())
 }
 
-fn get_session(core: &CoreState, id: &str) -> Result<Arc<LiveSshSession>> {
+fn get_session(core: &CoreState, id: &str) -> Result<LiveTerminalSession> {
     core.sessions
         .get_connected(id)
-        .ok_or_else(|| anyhow!("SSH 会话不存在或已关闭"))
+        .ok_or_else(|| anyhow!("终端会话不存在或已关闭"))
 }
 
 fn get_sftp(core: &CoreState, id: &str) -> Result<Arc<LiveSftpSession>> {

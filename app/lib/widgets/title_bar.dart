@@ -5,6 +5,7 @@ import '../theme/flutter_material.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
+import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
 import 'workspace_drag.dart';
 import 'workspace_tabs.dart';
@@ -74,6 +75,7 @@ class OrbitTitleBar extends StatelessWidget {
           else
             brand,
           Expanded(child: WorkspaceTabStrip(controller: controller, drag: drag)),
+          LocalShellQuickButton(controller: controller),
           // Window controls (desktop only)
           if (isDesktopPlatform) ...[
             _WindowControlBtn(

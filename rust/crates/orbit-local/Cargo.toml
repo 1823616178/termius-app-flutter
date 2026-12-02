@@ -1,0 +1,29 @@
+[package]
+name = "orbit-local"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dirs.workspace = true
+orbit-core = { path = "../orbit-core" }
+orbit-vt = { path = "../orbit-vt" }
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

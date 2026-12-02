@@ -21,6 +21,7 @@ import 'widgets/dialogs.dart';
 import 'widgets/host_sidebar.dart';
 import 'widgets/hosts_page.dart';
 import 'widgets/identities_page.dart';
+import 'widgets/local_shell_picker.dart';
 import 'widgets/nav_rail.dart';
 import 'widgets/orbit_ui.dart';
 import 'widgets/settings_page.dart';
@@ -905,7 +906,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                   ),
                                   const SizedBox(width: 6),
                                   Text(
-                                    '已连接 ${ctrl.activeSessionCount} 个 SSH 会话',
+                                    ctrl.activeLocalSessionCount > 0
+                                        ? '已连接 ${ctrl.activeSshSessionCount} 个 SSH · ${ctrl.activeLocalSessionCount} 个本地终端'
+                                        : '已连接 ${ctrl.activeSessionCount} 个 SSH 会话',
                                     style: TextStyle(color: c.textSecondary, fontSize: 11),
                                   ),
                                   const SizedBox(width: 16),
@@ -987,6 +990,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                 );
           final workbench = CallbackShortcuts(
             bindings: {
+              const SingleActivator(LogicalKeyboardKey.keyT, control: true, shift: true): () {
+                unawaited(ctrl.openDefaultLocalTerminal());
+              },
               const SingleActivator(LogicalKeyboardKey.keyE, control: true, shift: true): () {
                 unawaited(ctrl.toggleSftpDrawer());
               },
@@ -1111,6 +1117,7 @@ class _MobileTopBar extends StatelessWidget {
                 ],
               ),
             ),
+          LocalShellQuickButton(controller: controller, compact: true),
           IconButton(
             icon: Icon(LucideIcons.plus, size: 18, color: c.accentPrimary),
             visualDensity: VisualDensity.compact,

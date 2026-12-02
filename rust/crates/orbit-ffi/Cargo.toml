@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 orbit-core = { path = "../orbit-core" }
+orbit-local = { path = "../orbit-local" }
 orbit-sftp = { path = "../orbit-sftp" }
 orbit-ssh = { path = "../orbit-ssh" }
 orbit-sync = { path = "../orbit-sync" }

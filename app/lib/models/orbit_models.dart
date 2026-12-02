@@ -288,6 +288,71 @@ class AppPreferencesModel {
       );
 }
 
+class LocalShellProfileModel {
+  const LocalShellProfileModel({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.badge,
+    required this.executable,
+    this.args = const [],
+    this.env = const {},
+    this.cwd,
+    required this.platform,
+    required this.description,
+    this.isDefault = false,
+  });
+
+  final String id;
+  final String name;
+  final String kind; // 'powershell' | 'cmd' | 'git-bash' | 'git-cmd' | 'wsl' | 'msys2' | 'bash' | 'zsh' | 'fish' | 'nushell' | 'sh'
+  final String badge; // 'PS7' | 'PS' | 'CMD' | 'BASH' | 'GIT' | 'WSL' | 'MSYS' | 'ZSH' | 'FISH' | 'NU' | 'SH'
+  final String executable;
+  final List<String> args;
+  final Map<String, String> env;
+  final String? cwd;
+  final String platform; // 'windows' | 'linux' | 'macos' | 'android'
+  final String description;
+  final bool isDefault;
+
+  factory LocalShellProfileModel.fromJson(Map<String, dynamic> j) {
+    final rawEnv = j['env'];
+    final envMap = <String, String>{};
+    if (rawEnv is Map) {
+      for (final entry in rawEnv.entries) {
+        envMap['${entry.key}'] = '${entry.value}';
+      }
+    }
+    return LocalShellProfileModel(
+      id: j['id'] as String? ?? '',
+      name: j['name'] as String? ?? 'Local Shell',
+      kind: j['kind'] as String? ?? 'sh',
+      badge: j['badge'] as String? ?? 'LOCAL',
+      executable: j['executable'] as String? ?? '',
+      args: (j['args'] as List<dynamic>? ?? const []).map((e) => '$e').toList(),
+      env: envMap,
+      cwd: j['cwd'] as String?,
+      platform: j['platform'] as String? ?? '',
+      description: j['description'] as String? ?? '',
+      isDefault: j['isDefault'] as bool? ?? false,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'kind': kind,
+        'badge': badge,
+        'executable': executable,
+        'args': args,
+        'env': env,
+        if (cwd != null) 'cwd': cwd,
+        'platform': platform,
+        'description': description,
+        'isDefault': isDefault,
+      };
+}
+
 class BootstrapModel {
   const BootstrapModel({
     required this.platform,
@@ -299,6 +364,7 @@ class BootstrapModel {
     required this.encryptionBackend,
     required this.agentAvailable,
     required this.legacyDbDetected,
+    this.localShells = const [],
   });
 
   final String platform;
@@ -310,6 +376,7 @@ class BootstrapModel {
   final String encryptionBackend;
   final bool agentAvailable;
   final bool legacyDbDetected;
+  final List<LocalShellProfileModel> localShells;
 
   factory BootstrapModel.fromJson(Map<String, dynamic> j) {
     final enc = j['encryption'] as Map<String, dynamic>? ?? const {};
@@ -329,6 +396,10 @@ class BootstrapModel {
       encryptionBackend: enc['backend'] as String? ?? 'unknown',
       agentAvailable: j['agentAvailable'] as bool? ?? false,
       legacyDbDetected: j['legacyDbDetected'] as bool? ?? false,
+      localShells: (j['localShells'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(LocalShellProfileModel.fromJson)
+          .toList(),
     );
   }
 }
