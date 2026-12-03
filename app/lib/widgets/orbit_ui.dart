@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -1921,8 +1921,8 @@ Future<T?> showOrbitContextMenu<T>({
   required BuildContext context,
   required Offset position,
   required List<PopupMenuEntry<T>> items,
-  double minWidth = 204,
-  double maxWidth = 286,
+  double minWidth = 168,
+  double maxWidth = 168,
 }) {
   return showMenu<T>(
     context: context,
@@ -1939,8 +1939,13 @@ Future<T?> showOrbitContextMenu<T>({
   );
 }
 
+double _contextMenuItemHeight(TargetPlatform platform) =>
+    platform == TargetPlatform.android || platform == TargetPlatform.iOS
+        ? 34
+        : 28;
+
 /// Tactile Obsidian Gold popup/context menu row with rounded pill hover fill,
-/// leading icon, optional badge, shortcut keycap, and selected checkmark.
+/// leading icon, optional badge, plain shortcut, and selected checkmark.
 class OrbitPopupMenuItem<T> extends PopupMenuEntry<T> {
   const OrbitPopupMenuItem({
     super.key,
@@ -1968,7 +1973,7 @@ class OrbitPopupMenuItem<T> extends PopupMenuEntry<T> {
   final bool enabled;
 
   @override
-  double get height => 34;
+  double get height => _contextMenuItemHeight(defaultTargetPlatform);
 
   @override
   bool represents(T? value) => value == this.value;
@@ -1984,6 +1989,8 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
   Widget build(BuildContext context) {
     final c = context.orbit;
     final enabled = widget.enabled;
+    final itemHeight = _contextMenuItemHeight(Theme.of(context).platform);
+    final compact = itemHeight == 28;
     final activeColor = widget.danger
         ? c.error
         : widget.accent || widget.selected
@@ -2027,8 +2034,8 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
           child: AnimatedContainer(
             duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
             curve: OrbitMotion.out,
-            height: 32,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
+            height: itemHeight - 2,
+            padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 9),
             decoration: BoxDecoration(
               color: bgColor,
               borderRadius: BorderRadius.circular(6),
@@ -2037,8 +2044,8 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
             child: Row(
               children: [
                 if (widget.icon != null) ...[
-                  Icon(widget.icon, size: 14, color: iconColor),
-                  const SizedBox(width: 9),
+                  Icon(widget.icon, size: compact ? 13 : 14, color: iconColor),
+                  SizedBox(width: compact ? 7 : 9),
                 ],
                 Expanded(
                   child: Text(
@@ -2047,7 +2054,7 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: !enabled ? c.textDisabled : activeColor,
-                      fontSize: 12.5,
+                      fontSize: compact ? 12 : 12.5,
                       fontWeight: widget.selected || widget.accent
                           ? FontWeight.w600
                           : FontWeight.w400,
@@ -2080,16 +2087,13 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
                   ),
                 ],
                 if (widget.shortcut != null && widget.shortcut!.isNotEmpty) ...[
-                  const SizedBox(width: 10),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                    decoration: BoxDecoration(
-                      color: c.appBg.withValues(alpha: 0.72),
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: c.borderSubtle),
-                    ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    flex: 2,
                     child: Text(
                       widget.shortcut!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: c.textMuted,
                         fontSize: 10,
@@ -2116,7 +2120,8 @@ class OrbitPopupMenuDivider extends PopupMenuEntry<Never> {
   const OrbitPopupMenuDivider({super.key});
 
   @override
-  double get height => 9;
+  double get height =>
+      _contextMenuItemHeight(defaultTargetPlatform) == 28 ? 7 : 9;
 
   @override
   bool represents(void value) => false;
@@ -2129,8 +2134,9 @@ class _OrbitPopupMenuDividerState extends State<OrbitPopupMenuDivider> {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
+    final compact = _contextMenuItemHeight(Theme.of(context).platform) == 28;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+      padding: EdgeInsets.symmetric(horizontal: 7, vertical: compact ? 3 : 4),
       child: Divider(height: 1, thickness: 1, color: c.borderSubtle),
     );
   }

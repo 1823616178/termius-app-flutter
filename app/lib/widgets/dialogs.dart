@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -8,6 +9,7 @@ import '../theme/flutter_material.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
+import '../utils/app_update_service.dart';
 import 'orbit_ui.dart';
 import 'ssh_connecting_3d.dart';
 
@@ -2701,6 +2703,275 @@ class _ConnectivityStatusCard extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class AppUpdateDialog extends StatelessWidget {
+  const AppUpdateDialog({
+    super.key,
+    required this.controller,
+    this.onInstallAndQuit,
+  });
+
+  final WorkbenchController controller;
+  final Future<void> Function()? onInstallAndQuit;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final c = context.orbit;
+        final s = controller.strings;
+        final state = controller.updateState;
+        final release = state.latestRelease;
+        final asset = release?.installerAsset;
+        final isWindowsMsi = Platform.isWindows &&
+            (asset?.name.toLowerCase().endsWith('.msi') ?? false);
+        final hasActiveWork =
+            controller.activeSessionCount > 0 || controller.activeTransferCount > 0;
+
+        return AlertDialog(
+          title: Row(
+            children: [
+              Icon(LucideIcons.sparkles, size: 17, color: c.accentPrimary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  release != null
+                      ? '${s.t('updates.foundTitle')} · v${release.version}'
+                      : s.t('settings.updates'),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _UpdateVersionPill(
+                      label: 'v${state.currentVersion}',
+                      color: c.textSecondary,
+                      borderColor: c.border,
+                      background: c.surface1,
+                    ),
+                    Icon(LucideIcons.arrowRight, size: 13, color: c.textMuted),
+                    if (release != null)
+                      _UpdateVersionPill(
+                        label: 'v${release.version}',
+                        color: c.accentPrimaryHover,
+                        borderColor: c.accentPrimaryRing,
+                        background: c.accentPrimarySoft,
+                      ),
+                    if (asset != null && asset.size > 0)
+                      Text(
+                        '${asset.name} (${formatBytes(asset.size)})',
+                        style: TextStyle(
+                          color: c.textMuted,
+                          fontSize: 11.5,
+                          fontFamily: 'JetBrains Mono',
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  s.t('updates.releaseNotes'),
+                  style: TextStyle(
+                    color: c.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: c.appBg,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: c.border),
+                  ),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      (release?.notes.isNotEmpty ?? false)
+                          ? release!.notes
+                          : s.t('updates.noNotes'),
+                      style: TextStyle(
+                        color: c.textPrimary,
+                        fontSize: 12,
+                        height: 1.48,
+                      ),
+                    ),
+                  ),
+                ),
+                if (state.phase == AppUpdatePhase.downloading) ...[
+                  const SizedBox(height: 12),
+                  LinearProgressIndicator(
+                    value: state.progress,
+                    minHeight: 5,
+                    borderRadius: BorderRadius.circular(999),
+                    backgroundColor: c.surface2,
+                    color: c.accentPrimary,
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Text(
+                        s.t('updates.downloading'),
+                        style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                      ),
+                      const Spacer(),
+                      Text(
+                        state.totalBytes > 0
+                            ? '${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)} (${((state.progress ?? 0) * 100).round()}%)'
+                            : formatBytes(state.downloadedBytes),
+                        style: TextStyle(
+                          color: c.accentPrimary,
+                          fontSize: 11.5,
+                          fontFamily: 'JetBrains Mono',
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else if (state.phase == AppUpdatePhase.readyToInstall) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Icon(LucideIcons.circleCheck, size: 14, color: c.success),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          s.t('updates.readyToInstall'),
+                          style: TextStyle(color: c.success, fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (hasActiveWork && isWindowsMsi) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      s.t('updates.activeWarning'),
+                      style: TextStyle(color: c.warning, fontSize: 11.5),
+                    ),
+                  ],
+                ] else if (state.phase == AppUpdatePhase.error &&
+                    (state.errorMessage?.isNotEmpty ?? false)) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    state.errorMessage!,
+                    style: TextStyle(color: c.error, fontSize: 12),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            if (release != null && state.phase != AppUpdatePhase.downloading)
+              TextButton(
+                onPressed: () {
+                  unawaited(
+                    controller.openExternalLink(
+                      release.htmlUrl.isNotEmpty
+                          ? release.htmlUrl
+                          : controller.updateReleasesUrl,
+                    ),
+                  );
+                },
+                child: Text(s.t('updates.openReleasePage')),
+              ),
+            if (release != null && state.phase == AppUpdatePhase.available)
+              TextButton(
+                onPressed: () async {
+                  await controller.skipAvailableUpdate();
+                  if (context.mounted) Navigator.of(context).pop();
+                },
+                child: Text(s.t('updates.skipVersion')),
+              ),
+            if (state.phase == AppUpdatePhase.downloading)
+              OutlinedButton(
+                onPressed: controller.cancelUpdateDownload,
+                child: Text(s.t('updates.cancelDownload')),
+              )
+            else
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: Text(s.t('updates.later')),
+              ),
+            if (state.phase == AppUpdatePhase.readyToInstall) ...[
+              OutlinedButton(
+                onPressed: () => unawaited(controller.revealDownloadedUpdateFolder()),
+                child: Text(s.t('updates.openFolder')),
+              ),
+              ElevatedButton.icon(
+                onPressed: () async {
+                  final ok = await controller.launchDownloadedUpdateInstaller();
+                  if (ok && isWindowsMsi && onInstallAndQuit != null) {
+                    if (context.mounted) Navigator.of(context).pop();
+                    await onInstallAndQuit!();
+                  }
+                },
+                icon: const Icon(LucideIcons.rocket, size: 14),
+                label: Text(
+                  isWindowsMsi ? s.t('updates.installNow') : s.t('updates.openInstaller'),
+                ),
+              ),
+            ] else if (release != null && state.phase != AppUpdatePhase.downloading)
+              ElevatedButton.icon(
+                onPressed: () => unawaited(controller.downloadUpdate()),
+                icon: const Icon(LucideIcons.download, size: 14),
+                label: Text(
+                  asset != null ? s.t('updates.download') : s.t('updates.openReleasePage'),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _UpdateVersionPill extends StatelessWidget {
+  const _UpdateVersionPill({
+    required this.label,
+    required this.color,
+    required this.borderColor,
+    required this.background,
+  });
+
+  final String label;
+  final Color color;
+  final Color borderColor;
+  final Color background;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: background,
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: borderColor),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 11.5,
+          fontFamily: 'JetBrains Mono',
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }

@@ -51,6 +51,12 @@ class OrbitNavRail extends StatelessWidget {
             active: controller.page == OrbitPage.handbook,
             onTap: () => controller.setPage(OrbitPage.handbook),
           ),
+          _NavItem(
+            icon: LucideIcons.clipboardList,
+            label: s.t('nav.clipboard'),
+            active: controller.page == OrbitPage.clipboard,
+            onTap: () => controller.setPage(OrbitPage.clipboard),
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Divider(height: 1, color: c.borderSubtle),
@@ -89,6 +95,7 @@ class OrbitNavRail extends StatelessWidget {
             icon: LucideIcons.settings,
             label: s.t('nav.settings'),
             active: controller.page == OrbitPage.settings,
+            statusColor: controller.hasUnignoredUpdate ? c.accentPrimary : null,
             onTap: () => controller.setPage(OrbitPage.settings),
           ),
           const SizedBox(height: 10),

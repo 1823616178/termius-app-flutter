@@ -1,16 +1,17 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/clipboard_entry.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
 import 'ssh_connecting_3d.dart';
+import 'terminal_extra_keys_scroll.dart';
 import 'terminal_viewport.dart';
 import 'workspace_drag.dart';
 
@@ -23,6 +24,8 @@ class TerminalPaneWidget extends StatefulWidget {
     required this.pane,
     required this.focused,
     required this.canClosePane,
+    this.showExtraKeysBar,
+    this.resizeActive = true,
   });
 
   final WorkbenchController controller;
@@ -31,6 +34,8 @@ class TerminalPaneWidget extends StatefulWidget {
   final TerminalPaneState pane;
   final bool focused;
   final bool canClosePane;
+  final bool? showExtraKeysBar;
+  final bool resizeActive;
 
   @override
   State<TerminalPaneWidget> createState() => _TerminalPaneWidgetState();
@@ -131,7 +136,8 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
     final choice = await showOrbitContextMenu<String>(
       context: context,
       position: pos,
-      minWidth: 214,
+      minWidth: 168,
+      maxWidth: 168,
       items: [
         if (link != null) ...[
           OrbitPopupMenuItem(
@@ -145,7 +151,6 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
             icon: LucideIcons.link2,
             label: s.t('terminal.copyLink'),
           ),
-          const OrbitPopupMenuDivider(),
         ],
         OrbitPopupMenuItem(
           value: 'copy',
@@ -164,6 +169,12 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           icon: LucideIcons.textSelect,
           label: s.t('terminal.selectAll'),
         ),
+        if (!widget.pane.isLocal)
+          OrbitPopupMenuItem(
+            value: 'sftp',
+            icon: LucideIcons.folderOpen,
+            label: s.t('terminal.sftp'),
+          ),
         const OrbitPopupMenuDivider(),
         OrbitPopupMenuItem(
           value: 'clear',
@@ -175,13 +186,6 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           icon: LucideIcons.rotateCcw,
           label: s.t('terminal.reset'),
         ),
-        if (!widget.pane.isLocal)
-          OrbitPopupMenuItem(
-            value: 'sftp',
-            icon: LucideIcons.folderOpen,
-            label: s.t('terminal.sftp'),
-            shortcut: 'Ctrl+Shift+E',
-          ),
         OrbitPopupMenuItem(
           value: 'reconnect',
           icon: LucideIcons.refreshCw,
@@ -202,8 +206,11 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
         return;
       case 'copyLink':
         if (link != null) {
-          await Clipboard.setData(ClipboardData(text: link.url));
-          widget.controller.showNotice(s.t('terminal.linkCopied'));
+          await widget.controller.copyText(
+            link.url,
+            source: ClipboardEntrySource.terminal,
+            notice: s.t('terminal.linkCopied'),
+          );
         }
         break;
       case 'copy':
@@ -255,7 +262,9 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
       builder: (context, constraints) {
         final paneWidth = constraints.maxWidth;
         final compact = paneWidth < 560;
-        final showMobileKeyBar = (isMobilePlatform || paneWidth < 760) && widget.focused;
+        final showMobileKeyBar =
+            (widget.showExtraKeysBar ?? (isMobilePlatform || paneWidth < 760)) &&
+            (widget.tab.panes.length == 1 || widget.tab.focusedPane == pane);
 
         return AnimatedContainer(
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
@@ -453,6 +462,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         controller: widget.controller,
                         pane: pane,
                         focused: widget.focused,
+                        resizeActive: widget.resizeActive,
                         virtualCtrl: _virtualCtrl,
                         virtualAlt: _virtualAlt,
                         touchSelectMode: showMobileKeyBar && _touchSelectMode,
@@ -883,7 +893,7 @@ class _MobileExtraKeysBar extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: _DesktopExtraKeysScrollView(
+            child: TerminalExtraKeysScrollView(
               children: [
                 _ExtraKeyChip(label: 'ESC', onTap: () => onSend('\x1b')),
                 _ExtraKeyChip(label: 'TAB', onTap: () => onSend('\t')),
@@ -933,70 +943,6 @@ class _MobileExtraKeysBar extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _DesktopExtraKeysScrollView extends StatefulWidget {
-  const _DesktopExtraKeysScrollView({required this.children});
-
-  final List<Widget> children;
-
-  @override
-  State<_DesktopExtraKeysScrollView> createState() =>
-      _DesktopExtraKeysScrollViewState();
-}
-
-class _DesktopExtraKeysScrollViewState
-    extends State<_DesktopExtraKeysScrollView> {
-  final _scrollController = ScrollController();
-
-  @override
-  void dispose() {
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  void _scrollBy(double delta) {
-    final position = _scrollController.position;
-    if (!position.hasContentDimensions) return;
-    final next = (position.pixels + delta).clamp(
-      position.minScrollExtent,
-      position.maxScrollExtent,
-    );
-    if (next == position.pixels) return;
-    _scrollController.jumpTo(next);
-  }
-
-  void _handlePointerSignal(PointerSignalEvent event) {
-    if (!isDesktopPlatform ||
-        event is! PointerScrollEvent ||
-        event.scrollDelta.dx != 0 ||
-        event.scrollDelta.dy == 0 ||
-        !_scrollController.hasClients) {
-      return;
-    }
-    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
-      _scrollBy(event.scrollDelta.dy);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final behavior = ScrollConfiguration.of(context);
-    final dragDevices = <PointerDeviceKind>{...behavior.dragDevices};
-    if (isDesktopPlatform) dragDevices.add(PointerDeviceKind.mouse);
-    return Listener(
-      onPointerSignal: _handlePointerSignal,
-      child: ScrollConfiguration(
-        behavior: behavior.copyWith(dragDevices: dragDevices),
-        child: ListView(
-          controller: _scrollController,
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          children: widget.children,
-        ),
       ),
     );
   }

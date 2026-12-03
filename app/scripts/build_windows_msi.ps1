@@ -1,6 +1,7 @@
 param(
     [string]$Version,
-    [string]$FlutterSdk
+    [string]$FlutterSdk,
+    [string]$UpdateRepo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -127,7 +128,16 @@ try {
 
     Write-Host '[2/3] Building Flutter Windows Release'
     Set-Location -LiteralPath $appDir
-    Invoke-BuildCommand $flutter @('build', 'windows', '--release', '--build-name', $Version)
+    $resolvedUpdateRepo = if ($UpdateRepo) { $UpdateRepo } else { $env:GITHUB_REPOSITORY }
+    $flutterArgs = @(
+        'build', 'windows', '--release',
+        '--build-name', $Version,
+        "--dart-define=ORBIT_APP_VERSION=$Version"
+    )
+    if ($resolvedUpdateRepo) {
+        $flutterArgs += "--dart-define=ORBIT_UPDATE_REPO=$resolvedUpdateRepo"
+    }
+    Invoke-BuildCommand $flutter $flutterArgs
     Assert-DllHash (Join-Path $payload 'orbit_ffi.dll') $rustHash
 
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -177,7 +187,12 @@ try {
 
     $outputMsi = Join-Path $outputDir $msiName
     Move-Item -LiteralPath $stageMsi -Destination $outputMsi -Force
+    $msiSha256 = (Get-FileHash -LiteralPath $outputMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+    $outputSha256 = "$outputMsi.sha256"
+    [System.IO.File]::WriteAllText($outputSha256, "$msiSha256  $msiName`n", [System.Text.UTF8Encoding]::new($false))
     Write-Host "MSI: $outputMsi"
+    Write-Host "MSI SHA-256: $msiSha256"
+    Write-Host "Checksum file: $outputSha256"
     Write-Host "Verified Rust DLL SHA-256: $rustHash"
 } finally {
     $env:ORBIT_WINDOWS_FFI_DLL = $previousFfiPath

@@ -199,6 +199,42 @@ void main() {
     expect(env.bridge.sentInputs, [' ', ' ', ' ', '\x1b ', '\x00']);
   });
 
+  testWidgets('AltGr+Space preserves the layout character on press and repeat', (tester) async {
+    final env = await _createSession();
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altRight);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space, character: '\u00a0');
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.space, character: '\u00a0');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altRight);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+
+    // Some platforms report AltGraph directly instead of synthesizing Ctrl+Right Alt.
+    HardwareKeyboard.instance.handleKeyEvent(const KeyDownEvent(
+      physicalKey: PhysicalKeyboardKey.altRight,
+      logicalKey: LogicalKeyboardKey.altGraph,
+      timeStamp: Duration.zero,
+    ));
+    await tester.sendKeyEvent(LogicalKeyboardKey.space, character: '\u202f');
+    HardwareKeyboard.instance.handleKeyEvent(const KeyUpEvent(
+      physicalKey: PhysicalKeyboardKey.altRight,
+      logicalKey: LogicalKeyboardKey.altGraph,
+      timeStamp: Duration.zero,
+    ));
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['\u00a0', '\u00a0', '\x1b\x00', '\u202f']);
+  });
+
   testWidgets('TerminalViewport keeps valid selection offset 0 on desktop IME and forwards space', (
     tester,
   ) async {
@@ -347,10 +383,17 @@ void main() {
     expect(fieldFocus.hasFocus, isTrue);
     textCtrl.selection = const TextSelection.collapsed(offset: 2);
     await tester.pump();
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+    expect(await tester.sendKeyDownEvent(LogicalKeyboardKey.space), isFalse);
+    // Widget tests simulate the platform's text commit separately from the key event.
+    tester.testTextInput.updateEditingValue(const TextEditingValue(
+      text: '你好 世界',
+      selection: TextSelection.collapsed(offset: 3),
+    ));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
     await tester.pump();
     expect(fieldFocus.hasFocus, isTrue);
+    expect(textCtrl.text, '你好 世界');
+    expect(env.bridge.sentInputs, isEmpty);
 
     // Mouse-click TerminalViewport under SelectionArea and press Space.
     await tester.tap(find.byType(TerminalViewport), kind: PointerDeviceKind.mouse);
@@ -732,13 +775,30 @@ void main() {
     );
     await tester.pump();
 
-    final pasteFuture = vpKey.currentState!.pasteFromClipboard();
+    // By default confirmMultilinePaste is false: multiline text pastes directly without a dialog.
+    expect(env.ctrl.preferences.confirmMultilinePaste, isFalse);
+    await vpKey.currentState!.pasteFromClipboard();
     await tester.pumpAndSettle();
-    // Confirm the MultilinePasteDialog.
+    expect(find.text('确认粘贴'), findsNothing);
+    expect(env.bridge.sentInputs, ['\x1b[200~echo hello\revil\rworld\x1b[201~']);
+
+    // When confirmMultilinePaste is enabled in settings, multiline paste prompts first.
+    env.bridge.sentInputs.clear();
+    env.ctrl.preferences = env.ctrl.preferences.copyWith(confirmMultilinePaste: true);
+
+    final cancelPaste = vpKey.currentState!.pasteFromClipboard();
+    await tester.pumpAndSettle();
+    expect(find.text('确认多行粘贴'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await cancelPaste;
+    expect(env.bridge.sentInputs, isEmpty);
+
+    final confirmPaste = vpKey.currentState!.pasteFromClipboard();
+    await tester.pumpAndSettle();
     await tester.tap(find.text('确认粘贴'));
     await tester.pumpAndSettle();
-    await pasteFuture;
-
+    await confirmPaste;
     expect(env.bridge.sentInputs, ['\x1b[200~echo hello\revil\rworld\x1b[201~']);
   });
 

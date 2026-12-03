@@ -549,16 +549,24 @@ impl HeadlessTerminal {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> u64 {
+        self.resize_if_changed(cols, rows)
+            .unwrap_or_else(|| self.generation())
+    }
+
+    pub fn resize_if_changed(&self, cols: u16, rows: u16) -> Option<u64> {
         let size = TermSize {
             cols: usize::from(cols.max(2)),
             rows: usize::from(rows.max(1)),
         };
         let mut state = self.inner.lock();
+        if state.term.columns() == size.cols && state.term.screen_lines() == size.rows {
+            return None;
+        }
         state.term.resize(size);
         state.invalidate_search();
         state.selection = None;
         state.damage_base = 0;
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     pub fn scroll(&self, delta_lines: i32) -> Option<u64> {
@@ -1232,7 +1240,9 @@ impl HeadlessTerminal {
                     }
                 }
 
-                fg = contrast.adjust(fg, bg);
+                if !preserves_exact_glyph_colors(cell.c) {
+                    fg = contrast.adjust(fg, bg);
+                }
 
                 let cell_out = &mut out[offset..offset + SNAPSHOT_CELL_BYTES];
                 cell_out[0..4].copy_from_slice(&(cell.c as u32).to_le_bytes());
@@ -1611,6 +1621,20 @@ fn same_word_class(candidate: char, anchor: char, anchor_class: WordClass) -> bo
     } else {
         true
     }
+}
+
+/// Graphic glyphs whose `fg` and `bg` encode adjacent pixel colors or seamless
+/// segment transitions (half-blocks, shades, quadrants, legacy sextants/wedges,
+/// and Powerline separators) must keep their exact RGB colors instead of being
+/// rewritten by `minimum_contrast`.
+#[inline]
+fn preserves_exact_glyph_colors(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2580}'..='\u{259F}'
+            | '\u{1FB00}'..='\u{1FB9F}'
+            | '\u{E0B0}'..='\u{E0D7}'
+    )
 }
 
 fn resolve_color(color: Color, palette: &TerminalPalette, _is_fg: bool) -> u32 {
@@ -2116,5 +2140,61 @@ mod tests {
         assert!(vt.prepare_for_input(true, false).is_some());
         let after_input = vt.encode_viewport_snapshot(0).unwrap();
         assert_eq!(read_flags(&after_input) & MODE_HAS_SELECTION, 0);
+    }
+
+    #[test]
+    fn minimum_contrast_preserves_exact_colors_on_block_art_and_powerline_glyphs() {
+        let appearance = TerminalAppearance::from_theme("orbit-vivid");
+        assert!(appearance.minimum_contrast >= 4.5);
+        let vt = HeadlessTerminal::new(20, 4, appearance, None);
+        // Adjacent orange gradient half-block (`▀`) has contrast ~1.01; plain text `A`
+        // with the exact same pair must still be contrast-adjusted for legibility.
+        vt.advance(
+            "\x1b[38;2;242;146;46m\x1b[48;2;246;145;46m▀▄░\u{1FB00}\u{E0B0}A\x1b[0m"
+                .as_bytes(),
+        );
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let cell_colors = |col: usize| -> (u32, u32) {
+            let off = SNAPSHOT_HEADER_BYTES + col * SNAPSHOT_CELL_BYTES;
+            let fg = u32::from_le_bytes(snap[off + 4..off + 8].try_into().unwrap());
+            let bg = u32::from_le_bytes(snap[off + 8..off + 12].try_into().unwrap());
+            (fg, bg)
+        };
+
+        let expected_fg = 0xFFF2_922E;
+        let expected_bg = 0xFFF6_912E;
+        for col in 0..5 {
+            assert_eq!(
+                cell_colors(col),
+                (expected_fg, expected_bg),
+                "graphic cell at col {col} should keep exact fg/bg without contrast distortion"
+            );
+        }
+        let (text_fg, text_bg) = cell_colors(5);
+        assert_eq!(text_bg, expected_bg);
+        assert_ne!(text_fg, expected_fg, "regular text must still honor minimum_contrast");
+    }
+
+    #[test]
+    fn resize_if_changed_ignores_identical_dimensions_and_preserves_state() {
+        let vt = HeadlessTerminal::new(40, 10, TerminalAppearance::from_theme("orbit-vivid"), None);
+        for i in 0..40 {
+            vt.advance(format!("line {i}\r\n").as_bytes());
+        }
+        vt.scroll(8);
+        vt.set_viewport_selection(0, 0, 0, 5);
+        let gen_before = vt.generation();
+
+        assert_eq!(vt.resize_if_changed(40, 10), None);
+        assert_eq!(vt.generation(), gen_before);
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let display_offset = u32::from_le_bytes(snap[12..16].try_into().unwrap());
+        let flags = u16::from_le_bytes(snap[26..28].try_into().unwrap());
+        assert_eq!(display_offset, 8);
+        assert_ne!(flags & MODE_HAS_SELECTION, 0);
+
+        let resized_gen = vt.resize_if_changed(44, 12);
+        assert!(resized_gen.is_some());
+        assert!(resized_gen.unwrap() > gen_before);
     }
 }

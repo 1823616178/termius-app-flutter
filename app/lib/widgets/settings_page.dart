@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
@@ -6,13 +9,22 @@ import '../models/typography_preferences.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_fonts.dart';
 import '../theme/orbit_theme.dart';
+import '../utils/app_update_service.dart';
 import '../utils/platform_file_io.dart';
+import 'dialogs.dart';
 import 'orbit_ui.dart';
 
 class SettingsPage extends StatelessWidget {
-  const SettingsPage({super.key, required this.controller});
+  const SettingsPage({
+    super.key,
+    required this.controller,
+    this.onOpenUpdateDialog,
+    this.onQuitForUpdate,
+  });
 
   final WorkbenchController controller;
+  final VoidCallback? onOpenUpdateDialog;
+  final Future<void> Function()? onQuitForUpdate;
 
   @override
   Widget build(BuildContext context) {
@@ -133,6 +145,16 @@ class SettingsPage extends StatelessWidget {
                               );
                             }
                           },
+                        ),
+                      ),
+                      _RowSetting(
+                        label: s.t('settings.confirmMultilinePaste'),
+                        description: s.t('settings.confirmMultilinePasteHint'),
+                        trailing: Switch(
+                          value: p.confirmMultilinePaste,
+                          onChanged: (v) => controller.updatePreferences(
+                            controller.preferences.copyWith(confirmMultilinePaste: v),
+                          ),
                         ),
                       ),
                       _RowSetting(
@@ -337,12 +359,161 @@ class SettingsPage extends StatelessWidget {
                       ],
                     ),
                   ],
+                  const SizedBox(height: 16),
+                  _buildUpdateSection(context),
                 ],
               ),
             ),
           ),
         );
       },
+    );
+  }
+
+  Widget _buildUpdateSection(BuildContext context) {
+    final c = context.orbit;
+    final p = controller.preferences;
+    final s = controller.strings;
+    final state = controller.updateState;
+    final release = state.latestRelease;
+    final asset = release?.installerAsset;
+    final isWindowsMsi = Platform.isWindows &&
+        (asset?.name.toLowerCase().endsWith('.msi') ?? false);
+
+    final statusDescription = switch (state.phase) {
+      AppUpdatePhase.checking => s.t('updates.checking'),
+      AppUpdatePhase.upToDate => s.t('updates.upToDate'),
+      AppUpdatePhase.available =>
+        '${s.t('updates.foundTitle')} v${release?.version ?? ''}',
+      AppUpdatePhase.downloading => state.totalBytes > 0
+          ? '${s.t('updates.downloading')} ${((state.progress ?? 0) * 100).round()}% (${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)})'
+          : '${s.t('updates.downloading')} ${formatBytes(state.downloadedBytes)}',
+      AppUpdatePhase.readyToInstall =>
+        'v${release?.version ?? ''} · ${s.t('updates.readyToInstall')}',
+      AppUpdatePhase.error => state.errorMessage ?? s.t('updates.upToDate'),
+      AppUpdatePhase.idle => 'GitHub Releases · ${controller.updateReleasesUrl.replaceFirst('https://github.com/', '')}',
+    };
+
+    void openDialog() {
+      if (onOpenUpdateDialog != null) {
+        onOpenUpdateDialog!();
+        return;
+      }
+      unawaited(
+        showDialog<void>(
+          context: context,
+          animationStyle: OrbitMotion.animationStyleOf(context),
+          builder: (_) => AppUpdateDialog(
+            controller: controller,
+            onInstallAndQuit: onQuitForUpdate,
+          ),
+        ),
+      );
+    }
+
+    return _SectionCard(
+      title: s.t('settings.updates'),
+      children: [
+        _RowSetting(
+          label: '${s.t('updates.currentVersion')} v${state.currentVersion}',
+          description: statusDescription,
+          trailing: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (state.phase == AppUpdatePhase.downloading)
+                OutlinedButton(
+                  onPressed: controller.cancelUpdateDownload,
+                  child: Text(s.t('updates.cancelDownload')),
+                )
+              else if (state.phase == AppUpdatePhase.readyToInstall) ...[
+                OutlinedButton(
+                  onPressed: () => unawaited(controller.revealDownloadedUpdateFolder()),
+                  child: Text(s.t('updates.openFolder')),
+                ),
+                ElevatedButton.icon(
+                  onPressed: () async {
+                    final ok = await controller.launchDownloadedUpdateInstaller();
+                    if (ok && isWindowsMsi && onQuitForUpdate != null) {
+                      await onQuitForUpdate!();
+                    }
+                  },
+                  icon: const Icon(LucideIcons.rocket, size: 14),
+                  label: Text(
+                    isWindowsMsi
+                        ? s.t('updates.installNow')
+                        : s.t('updates.openInstaller'),
+                  ),
+                ),
+              ] else if (state.phase == AppUpdatePhase.available && release != null) ...[
+                OutlinedButton(
+                  onPressed: openDialog,
+                  child: Text(s.t('updates.viewDetails')),
+                ),
+                ElevatedButton.icon(
+                  onPressed: () => unawaited(controller.downloadUpdate()),
+                  icon: const Icon(LucideIcons.download, size: 14),
+                  label: Text(
+                    asset != null
+                        ? s.t('updates.download')
+                        : s.t('updates.openReleasePage'),
+                  ),
+                ),
+              ] else
+                ElevatedButton.icon(
+                  onPressed: state.phase == AppUpdatePhase.checking
+                      ? null
+                      : () async {
+                          final res = await controller.checkForUpdates();
+                          if (context.mounted &&
+                              res.phase == AppUpdatePhase.available) {
+                            openDialog();
+                          }
+                        },
+                  icon: const Icon(LucideIcons.refreshCw, size: 14),
+                  label: Text(
+                    state.phase == AppUpdatePhase.checking
+                        ? s.t('updates.checking')
+                        : s.t('updates.checkNow'),
+                  ),
+                ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(
+                  controller.openExternalLink(
+                    release?.htmlUrl.isNotEmpty == true
+                        ? release!.htmlUrl
+                        : controller.updateReleasesUrl,
+                  ),
+                ),
+                icon: const Icon(LucideIcons.externalLink, size: 13),
+                label: Text(s.t('updates.openReleasePage')),
+              ),
+            ],
+          ),
+        ),
+        if (state.phase == AppUpdatePhase.downloading)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: LinearProgressIndicator(
+              value: state.progress,
+              minHeight: 5,
+              borderRadius: BorderRadius.circular(999),
+              backgroundColor: c.surface2,
+              color: c.accentPrimary,
+            ),
+          ),
+        _RowSetting(
+          label: s.t('settings.autoCheckUpdates'),
+          description: s.t('settings.autoCheckUpdatesHint'),
+          trailing: Switch(
+            value: p.autoCheckUpdates,
+            onChanged: (v) => controller.updatePreferences(
+              controller.preferences.copyWith(autoCheckUpdates: v),
+            ),
+          ),
+        ),
+      ],
     );
   }
 

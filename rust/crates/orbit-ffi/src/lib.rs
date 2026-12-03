@@ -325,7 +325,7 @@ impl LiveTerminalSession {
         }
     }
 
-    async fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    async fn resize(&self, cols: u16, rows: u16) -> Result<bool> {
         match self {
             Self::Ssh(s) => s.resize(cols, rows).await.map_err(Into::into),
             Self::Local(l) => l.resize(cols, rows).await.map_err(Into::into),
@@ -1380,16 +1380,18 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let cols = payload.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
             let rows = payload.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
             let sess = get_session(core, &sid)?;
-            sess.resize(cols, rows).await?;
-            if let Some(vt) = sess.vt() {
-                if vt.is_visible() {
-                    events(CoreEvent::FrameDirty {
-                        session_id: sid,
-                        generation: vt.generation(),
-                    });
+            let changed = sess.resize(cols, rows).await?;
+            if changed {
+                if let Some(vt) = sess.vt() {
+                    if vt.is_visible() {
+                        events(CoreEvent::FrameDirty {
+                            session_id: sid,
+                            generation: vt.generation(),
+                        });
+                    }
                 }
             }
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "changed": changed }))
         }
         "setTerminalVisibility" => {
             let sid = req_str(&payload, "sessionId")?;

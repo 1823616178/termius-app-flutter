@@ -299,15 +299,20 @@ impl LiveSshSession {
         written.await.map_err(|_| SshError::Channel("终端输入未完整写入".into()))
     }
 
-    pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), SshError> {
+    pub async fn resize(&self, cols: u16, rows: u16) -> Result<bool, SshError> {
+        let clamped_cols = cols.max(2);
+        let clamped_rows = rows.max(1);
         if let Some(vt) = &self.vt {
-            vt.resize(cols, rows);
+            if vt.resize_if_changed(clamped_cols, clamped_rows).is_none() {
+                return Ok(false);
+            }
         }
         if let Some(tx) = &self.cmd_tx {
-            tx.send(ShellCmd::Resize(cols, rows)).await
+            tx.send(ShellCmd::Resize(clamped_cols, clamped_rows))
+                .await
                 .map_err(|_| SshError::Channel("终端写入通道已关闭".into()))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn set_frame_rate(&self, fps: u16) {

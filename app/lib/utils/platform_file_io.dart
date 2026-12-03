@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 import 'package:file_selector/file_selector.dart';
@@ -153,6 +154,156 @@ Future<bool> openWithSystemDefaultApp(String filePath) async {
     }
   } catch (_) {}
   return false;
+}
+
+enum LocalFolderRevealResult {
+  /// Opened the system file manager (and highlighted the file when supported).
+  opened,
+
+  /// Mobile platform fallback: copied the local path to clipboard.
+  copiedOnMobile,
+
+  /// The path is empty or neither the target nor its containing folder exists.
+  notFound,
+
+  /// Launching the system file manager failed.
+  failed,
+}
+
+typedef LocalFolderTarget = ({String path, bool selectTarget});
+
+/// Resolves the existing local file or folder to reveal in the system file manager.
+///
+/// - Existing file -> `(path: normalized, selectTarget: true)`
+/// - Existing directory -> `(path: normalized, selectTarget: false)`
+/// - Missing file whose parent directory exists (e.g. still downloading) ->
+///   `(path: parentDir, selectTarget: false)`
+/// - Otherwise -> `null`
+Future<LocalFolderTarget?> resolveRevealLocalTarget(String localPath) async {
+  final trimmed = localPath.trim();
+  if (trimmed.isEmpty) return null;
+  final normalized = p.normalize(p.absolute(trimmed));
+  final type = await FileSystemEntity.type(normalized, followLinks: true);
+  if (type == FileSystemEntityType.file) {
+    return (path: normalized, selectTarget: true);
+  }
+  if (type == FileSystemEntityType.directory) {
+    return (path: normalized, selectTarget: false);
+  }
+  final parentDir = p.dirname(normalized);
+  if (parentDir.isNotEmpty &&
+      parentDir != normalized &&
+      await Directory(parentDir).exists()) {
+    return (path: parentDir, selectTarget: false);
+  }
+  return null;
+}
+
+bool _revealWindowsNativeSync(String filePath) {
+  final ole32 = DynamicLibrary.open('ole32.dll');
+  final coInitializeEx = ole32.lookupFunction<
+      Int32 Function(Pointer<Void>, Uint32),
+      int Function(Pointer<Void>, int)>('CoInitializeEx');
+  final coUninitialize =
+      ole32.lookupFunction<Void Function(), void Function()>('CoUninitialize');
+
+  final shell32 = DynamicLibrary.open('shell32.dll');
+  final ilCreateFromPathW = shell32.lookupFunction<
+      Pointer<Void> Function(Pointer<Utf16>),
+      Pointer<Void> Function(Pointer<Utf16>)>('ILCreateFromPathW');
+  final shOpenFolderAndSelectItems = shell32.lookupFunction<
+      Int32 Function(Pointer<Void>, Uint32, Pointer<Void>, Uint32),
+      int Function(Pointer<Void>, int, Pointer<Void>, int)>(
+    'SHOpenFolderAndSelectItems',
+  );
+  final ilFree = shell32.lookupFunction<
+      Void Function(Pointer<Void>),
+      void Function(Pointer<Void>)>('ILFree');
+
+  const coInitApartmentThreaded = 0x2;
+  final coHr = coInitializeEx(nullptr, coInitApartmentThreaded);
+  if (coHr < 0) return false;
+  final shouldUninit = coHr == 0 || coHr == 1;
+  final pathPtr = filePath.toNativeUtf16();
+  Pointer<Void> pidl = nullptr;
+  try {
+    pidl = ilCreateFromPathW(pathPtr);
+    if (pidl == nullptr) return false;
+    final hr = shOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+    return hr >= 0;
+  } finally {
+    if (pidl != nullptr) ilFree(pidl);
+    calloc.free(pathPtr);
+    if (shouldUninit) coUninitialize();
+  }
+}
+
+/// Opens the system file manager at [localPath]'s folder (highlighting the file
+/// when supported). On mobile platforms, copies [localPath] to the clipboard.
+Future<LocalFolderRevealResult> revealLocalPathInFolder(
+  String localPath, {
+  Future<bool> Function(String executable, List<String> arguments)? processStarter,
+}) async {
+  final trimmed = localPath.trim();
+  if (trimmed.isEmpty) return LocalFolderRevealResult.notFound;
+  if (isMobilePlatform) {
+    await Clipboard.setData(ClipboardData(text: trimmed));
+    return LocalFolderRevealResult.copiedOnMobile;
+  }
+  if (!isDesktopPlatform) return LocalFolderRevealResult.failed;
+
+  final target = await resolveRevealLocalTarget(trimmed);
+  if (target == null) return LocalFolderRevealResult.notFound;
+
+  final start = processStarter ??
+      (executable, arguments) async {
+        await Process.start(
+          executable,
+          arguments,
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      };
+
+  try {
+    if (Platform.isWindows) {
+      if (target.selectTarget) {
+        if (processStarter == null) {
+          try {
+            if (await Isolate.run(() => _revealWindowsNativeSync(target.path))) {
+              return LocalFolderRevealResult.opened;
+            }
+          } catch (_) {
+            // Fall back to explorer.exe if native shell reveal fails.
+          }
+        }
+        final ok = await start('explorer.exe', ['/select,', target.path]);
+        return ok
+            ? LocalFolderRevealResult.opened
+            : LocalFolderRevealResult.failed;
+      }
+      final ok = await start('explorer.exe', [target.path]);
+      return ok
+          ? LocalFolderRevealResult.opened
+          : LocalFolderRevealResult.failed;
+    } else if (Platform.isMacOS) {
+      final args = target.selectTarget ? ['-R', target.path] : [target.path];
+      final ok = await start('open', args);
+      return ok
+          ? LocalFolderRevealResult.opened
+          : LocalFolderRevealResult.failed;
+    } else if (Platform.isLinux) {
+      final folderPath =
+          target.selectTarget ? p.dirname(target.path) : target.path;
+      final ok = await start('xdg-open', [folderPath]);
+      return ok
+          ? LocalFolderRevealResult.opened
+          : LocalFolderRevealResult.failed;
+    }
+  } catch (_) {
+    return LocalFolderRevealResult.failed;
+  }
+  return LocalFolderRevealResult.failed;
 }
 
 const _androidSystemChannel = MethodChannel('com.graphite.orbit/android_system');

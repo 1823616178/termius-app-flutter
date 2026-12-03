@@ -4,18 +4,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../bridge/orbit_bridge.dart';
 import '../l10n/strings.dart';
+import '../models/clipboard_entry.dart';
 import '../models/command_manual.dart';
 import '../models/orbit_models.dart';
 import '../theme/orbit_font_bundle.dart';
+import '../utils/app_update_service.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
 
-enum OrbitPage { workspace, hosts, sftp, handbook, identities, sync, settings }
+enum OrbitPage { workspace, hosts, sftp, handbook, clipboard, identities, sync, settings }
 
 enum WorkspaceSplitSide {
   left,
@@ -224,10 +227,30 @@ class PasswordPromptRequest {
 }
 
 class WorkbenchController extends ChangeNotifier {
-  WorkbenchController(this.bridge, {OrbitFontBundle? fontBundle}) : _fontBundle = fontBundle;
+  WorkbenchController(
+    this.bridge, {
+    OrbitFontBundle? fontBundle,
+    AppUpdateService? updateService,
+  })  : _fontBundle = fontBundle,
+        _updateService = updateService ?? AppUpdateService(),
+        _updateState = AppUpdateState(
+          currentVersion: (updateService ?? AppUpdateService()).currentVersion,
+        );
 
   final OrbitBridge bridge;
   final OrbitFontBundle? _fontBundle;
+  final AppUpdateService _updateService;
+  AppUpdateState _updateState;
+  AppUpdateCancelToken? _updateCancelToken;
+  int _lastUpdateProgressNotifyMicros = 0;
+
+  AppUpdateState get updateState => _updateState;
+  String get appVersion => _updateService.currentVersion;
+  String get updateReleasesUrl => _updateService.releasesPageUrl;
+  bool get hasAvailableUpdate => _updateState.hasUpdate;
+  bool get hasUnignoredUpdate =>
+      _updateState.hasUpdate &&
+      preferences.skippedUpdateVersion != _updateState.latestRelease?.version;
   StreamSubscription<Map<String, dynamic>>? _eventSub;
   bool _disposed = false;
 
@@ -238,9 +261,34 @@ class WorkbenchController extends ChangeNotifier {
   bool _updatingCloudVisibility = false;
   bool _visibilityUpdateRequested = false;
   bool _updatingVisibilities = false;
+  static const double defaultSidebarWidth = 244.0;
+  static const double minSidebarWidth = 180.0;
+  static const double maxSidebarWidth = 480.0;
   bool sidebarOpen = true;
+  double sidebarWidth = defaultSidebarWidth;
+  static const int maxClipboardHistoryEntries = 200;
+  static const int maxClipboardEntryChars = 256 * 1024;
+
   OrbitPage page = OrbitPage.workspace;
   CommandManual? selectedManual;
+  String? selectedClipboardEntryId;
+  final List<ClipboardEntryModel> _clipboardHistory = [];
+  File? _clipboardHistoryFile;
+  Timer? _clipboardSaveTimer;
+  Timer? _clipboardSyncTimer;
+  String? _lastSeenSystemClipboardText;
+  bool _clipboardSyncing = false;
+
+  List<ClipboardEntryModel> get clipboardHistory => List.unmodifiable(_clipboardHistory);
+
+  ClipboardEntryModel? get selectedClipboardEntry {
+    final id = selectedClipboardEntryId;
+    if (id == null) return null;
+    for (final entry in _clipboardHistory) {
+      if (entry.id == id) return entry;
+    }
+    return null;
+  }
 
   List<HostModel> hosts = [];
   List<HostGroupModel> groups = [];
@@ -362,8 +410,26 @@ class WorkbenchController extends ChangeNotifier {
   /// Optional override for opening external URLs (used in tests).
   Future<bool> Function(String url)? externalUrlOpener;
 
-  /// Writes OSC 52 terminal copy payloads to the system clipboard.
+  /// Optional override for revealing a downloaded local file's folder (used in tests).
+  Future<LocalFolderRevealResult> Function(String localPath)? localFolderOpener;
+
+  /// Writes copied payloads to the system clipboard (can be overridden in tests).
   Future<void> Function(String text)? clipboardWriter;
+
+  /// Reads plain text from the system clipboard (can be overridden in tests).
+  Future<String?> Function()? clipboardReader;
+
+  static Future<void> _defaultClipboardWriter(String text) =>
+      Clipboard.setData(ClipboardData(text: text));
+
+  static Future<String?> _defaultClipboardReader() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      return data?.text;
+    } catch (_) {
+      return null;
+    }
+  }
 
   // Standalone SFTP workbench page multi-tab state
   final List<SftpTabState> sftpTabs = [];
@@ -578,6 +644,10 @@ class WorkbenchController extends ChangeNotifier {
         '${supportDir.path}${Platform.pathSeparator}orbit-flutter',
       );
       if (!dataDir.existsSync()) dataDir.createSync(recursive: true);
+      _clipboardHistoryFile = File(
+        '${dataDir.path}${Platform.pathSeparator}clipboard_history.json',
+      );
+      _loadClipboardHistorySync();
 
       bridge.onFrameDirty = _handleFrameDirty;
       _eventSub = bridge.events.listen(_handleCoreEvent);
@@ -621,6 +691,12 @@ class WorkbenchController extends ChangeNotifier {
   void setPage(OrbitPage next) {
     if (page == next) return;
     if (next == OrbitPage.handbook) selectedManual = null;
+    if (next == OrbitPage.clipboard) {
+      selectedClipboardEntryId = null;
+      if (isDesktopPlatform) {
+        unawaited(syncSystemClipboard(silent: true));
+      }
+    }
     if (page == OrbitPage.workspace && next == OrbitPage.sftp && sftpDrawerOpen && _drawerTab != null) {
       activeSftpTabId = _drawerTab!.tabId;
     }
@@ -637,10 +713,269 @@ class WorkbenchController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void selectClipboardEntry(String? entryId) {
+    if (selectedClipboardEntryId == entryId) return;
+    selectedClipboardEntryId = entryId;
+    notifyListeners();
+  }
+
+  Future<void> copyText(
+    String text, {
+    ClipboardEntrySource source = ClipboardEntrySource.app,
+    String? notice,
+    bool recordHistory = true,
+    bool preserveExistingSource = false,
+  }) async {
+    if (text.isEmpty) return;
+    final writer = clipboardWriter ?? _defaultClipboardWriter;
+    await writer(text);
+    if (_disposed) return;
+    _lastSeenSystemClipboardText = text;
+    if (recordHistory) {
+      recordClipboardText(
+        text,
+        source: source,
+        preserveExistingSource: preserveExistingSource,
+      );
+    }
+    if (notice != null && notice.isNotEmpty) {
+      showNotice(notice);
+    }
+  }
+
+  Future<void> copyClipboardEntry(ClipboardEntryModel entry) async {
+    await copyText(
+      entry.text,
+      source: entry.source,
+      notice: strings.t('clipboard.copiedNotice'),
+      preserveExistingSource: true,
+    );
+  }
+
+  ClipboardEntryModel? recordClipboardText(
+    String text, {
+    ClipboardEntrySource source = ClipboardEntrySource.app,
+    bool preserveExistingSource = false,
+    DateTime? copiedAt,
+  }) {
+    if (_disposed || text.trim().isEmpty || text.length > maxClipboardEntryChars) {
+      return null;
+    }
+    final now = copiedAt ?? DateTime.now();
+    final existingIdx = _clipboardHistory.indexWhere((e) => e.text == text);
+    late final ClipboardEntryModel entry;
+    if (existingIdx >= 0) {
+      final prev = _clipboardHistory.removeAt(existingIdx);
+      final nextSource = preserveExistingSource || source == ClipboardEntrySource.system
+          ? prev.source
+          : source;
+      entry = prev.copyWith(copiedAt: now, source: nextSource);
+    } else {
+      entry = ClipboardEntryModel(
+        id: _nextId('clip'),
+        text: text,
+        copiedAt: now,
+        source: source,
+      );
+    }
+    _insertClipboardEntrySorted(entry);
+    _trimClipboardHistory();
+    _scheduleClipboardHistorySave();
+    notifyListeners();
+    return entry;
+  }
+
+  void toggleClipboardPin(String entryId) {
+    final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+    if (idx < 0) return;
+    final removed = _clipboardHistory.removeAt(idx);
+    final updated = removed.copyWith(pinned: !removed.pinned);
+    _insertClipboardEntrySorted(updated);
+    _scheduleClipboardHistorySave();
+    notifyListeners();
+  }
+
+  void deleteClipboardEntry(String entryId) {
+    final idx = _clipboardHistory.indexWhere((e) => e.id == entryId);
+    if (idx < 0) return;
+    final removed = _clipboardHistory.removeAt(idx);
+    _lastSeenSystemClipboardText ??= removed.text;
+    if (selectedClipboardEntryId == entryId) {
+      selectedClipboardEntryId = null;
+    }
+    _scheduleClipboardHistorySave();
+    notifyListeners();
+  }
+
+  void clearUnpinnedClipboardHistory() {
+    final before = _clipboardHistory.length;
+    if (before == 0) return;
+    final selectedId = selectedClipboardEntryId;
+    _clipboardHistory.removeWhere((e) => !e.pinned);
+    if (_clipboardHistory.length == before) return;
+    if (selectedId != null && !_clipboardHistory.any((e) => e.id == selectedId)) {
+      selectedClipboardEntryId = null;
+    }
+    _scheduleClipboardHistorySave();
+    showNotice(strings.t('clipboard.clearedNotice'));
+  }
+
+  Future<bool> syncSystemClipboard({bool silent = true}) async {
+    if (_disposed || _clipboardSyncing) return false;
+    _clipboardSyncing = true;
+    try {
+      final reader = clipboardReader ?? _defaultClipboardReader;
+      final text = await reader();
+      if (_disposed) return false;
+      if (text == null || text.trim().isEmpty) {
+        if (!silent) showNotice(strings.t('clipboard.syncEmpty'));
+        return false;
+      }
+      final changed = text != _lastSeenSystemClipboardText;
+      final alreadyRecorded = _clipboardHistory.any((e) => e.text == text);
+      _lastSeenSystemClipboardText = text;
+      if (silent && !changed) {
+        return false;
+      }
+      if (!silent && !changed && alreadyRecorded) {
+        showNotice(strings.t('clipboard.syncUpToDate'));
+        return false;
+      }
+      final recorded = recordClipboardText(
+        text,
+        source: ClipboardEntrySource.system,
+        preserveExistingSource: true,
+      );
+      if (!silent && recorded != null) {
+        showNotice(strings.t('clipboard.syncedNotice'));
+      }
+      return recorded != null;
+    } finally {
+      _clipboardSyncing = false;
+    }
+  }
+
+  void scheduleDesktopClipboardSync() {
+    if (_disposed || !isDesktopPlatform) return;
+    _clipboardSyncTimer?.cancel();
+    _clipboardSyncTimer = Timer(const Duration(milliseconds: 120), () {
+      _clipboardSyncTimer = null;
+      if (!_disposed) {
+        unawaited(syncSystemClipboard(silent: true));
+      }
+    });
+  }
+
+  void _insertClipboardEntrySorted(ClipboardEntryModel entry) {
+    if (entry.pinned) {
+      var insertAt = 0;
+      while (insertAt < _clipboardHistory.length &&
+          _clipboardHistory[insertAt].pinned &&
+          _clipboardHistory[insertAt].copiedAt.isAfter(entry.copiedAt)) {
+        insertAt++;
+      }
+      _clipboardHistory.insert(insertAt, entry);
+      return;
+    }
+    var insertAt = 0;
+    while (insertAt < _clipboardHistory.length && _clipboardHistory[insertAt].pinned) {
+      insertAt++;
+    }
+    while (insertAt < _clipboardHistory.length &&
+        _clipboardHistory[insertAt].copiedAt.isAfter(entry.copiedAt)) {
+      insertAt++;
+    }
+    _clipboardHistory.insert(insertAt, entry);
+  }
+
+  void _trimClipboardHistory() {
+    while (_clipboardHistory.length > maxClipboardHistoryEntries) {
+      final idx = _clipboardHistory.lastIndexWhere((e) => !e.pinned);
+      if (idx < 0) {
+        _clipboardHistory.removeLast();
+      } else {
+        final removed = _clipboardHistory.removeAt(idx);
+        if (selectedClipboardEntryId == removed.id) {
+          selectedClipboardEntryId = null;
+        }
+      }
+    }
+  }
+
+  void _loadClipboardHistorySync() {
+    final file = _clipboardHistoryFile;
+    if (file == null || !file.existsSync()) return;
+    try {
+      final raw = file.readAsStringSync();
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      final loaded = <ClipboardEntryModel>[];
+      final seenTexts = <String>{};
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        final map = Map<String, dynamic>.from(item);
+        final entry = ClipboardEntryModel.fromJson(map);
+        if (entry.id.isEmpty || entry.text.trim().isEmpty || entry.text.length > maxClipboardEntryChars) {
+          continue;
+        }
+        if (seenTexts.add(entry.text)) {
+          loaded.add(entry);
+        }
+      }
+      _clipboardHistory.clear();
+      for (final entry in loaded) {
+        _insertClipboardEntrySorted(entry);
+      }
+      _trimClipboardHistory();
+    } catch (_) {
+      // Ignore corrupted local history cache and start fresh.
+    }
+  }
+
+  void _scheduleClipboardHistorySave() {
+    if (_clipboardHistoryFile == null || _disposed) return;
+    _clipboardSaveTimer?.cancel();
+    _clipboardSaveTimer = Timer(const Duration(milliseconds: 350), () {
+      _clipboardSaveTimer = null;
+      _writeClipboardHistorySync();
+    });
+  }
+
+  void _writeClipboardHistorySync() {
+    final file = _clipboardHistoryFile;
+    if (file == null) return;
+    try {
+      final parent = file.parent;
+      if (!parent.existsSync()) parent.createSync(recursive: true);
+      final payload = jsonEncode(
+        _clipboardHistory.map((e) => e.toJson()).toList(growable: false),
+      );
+      final tmp = File('${file.path}.tmp');
+      tmp.writeAsStringSync(payload, flush: true);
+      try {
+        tmp.renameSync(file.path);
+      } catch (_) {
+        if (file.existsSync()) file.deleteSync();
+        tmp.renameSync(file.path);
+      }
+    } catch (_) {
+      // Non-fatal persistence failure.
+    }
+  }
+
   void toggleSidebar() {
     sidebarOpen = !sidebarOpen;
     notifyListeners();
   }
+
+  void setSidebarWidth(double width) {
+    final clamped = width.clamp(minSidebarWidth, maxSidebarWidth);
+    if ((clamped - sidebarWidth).abs() < 0.01) return;
+    sidebarWidth = clamped;
+    notifyListeners();
+  }
+
+  void resetSidebarWidth() => setSidebarWidth(defaultSidebarWidth);
 
   void setHostSearch(String value) {
     hostSearch = value;
@@ -749,7 +1084,11 @@ class WorkbenchController extends ChangeNotifier {
           if (writer != null) {
             unawaited(
               writer(text).then((_) {
-                if (!_disposed) showNotice('已复制 ${text.length} 个字符');
+                if (!_disposed) {
+                  _lastSeenSystemClipboardText = text;
+                  recordClipboardText(text, source: ClipboardEntrySource.terminal);
+                  showNotice('已复制 ${text.length} 个字符');
+                }
               }).catchError((_) {}),
             );
           }
@@ -1018,7 +1357,14 @@ class WorkbenchController extends ChangeNotifier {
     return _preferenceWrites;
   }
 
-  Future<void> flushPreferences() => _preferenceWrites;
+  Future<void> flushPreferences() async {
+    if (_clipboardSaveTimer != null) {
+      _clipboardSaveTimer?.cancel();
+      _clipboardSaveTimer = null;
+      _writeClipboardHistorySync();
+    }
+    await _preferenceWrites;
+  }
 
   Future<void> importLegacyDb() async {
     final res = await bridge.invoke('importLegacyDb', const {}) as Map<String, dynamic>;
@@ -1582,6 +1928,13 @@ class WorkbenchController extends ChangeNotifier {
     final idx = tabs.indexWhere((t) => t.tabId == activeTabId);
     final next = tabs[(idx + 1) % tabs.length];
     activateTab(next.tabId);
+  }
+
+  void cyclePreviousTab() {
+    if (tabs.length < 2) return;
+    final idx = tabs.indexWhere((t) => t.tabId == activeTabId);
+    final prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+    activateTab(prev.tabId);
   }
 
   void focusPane(WorkspaceTabState tab, String paneId) {
@@ -2322,6 +2675,34 @@ class WorkbenchController extends ChangeNotifier {
   void toggleTransferQueue() {
     transferQueueOpen = !transferQueueOpen;
     _transferUpdates.value++;
+  }
+
+  Future<bool> revealTransferLocalFolder(String localPath) async {
+    final trimmed = localPath.trim();
+    if (trimmed.isEmpty) {
+      showNotice(strings.t('sftp.revealLocalNotFound'));
+      return false;
+    }
+    final opener = localFolderOpener ?? revealLocalPathInFolder;
+    final result = await opener(trimmed);
+    switch (result) {
+      case LocalFolderRevealResult.opened:
+        return true;
+      case LocalFolderRevealResult.copiedOnMobile:
+        final s = strings;
+        showNotice(
+          s.isEn
+              ? 'Saved to: $trimmed (${s.t('sftp.revealLocalCopied')})'
+              : '已保存至：$trimmed（${s.t('sftp.revealLocalCopied')}）',
+        );
+        return true;
+      case LocalFolderRevealResult.notFound:
+        showNotice(strings.t('sftp.revealLocalNotFound'));
+        return false;
+      case LocalFolderRevealResult.failed:
+        showNotice(strings.t('sftp.revealLocalFailed'));
+        return false;
+    }
   }
 
   // ---- Independent SFTP Workbench Page (Multi-Tab) ----
@@ -3418,11 +3799,210 @@ class WorkbenchController extends ChangeNotifier {
     });
   }
 
+  Future<AppUpdateState> checkForUpdates({bool silent = false}) async {
+    if (_disposed) return _updateState;
+    if (_updateState.phase == AppUpdatePhase.checking ||
+        _updateState.phase == AppUpdatePhase.downloading) {
+      return _updateState;
+    }
+    _updateState = _updateState.copyWith(
+      phase: AppUpdatePhase.checking,
+      clearErrorMessage: true,
+    );
+    notifyListeners();
+
+    try {
+      final release = await _updateService.fetchLatestRelease();
+      if (_disposed) return _updateState;
+      final now = DateTime.now();
+      if (release == null) {
+        _updateState = _updateState.copyWith(
+          phase: AppUpdatePhase.upToDate,
+          clearLatestRelease: true,
+          clearDownloadedPath: true,
+          clearErrorMessage: true,
+          checkedAt: now,
+        );
+        notifyListeners();
+        if (!silent) showNotice(strings.t('updates.noReleaseYet'));
+        return _updateState;
+      }
+
+      final cmp = compareSemanticVersions(release.version, _updateService.currentVersion);
+      if (cmp > 0) {
+        final keepReady = _updateState.phase == AppUpdatePhase.readyToInstall &&
+            _updateState.latestRelease?.version == release.version &&
+            _updateState.downloadedPath != null &&
+            File(_updateState.downloadedPath!).existsSync();
+        _updateState = _updateState.copyWith(
+          phase: keepReady ? AppUpdatePhase.readyToInstall : AppUpdatePhase.available,
+          latestRelease: release,
+          clearDownloadedPath: !keepReady,
+          clearErrorMessage: true,
+          checkedAt: now,
+        );
+        notifyListeners();
+        if (!silent) {
+          showNotice('${strings.t('updates.foundNotice')} v${release.version}');
+        }
+      } else {
+        _updateState = _updateState.copyWith(
+          phase: AppUpdatePhase.upToDate,
+          latestRelease: release,
+          clearDownloadedPath: true,
+          clearErrorMessage: true,
+          checkedAt: now,
+        );
+        notifyListeners();
+        if (!silent) showNotice(strings.t('updates.upToDateNotice'));
+      }
+      return _updateState;
+    } catch (e) {
+      if (_disposed) return _updateState;
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      if (silent) {
+        _updateState = _updateState.copyWith(
+          phase: AppUpdatePhase.idle,
+          clearErrorMessage: true,
+          checkedAt: DateTime.now(),
+        );
+        notifyListeners();
+      } else {
+        _updateState = _updateState.copyWith(
+          phase: AppUpdatePhase.error,
+          errorMessage: msg,
+          checkedAt: DateTime.now(),
+        );
+        notifyListeners();
+        showNotice(msg);
+      }
+      return _updateState;
+    }
+  }
+
+  Future<String?> downloadUpdate() async {
+    if (_disposed) return null;
+    final release = _updateState.latestRelease;
+    if (release == null || _updateState.phase == AppUpdatePhase.downloading) {
+      return _updateState.downloadedPath;
+    }
+    if (release.installerAsset == null) {
+      final url = release.htmlUrl.isNotEmpty ? release.htmlUrl : updateReleasesUrl;
+      await openExternalLink(url);
+      return null;
+    }
+
+    final token = AppUpdateCancelToken();
+    _updateCancelToken = token;
+    _lastUpdateProgressNotifyMicros = 0;
+    _updateState = _updateState.copyWith(
+      phase: AppUpdatePhase.downloading,
+      downloadedBytes: 0,
+      totalBytes: release.installerAsset!.size,
+      clearDownloadedPath: true,
+      clearErrorMessage: true,
+    );
+    notifyListeners();
+
+    try {
+      final path = await _updateService.downloadInstaller(
+        release,
+        cancelToken: token,
+        onProgress: (received, total) {
+          if (_disposed || token.isCancelled) return;
+          final nowMicros = DateTime.now().microsecondsSinceEpoch;
+          final finished = total > 0 && received >= total;
+          if (!finished && nowMicros - _lastUpdateProgressNotifyMicros < 60000) {
+            return;
+          }
+          _lastUpdateProgressNotifyMicros = nowMicros;
+          _updateState = _updateState.copyWith(
+            downloadedBytes: received,
+            totalBytes: total > 0 ? total : _updateState.totalBytes,
+          );
+          notifyListeners();
+        },
+      );
+      if (_disposed) return null;
+      final downloadedFile = File(path);
+      final size = downloadedFile.existsSync()
+          ? downloadedFile.lengthSync()
+          : _updateState.totalBytes;
+      _updateState = _updateState.copyWith(
+        phase: AppUpdatePhase.readyToInstall,
+        downloadedPath: path,
+        downloadedBytes: size,
+        totalBytes: size,
+        clearErrorMessage: true,
+      );
+      notifyListeners();
+      showNotice(strings.t('updates.readyNotice'));
+      return path;
+    } catch (e) {
+      if (_disposed) return null;
+      if (token.isCancelled) {
+        _updateState = _updateState.copyWith(
+          phase: AppUpdatePhase.available,
+          downloadedBytes: 0,
+          clearDownloadedPath: true,
+          clearErrorMessage: true,
+        );
+        notifyListeners();
+        showNotice(strings.t('updates.downloadCancelled'));
+        return null;
+      }
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      _updateState = _updateState.copyWith(
+        phase: AppUpdatePhase.error,
+        errorMessage: msg,
+        clearDownloadedPath: true,
+      );
+      notifyListeners();
+      showNotice(msg);
+      return null;
+    } finally {
+      if (identical(_updateCancelToken, token)) {
+        _updateCancelToken = null;
+      }
+    }
+  }
+
+  void cancelUpdateDownload() {
+    _updateCancelToken?.cancel();
+  }
+
+  Future<bool> launchDownloadedUpdateInstaller() async {
+    final path = _updateState.downloadedPath;
+    if (path == null || path.isEmpty) return false;
+    final launched = await _updateService.launchInstaller(path);
+    if (!launched) {
+      showNotice(strings.t('updates.launchFailed'));
+    }
+    return launched;
+  }
+
+  Future<void> skipAvailableUpdate() async {
+    final version = _updateState.latestRelease?.version;
+    if (version == null || version.isEmpty) return;
+    await updatePreferences(preferences.copyWith(skippedUpdateVersion: version));
+    showNotice('${strings.t('updates.skippedNotice')} v$version');
+  }
+
+  Future<void> revealDownloadedUpdateFolder() async {
+    final path = _updateState.downloadedPath;
+    if (path == null || path.isEmpty) return;
+    await revealTransferLocalFolder(path);
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _updateCancelToken?.cancel();
+    _updateCancelToken = null;
     _noticeTimer?.cancel();
+    _clipboardSaveTimer?.cancel();
+    _clipboardSyncTimer?.cancel();
     _eventSub?.cancel();
     for (final timer in _uploadRefreshTimers.values) {
       timer.cancel();

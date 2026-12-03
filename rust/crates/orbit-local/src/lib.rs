@@ -110,10 +110,17 @@ impl LiveLocalSession {
             .map_err(|_| LocalError::Io("本地终端输入未完整写入".into()))
     }
 
-    pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), LocalError> {
-        self.vt.resize(cols, rows);
-        let _ = self.cmd_tx.send(LocalCmd::Resize(cols, rows)).await;
-        Ok(())
+    pub async fn resize(&self, cols: u16, rows: u16) -> Result<bool, LocalError> {
+        let clamped_cols = cols.clamp(10, 500);
+        let clamped_rows = rows.clamp(4, 200);
+        if self.vt.resize_if_changed(clamped_cols, clamped_rows).is_none() {
+            return Ok(false);
+        }
+        let _ = self
+            .cmd_tx
+            .send(LocalCmd::Resize(clamped_cols, clamped_rows))
+            .await;
+        Ok(true)
     }
 
     pub fn set_frame_rate(&self, fps: u16) {
@@ -532,7 +539,14 @@ mod tests {
         .await
         .expect("local PTY should spawn");
 
-        session.resize(110, 32).await.expect("resize should succeed");
+        assert!(session.resize(110, 32).await.expect("resize should succeed"));
+        assert!(
+            !session
+                .resize(110, 32)
+                .await
+                .expect("idempotent resize should succeed"),
+            "identical resize dimensions should be ignored without signaling PTY"
+        );
         session
             .send_input(b"echo ORBIT_LOCAL_PTY_OK\r\n".to_vec())
             .await

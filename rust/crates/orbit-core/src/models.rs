@@ -181,6 +181,8 @@ pub struct AppPreferences {
     pub panel_typography: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub copy_on_select: bool,
+    #[serde(default)]
+    pub confirm_multiline_paste: bool,
     #[serde(default = "default_true")]
     pub terminal_link_sniffing: bool,
     #[serde(default)]
@@ -197,6 +199,10 @@ pub struct AppPreferences {
     pub sftp_bookmarks: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub tray: TrayPreferences,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,6 +264,7 @@ impl Default for AppPreferences {
             terminal_typography: TerminalTypography::default(),
             panel_typography: Default::default(),
             copy_on_select: false,
+            confirm_multiline_paste: false,
             terminal_link_sniffing: true,
             sftp_show_hidden: false,
             sftp_speed_limit_bps: 0,
@@ -266,6 +273,8 @@ impl Default for AppPreferences {
             sftp_dual_pane: false,
             sftp_bookmarks: Default::default(),
             tray: TrayPreferences::default(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }

@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/clipboard_entry.dart';
 import '../models/orbit_models.dart';
 import '../models/typography_preferences.dart';
 import '../state/workbench_controller.dart';
@@ -19,6 +20,7 @@ import '../utils/terminal_link_detector.dart';
 import '../utils/terminal_mouse.dart';
 import 'dialogs.dart';
 import 'orbit_ui.dart';
+import 'terminal_block_glyphs.dart';
 import 'terminal_glyph_atlas.dart';
 
 /// High-FPS custom-painted terminal viewport backed by Rust `orbit-vt` headless
@@ -31,6 +33,7 @@ class TerminalViewport extends StatefulWidget {
     required this.pane,
     required this.focused,
     required this.onRequestFocus,
+    this.resizeActive = true,
     this.onSecondaryTapDown,
     this.virtualCtrl = false,
     this.virtualAlt = false,
@@ -41,6 +44,7 @@ class TerminalViewport extends StatefulWidget {
   final WorkbenchController controller;
   final TerminalPaneState pane;
   final bool focused;
+  final bool resizeActive;
   final VoidCallback onRequestFocus;
   final GestureTapDownCallback? onSecondaryTapDown;
   final bool virtualCtrl;
@@ -78,6 +82,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   String? _snapshotSessionId;
   int? _scheduledFrame;
   (int, int)? _pendingResize;
+  Size? _lastLayoutSize;
   final _overlayTick = ValueNotifier<int>(0);
   final _rowPictures = _RowPictures();
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
@@ -228,7 +233,18 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _lastWheelMicros = 0;
       _panZoomAccumY = 0.0;
       _panZoomAccumX = 0.0;
+      _resizeDebounce?.cancel();
+      _pendingResize = null;
       _pullSnapshot();
+      if (widget.resizeActive && _lastLayoutSize != null) {
+        _scheduleResize(_lastLayoutSize!);
+      }
+    }
+    if (oldWidget.resizeActive && !widget.resizeActive) {
+      _resizeDebounce?.cancel();
+      _pendingResize = null;
+    } else if (!oldWidget.resizeActive && widget.resizeActive && _lastLayoutSize != null) {
+      _scheduleResize(_lastLayoutSize!);
     }
     if (!widget.controller.preferences.terminalLinkSniffing &&
         (_hoveredLink != null || _visibleLinks.isNotEmpty)) {
@@ -853,7 +869,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return;
     }
     var approved = true;
-    if (text.contains('\n') || text.contains('\r')) {
+    if (widget.controller.preferences.confirmMultilinePaste &&
+        (text.contains('\n') || text.contains('\r'))) {
       approved = await showDialog<bool>(
             context: context,
             animationStyle: OrbitMotion.animationStyleOf(context),
@@ -876,8 +893,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   Future<void> _handleCopy() async {
     final text = await widget.controller.extractSelection(widget.pane.sessionId);
     if (text.isEmpty) return;
-    await Clipboard.setData(ClipboardData(text: text));
-    widget.controller.showNotice('已复制 ${text.length} 个字符');
+    await widget.controller.copyText(
+      text,
+      source: ClipboardEntrySource.terminal,
+      notice: '已复制 ${text.length} 个字符',
+    );
   }
 
   bool _isLinkOpenModifierPressed() {
@@ -1072,11 +1092,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     }
 
     // Let workbench-level shortcuts bubble to CallbackShortcuts in main.dart
-    // (Ctrl+Shift+E SFTP drawer, Ctrl+Tab cycle tab).
+    // (Ctrl+Shift+E SFTP drawer, Ctrl+Tab / Ctrl+Shift+Tab cycle tab).
     if (hwCtrl && !alt && !meta && shift && key == LogicalKeyboardKey.keyE) {
       return KeyEventResult.ignored;
     }
-    if (hwCtrl && !alt && !meta && !shift && key == LogicalKeyboardKey.tab) {
+    if (hwCtrl && !alt && !meta && key == LogicalKeyboardKey.tab) {
       return KeyEventResult.ignored;
     }
 
@@ -1090,6 +1110,20 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return KeyEventResult.ignored;
     }
 
+    final ch = event.character;
+    final hasPrintableChar =
+        ch != null && ch.isNotEmpty && ch.codeUnitAt(0) >= 0x20 && ch.codeUnitAt(0) != 0x7F;
+
+    // Prefer the layout's AltGr character before encoding Space as a terminal control sequence.
+    final pressedKeys = HardwareKeyboard.instance.logicalKeysPressed;
+    final isAltGr = pressedKeys.contains(LogicalKeyboardKey.altGraph) ||
+        (hwCtrl && pressedKeys.contains(LogicalKeyboardKey.altRight) &&
+            !pressedKeys.contains(LogicalKeyboardKey.altLeft));
+    if (isAltGr && hasPrintableChar && ch.toLowerCase() != key.keyLabel.toLowerCase()) {
+      unawaited(_sendInputClearingSelection(widget.pane.sessionId, ch));
+      return KeyEventResult.handled;
+    }
+
     final appCursor = _snapshot?.appCursor ?? false;
     final seq = _encodeSpecialKey(key, ctrl: ctrl, alt: alt, shift: shift, appCursor: appCursor);
     if (seq != null) {
@@ -1097,21 +1131,6 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         widget.onConsumeVirtualModifiers?.call();
       }
       unawaited(_sendInputClearingSelection(widget.pane.sessionId, seq));
-      return KeyEventResult.handled;
-    }
-
-    final ch = event.character;
-    final hasPrintableChar =
-        ch != null && ch.isNotEmpty && ch.codeUnitAt(0) >= 0x20 && ch.codeUnitAt(0) != 0x7F;
-
-    // On Windows/Linux international keyboard layouts, AltGr synthesizes CtrlLeft + AltRight
-    // while translating the key into a third-level printable character (@, €, {, }, [, ], \, ~, |).
-    final pressedKeys = HardwareKeyboard.instance.logicalKeysPressed;
-    final isAltGr = hwCtrl &&
-        pressedKeys.contains(LogicalKeyboardKey.altRight) &&
-        !pressedKeys.contains(LogicalKeyboardKey.altLeft);
-    if (isAltGr && hasPrintableChar && ch.toLowerCase() != key.keyLabel.toLowerCase()) {
-      unawaited(_sendInputClearingSelection(widget.pane.sessionId, ch));
       return KeyEventResult.handled;
     }
 
@@ -1608,6 +1627,12 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   void _scheduleResize(Size size) {
+    _lastLayoutSize = size;
+    if (!widget.resizeActive) {
+      _resizeDebounce?.cancel();
+      _pendingResize = null;
+      return;
+    }
     final innerW = (size.width - 16.0).clamp(20.0, 10000.0);
     final innerH = (size.height - 12.0).clamp(20.0, 10000.0);
     final cols = (innerW / _cellWidth).floor().clamp(2, 500);
@@ -1619,14 +1644,20 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _pendingResize = (cols, rows);
     _resizeDebounce = Timer(const Duration(milliseconds: 40), () {
       _pendingResize = null;
-      if (!mounted) return;
+      if (!mounted || !widget.resizeActive) return;
       unawaited(widget.controller.resizePane(widget.pane, cols, rows));
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    final previousLayout = _glyphLayout;
     final glyphLayout = _configureRendering(_resolveDevicePixelRatio(context));
+    if (!identical(previousLayout, glyphLayout) &&
+        _lastLayoutSize != null &&
+        widget.resizeActive) {
+      _scheduleResize(_lastLayoutSize!);
+    }
     final c = context.orbit;
     final typography = widget.controller.preferences.terminalTypography;
     final background = typography.colorsEnabled
@@ -2491,13 +2522,13 @@ class _TerminalCanvasPainter extends CustomPainter {
     final cols = snap.cols;
     final dpr = layout.spec.devicePixelRatio;
     final scale = atlas?.scaleToLogical ?? 1.0;
-    final pixelToLogical = 1 / dpr;
     final ligatures = layout.spec.ligatures;
 
-    // Pass 1: Coalesce horizontal background runs into a single GPU vertex batch.
+    // Pass 1: Coalesce horizontal background runs snapped to the physical-pixel
+    // cell grid so adjacent cells share exact edges without subpixel seams or bleed.
     for (var row = firstRow; row < endRow; row++) {
-      final y = _padY + row * cellHeight;
-      final yBottom = y + cellHeight + 0.5;
+      final y = ((_padY + row * cellHeight) * dpr).roundToDouble() / dpr;
+      final yBottom = ((_padY + (row + 1) * cellHeight) * dpr).roundToDouble() / dpr;
       final rowBase = row * cols;
       var runStart = -1;
       var runColor = defaultBgValue;
@@ -2505,16 +2536,18 @@ class _TerminalCanvasPainter extends CustomPainter {
         final bg = snap.bgArgbAt(rowBase + col);
         if (bg != runColor) {
           if (runStart >= 0 && runColor != defaultBgValue) {
-            final x0 = _padX + runStart * cellWidth;
-            bgQuads.addRect(canvas, x0, y, _padX + col * cellWidth + 0.5, yBottom, runColor, batched: batched);
+            final x0 = ((_padX + runStart * cellWidth) * dpr).roundToDouble() / dpr;
+            final x1 = ((_padX + col * cellWidth) * dpr).roundToDouble() / dpr;
+            bgQuads.addRect(canvas, x0, y, x1, yBottom, runColor, batched: batched);
           }
           runStart = bg == defaultBgValue ? -1 : col;
           runColor = bg;
         }
       }
       if (runStart >= 0 && runColor != defaultBgValue) {
-        final x0 = _padX + runStart * cellWidth;
-        bgQuads.addRect(canvas, x0, y, _padX + cols * cellWidth + 0.5, yBottom, runColor, batched: batched);
+        final x0 = ((_padX + runStart * cellWidth) * dpr).roundToDouble() / dpr;
+        final x1 = ((_padX + cols * cellWidth) * dpr).roundToDouble() / dpr;
+        bgQuads.addRect(canvas, x0, y, x1, yBottom, runColor, batched: batched);
       }
     }
     bgQuads.flush(canvas, batched: batched);
@@ -2541,10 +2574,18 @@ class _TerminalCanvasPainter extends CustomPainter {
         }
       }
     }
+
+    void emitBlockQuad(double l, double t, double r, double b, int color) {
+      decoQuads.addRect(canvas, l, t, r, b, color, batched: batched);
+    }
+
+    List<(int cp, double x0, double y0, double x1, double y1, int fg)>? boxPaths;
+
     var row = firstRow;
     while (row < endRow) {
       final rawY = _padY + row * cellHeight;
-      final snappedY = (rawY * dpr).roundToDouble() * pixelToLogical;
+      final snappedY = (rawY * dpr).roundToDouble() / dpr;
+      final snappedY1 = ((_padY + (row + 1) * cellHeight) * dpr).roundToDouble() / dpr;
       final rowBase = row * cols;
 
       for (var col = 0; col < cols; col++) {
@@ -2554,7 +2595,7 @@ class _TerminalCanvasPainter extends CustomPainter {
         final cp = snap.codepointAt(idx);
         final fg = snap.fgArgbAt(idx);
         final rawX = _padX + col * cellWidth;
-        final snappedX = (rawX * dpr).roundToDouble() * pixelToLogical;
+        final snappedX = (rawX * dpr).roundToDouble() / dpr;
 
         if (ligatures &&
             (flags & ~(ViewportSnapshot.flagBold | ViewportSnapshot.flagItalic)) == 0 &&
@@ -2586,9 +2627,26 @@ class _TerminalCanvasPainter extends CustomPainter {
           }
         }
 
-        final spanW = (flags & ViewportSnapshot.flagWide) != 0 ? cellWidth * 2.0 : cellWidth;
+        final spanCells = (flags & ViewportSnapshot.flagWide) != 0 ? 2 : 1;
+        final spanW = spanCells == 2 ? cellWidth * 2.0 : cellWidth;
         if (cp > 0x20) {
-          if (atlas == null) {
+          if (TerminalBlockGlyphs.canPaint(cp)) {
+            final snappedX1 = ((_padX + (col + spanCells) * cellWidth) * dpr).roundToDouble() / dpr;
+            final handled = TerminalBlockGlyphs.emitRects(
+              cp,
+              snappedX,
+              snappedY,
+              snappedX1,
+              snappedY1,
+              fg,
+              snap.bgArgbAt(idx),
+              dpr,
+              emitBlockQuad,
+            );
+            if (!handled) {
+              (boxPaths ??= []).add((cp, snappedX, snappedY, snappedX1, snappedY1, fg));
+            }
+          } else if (atlas == null) {
             paragraphs!.draw(canvas, cp, flags, fg, snappedX, snappedY, spanW);
           } else {
             final sp = atlas.resolveCodepoint(cp, flags, beforeRecycle: flushGlyphs);
@@ -2616,6 +2674,11 @@ class _TerminalCanvasPainter extends CustomPainter {
 
     flushGlyphs();
     decoQuads.flush(canvas, batched: batched);
+    if (boxPaths != null) {
+      for (final (cp, x0, y0, x1, y1, fg) in boxPaths) {
+        TerminalBlockGlyphs.paintPath(canvas, cp, x0, y0, x1, y1, fg, dpr);
+      }
+    }
   }
 
   @override
@@ -2770,35 +2833,67 @@ class _TerminalOverlayPainter extends CustomPainter {
               : const Color(0xFFFBF7ED);
           final snappedX = (cx * dpr).roundToDouble() / dpr;
           final snappedY = (cy * dpr).roundToDouble() / dpr;
-          final localAtlas = atlas;
-          if (localAtlas != null) {
-            final sp = localAtlas.resolveCodepoint(cellCp, cellFlags);
-            localAtlas.flushPending();
-            final pageImg = localAtlas.pageImage(sp.pageIndex);
-            if (pageImg != null) {
-              final src = Rect.fromLTRB(sp.srcLeft, sp.srcTop, sp.srcRight, sp.srcBottom);
-              final dst = Rect.fromLTWH(
-                snappedX,
-                snappedY,
-                (sp.srcRight - sp.srcLeft) / dpr,
-                (sp.srcBottom - sp.srcTop) / dpr,
-              );
-              final glyphPaint = Paint()..filterQuality = FilterQuality.none;
-              if (!sp.isColor) {
-                glyphPaint.colorFilter = ColorFilter.mode(contrastFg, BlendMode.modulate);
-              }
-              canvas.drawImageRect(pageImg, src, dst, glyphPaint);
-            }
-          } else {
-            paragraphs?.draw(
-              canvas,
+          if (TerminalBlockGlyphs.canPaint(cellCp)) {
+            final snappedX1 = ((cx + cursorW) * dpr).roundToDouble() / dpr;
+            final snappedY1 = ((cy + cellHeight) * dpr).roundToDouble() / dpr;
+            final blockPaint = Paint();
+            final handled = TerminalBlockGlyphs.emitRects(
               cellCp,
-              cellFlags,
-              contrastFg.toARGB32(),
               snappedX,
               snappedY,
-              cursorW,
+              snappedX1,
+              snappedY1,
+              contrastFg.toARGB32(),
+              cursorColor.toARGB32(),
+              dpr,
+              (l, t, r, b, color) {
+                blockPaint.color = Color(color);
+                canvas.drawRect(Rect.fromLTRB(l, t, r, b), blockPaint);
+              },
             );
+            if (!handled) {
+              TerminalBlockGlyphs.paintPath(
+                canvas,
+                cellCp,
+                snappedX,
+                snappedY,
+                snappedX1,
+                snappedY1,
+                contrastFg.toARGB32(),
+                dpr,
+              );
+            }
+          } else {
+            final localAtlas = atlas;
+            if (localAtlas != null) {
+              final sp = localAtlas.resolveCodepoint(cellCp, cellFlags);
+              localAtlas.flushPending();
+              final pageImg = localAtlas.pageImage(sp.pageIndex);
+              if (pageImg != null) {
+                final src = Rect.fromLTRB(sp.srcLeft, sp.srcTop, sp.srcRight, sp.srcBottom);
+                final dst = Rect.fromLTWH(
+                  snappedX,
+                  snappedY,
+                  (sp.srcRight - sp.srcLeft) / dpr,
+                  (sp.srcBottom - sp.srcTop) / dpr,
+                );
+                final glyphPaint = Paint()..filterQuality = FilterQuality.none;
+                if (!sp.isColor) {
+                  glyphPaint.colorFilter = ColorFilter.mode(contrastFg, BlendMode.modulate);
+                }
+                canvas.drawImageRect(pageImg, src, dst, glyphPaint);
+              }
+            } else {
+              paragraphs?.draw(
+                canvas,
+                cellCp,
+                cellFlags,
+                contrastFg.toARGB32(),
+                snappedX,
+                snappedY,
+                cursorW,
+              );
+            }
           }
         }
       }

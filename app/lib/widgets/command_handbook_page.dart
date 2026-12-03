@@ -1,9 +1,9 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../l10n/strings.dart';
+import '../models/clipboard_entry.dart';
 import '../models/command_manual.dart';
 import '../state/workbench_controller.dart';
 import '../theme/flutter_material.dart';
@@ -83,8 +83,11 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
   }
 
   Future<void> _copyCode(String code) async {
-    await Clipboard.setData(ClipboardData(text: code));
-    widget.controller.showNotice(widget.controller.strings.t('handbook.copiedNotice'));
+    await widget.controller.copyText(
+      code,
+      source: ClipboardEntrySource.handbook,
+      notice: widget.controller.strings.t('handbook.copiedNotice'),
+    );
   }
 
   Future<void> _insertToTerminal(String code) async {
@@ -115,13 +118,13 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
       child: LayoutBuilder(
         builder: (context, constraints) {
           final compact = constraints.maxWidth < 680;
-          final horizontalPad = compact ? 14.0 : 28.0;
-          final verticalPad = compact ? 12.0 : 20.0;
+          final horizontalPad = compact ? 10.0 : 18.0;
+          final verticalPad = compact ? 8.0 : 12.0;
 
           return Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 980),
+              constraints: const BoxConstraints(maxWidth: 1080),
               child: Padding(
                 padding: EdgeInsets.symmetric(
                   horizontal: horizontalPad,
@@ -267,7 +270,7 @@ class _ManualCatalog extends StatelessWidget {
     return ListView(
       key: const PageStorageKey('command-handbook-list'),
       primary: false,
-      padding: const EdgeInsets.only(top: 6, bottom: 20),
+      padding: const EdgeInsets.only(top: 2, bottom: 14),
       children: [
         for (var i = 0; i < filtered.length; i++) ...[
           if (i == 0 || filtered[i].category != filtered[i - 1].category)
@@ -280,7 +283,7 @@ class _ManualCatalog extends StatelessWidget {
               first: i == 0,
             ),
           Padding(
-            padding: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.only(bottom: 5),
             child: _CommandCatalogCard(
               manual: filtered[i],
               strings: strings,
@@ -343,7 +346,7 @@ class _ManualCatalog extends StatelessWidget {
     return ListView(
       key: const ValueKey('handbook-search-results'),
       primary: false,
-      padding: const EdgeInsets.only(top: 6, bottom: 20),
+      padding: const EdgeInsets.only(top: 2, bottom: 14),
       children: [
         if (commandMatches.isNotEmpty) ...[
           _SearchSectionHeader(
@@ -355,7 +358,7 @@ class _ManualCatalog extends StatelessWidget {
           ),
           for (final manual in commandMatches)
             Padding(
-              padding: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.only(bottom: 5),
               child: _CommandCatalogCard(
                 manual: manual,
                 strings: strings,
@@ -375,14 +378,14 @@ class _ManualCatalog extends StatelessWidget {
           ),
           for (final (manual, index) in optionMatches)
             Padding(
-              padding: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.only(bottom: 5),
               child: _SearchResultRow(
                 key: ValueKey('search-option-${manual.command}-$index'),
                 command: manual.command,
                 title: manual.options[index].flag,
                 titleStyle: _codeStyle.copyWith(
                   color: c.accentPrimary,
-                  fontSize: 13.5,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w700,
                 ),
                 subtitle: manual.options[index].description,
@@ -402,7 +405,7 @@ class _ManualCatalog extends StatelessWidget {
           ),
           for (final (manual, index) in exampleMatches)
             Padding(
-              padding: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.only(bottom: 5),
               child: _SearchResultRow(
                 key: ValueKey('search-example-${manual.command}-$index'),
                 command: manual.command,
@@ -464,21 +467,22 @@ class _ManualCatalog extends StatelessWidget {
         final isSearching = query.trim().isNotEmpty;
 
         final searchField = SizedBox(
-          width: compact ? double.infinity : 290,
+          height: 32,
+          width: compact ? double.infinity : 260,
           child: OrbitFocusRing(
             child: TextField(
               controller: searchController,
               textAlignVertical: TextAlignVertical.center,
-              style: TextStyle(color: c.textPrimary, fontSize: 13),
+              style: TextStyle(color: c.textPrimary, fontSize: 12.5),
               decoration: InputDecoration(
                 hintText: strings.t('handbook.searchHint'),
                 prefixIcon: Icon(
                   LucideIcons.search,
-                  size: 14,
+                  size: 13.5,
                   color: c.textMuted,
                 ),
                 prefixIconConstraints:
-                    const BoxConstraints(minWidth: 36, minHeight: 36),
+                    const BoxConstraints(minWidth: 32, minHeight: 32),
                 suffixIcon: query.isNotEmpty
                     ? Center(
                         widthFactor: 1.0,
@@ -486,7 +490,9 @@ class _ManualCatalog extends StatelessWidget {
                       )
                     : null,
                 suffixIconConstraints:
-                    const BoxConstraints(minWidth: 32, minHeight: 36),
+                    const BoxConstraints(minWidth: 28, minHeight: 32),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
                 isDense: true,
               ),
             ),
@@ -496,34 +502,20 @@ class _ManualCatalog extends StatelessWidget {
         final headerIdentity = Row(
           children: [
             Container(
-              width: 38,
-              height: 38,
+              width: 30,
+              height: 30,
               decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    c.accentPrimarySoft,
-                    c.surface2,
-                  ],
-                ),
-                borderRadius: BorderRadius.circular(9),
+                color: c.accentPrimarySoft,
+                borderRadius: BorderRadius.circular(7),
                 border: Border.all(color: c.accentPrimaryRing),
-                boxShadow: [
-                  BoxShadow(
-                    color: c.accentPrimary.withValues(alpha: 0.14),
-                    blurRadius: 12,
-                    offset: const Offset(0, 3),
-                  ),
-                ],
               ),
               child: Icon(
                 LucideIcons.bookOpenText,
-                size: 18,
+                size: 15,
                 color: c.accentPrimary,
               ),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 9),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -535,14 +527,17 @@ class _ManualCatalog extends StatelessWidget {
                           strings.t('nav.handbook'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleLarge,
+                          style: Theme.of(context)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
                         ),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 7),
                       Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
+                          horizontal: 6,
+                          vertical: 1,
                         ),
                         decoration: BoxDecoration(
                           color: c.surface2,
@@ -553,7 +548,7 @@ class _ManualCatalog extends StatelessWidget {
                           '${manuals.length} ${strings.t('handbook.commandsCount')}',
                           style: TextStyle(
                             color: c.textSecondary,
-                            fontSize: 10.5,
+                            fontSize: 10,
                             fontFamily: 'JetBrains Mono',
                             fontWeight: FontWeight.w600,
                           ),
@@ -561,13 +556,15 @@ class _ManualCatalog extends StatelessWidget {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    strings.t('handbook.subtitle'),
-                    maxLines: compact ? 2 : 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: c.textMuted, fontSize: 12),
-                  ),
+                  if (!compact) ...[
+                    const SizedBox(height: 1),
+                    Text(
+                      strings.t('handbook.subtitle'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: c.textMuted, fontSize: 11.5),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -577,25 +574,25 @@ class _ManualCatalog extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Editorial header + search bar
+            // Compact header + search bar
             if (compact) ...[
               headerIdentity,
-              const SizedBox(height: 10),
+              const SizedBox(height: 7),
               searchField,
             ] else
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Expanded(child: headerIdentity),
-                  const SizedBox(width: 16),
+                  const SizedBox(width: 12),
                   searchField,
                 ],
               ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             // Category filter pills
             Wrap(
-              spacing: 8,
-              runSpacing: 8,
+              spacing: 5,
+              runSpacing: 5,
               children: [
                 _CategoryChip(
                   label: strings.t('handbook.allCategories'),
@@ -618,9 +615,9 @@ class _ManualCatalog extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             Divider(height: 1, thickness: 1, color: c.borderSubtle),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             // Global search results or grouped command catalog list
             Expanded(
               child: isSearching
@@ -666,7 +663,7 @@ class _CategoryChip extends StatelessWidget {
         return AnimatedContainer(
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
           curve: OrbitMotion.out,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
           decoration: BoxDecoration(
             color: bg,
             borderRadius: BorderRadius.circular(999),
@@ -677,37 +674,30 @@ class _CategoryChip extends StatelessWidget {
             children: [
               Icon(
                 icon,
-                size: 13,
+                size: 11.5,
                 color: selected
                     ? accent
                     : (hovered ? c.textPrimary : c.textMuted),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4.5),
               Text(
                 label,
                 style: TextStyle(
                   color: selected
                       ? c.textPrimary
                       : (hovered ? c.textPrimary : c.textSecondary),
-                  fontSize: 12,
+                  fontSize: 11.5,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                 ),
               ),
-              const SizedBox(width: 6),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
-                decoration: BoxDecoration(
-                  color: selected ? accent.withValues(alpha: 0.22) : c.surface2,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  '$count',
-                  style: TextStyle(
-                    color: selected ? accent : c.textMuted,
-                    fontSize: 10,
-                    fontFamily: 'JetBrains Mono',
-                    fontWeight: FontWeight.w600,
-                  ),
+              const SizedBox(width: 4.5),
+              Text(
+                '$count',
+                style: TextStyle(
+                  color: selected ? accent : c.textMuted,
+                  fontSize: 10,
+                  fontFamily: 'JetBrains Mono',
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
@@ -736,43 +726,44 @@ class _CategorySectionHeader extends StatelessWidget {
     final c = context.orbit;
     final style = _styleForCategory(title, c);
     return Padding(
-      padding: EdgeInsets.only(top: first ? 4 : 14, bottom: 10),
+      padding: EdgeInsets.only(top: first ? 2 : 9, bottom: 5),
       child: Semantics(
         header: true,
         child: Row(
           children: [
             Container(
-              width: 3,
-              height: 15,
+              width: 2.5,
+              height: 12,
               decoration: BoxDecoration(
                 color: style.accent,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            const SizedBox(width: 8),
-            Icon(style.icon, size: 14, color: style.accent),
             const SizedBox(width: 6),
+            Icon(style.icon, size: 12, color: style.accent),
+            const SizedBox(width: 5),
             Text(
               title,
-              style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                    color: c.textPrimary,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.3,
-                  ),
+              style: TextStyle(
+                color: c.textPrimary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.2,
+              ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: Container(
                 height: 1,
-                color: c.borderSubtle.withValues(alpha: 0.7),
+                color: c.borderSubtle.withValues(alpha: 0.65),
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Text(
               '$count ${strings.t('handbook.commandsCount')}',
               style: TextStyle(
                 color: c.textMuted,
-                fontSize: 11,
+                fontSize: 10.5,
                 fontFamily: 'JetBrains Mono',
               ),
             ),
@@ -802,53 +793,46 @@ class _SearchSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     return Padding(
-      padding: EdgeInsets.only(top: first ? 4 : 14, bottom: 10),
+      padding: EdgeInsets.only(top: first ? 2 : 9, bottom: 5),
       child: Semantics(
         header: true,
         child: Row(
           children: [
             Container(
-              width: 3,
-              height: 15,
+              width: 2.5,
+              height: 12,
               decoration: BoxDecoration(
                 color: accent,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            const SizedBox(width: 8),
-            Icon(icon, size: 14, color: accent),
             const SizedBox(width: 6),
+            Icon(icon, size: 12, color: accent),
+            const SizedBox(width: 5),
             Text(
               title,
-              style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                    color: c.textPrimary,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.3,
-                  ),
+              style: TextStyle(
+                color: c.textPrimary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.2,
+              ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: Container(
                 height: 1,
-                color: c.borderSubtle.withValues(alpha: 0.7),
+                color: c.borderSubtle.withValues(alpha: 0.65),
               ),
             ),
-            const SizedBox(width: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-              decoration: BoxDecoration(
-                color: c.surface2,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: c.borderSubtle),
-              ),
-              child: Text(
-                '$count',
-                style: TextStyle(
-                  color: c.textMuted,
-                  fontSize: 10.5,
-                  fontFamily: 'JetBrains Mono',
-                  fontWeight: FontWeight.w600,
-                ),
+            const SizedBox(width: 8),
+            Text(
+              '$count',
+              style: TextStyle(
+                color: c.textMuted,
+                fontSize: 10.5,
+                fontFamily: 'JetBrains Mono',
+                fontWeight: FontWeight.w600,
               ),
             ),
           ],
@@ -883,8 +867,8 @@ class _SearchResultRow extends StatelessWidget {
     final c = context.orbit;
     return OrbitInteractiveCard(
       onTap: onTap,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-      borderRadius: 7,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      borderRadius: 6,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -898,14 +882,14 @@ class _SearchResultRow extends StatelessWidget {
                   style: titleStyle ??
                       TextStyle(
                         color: c.textPrimary,
-                        fontSize: 12.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
                       ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                 decoration: BoxDecoration(
                   color: accent.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(4),
@@ -915,36 +899,36 @@ class _SearchResultRow extends StatelessWidget {
                   command,
                   style: _codeStyle.copyWith(
                     color: accent,
-                    fontSize: 10.5,
+                    fontSize: 10,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
-              Icon(LucideIcons.cornerDownLeft, size: 12, color: c.textMuted),
+              const SizedBox(width: 5),
+              Icon(LucideIcons.cornerDownLeft, size: 11.5, color: c.textMuted),
             ],
           ),
           if (subtitle != null) ...[
-            const SizedBox(height: 5),
+            const SizedBox(height: 3),
             Text(
               subtitle!,
-              maxLines: 2,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: c.textSecondary,
-                fontSize: 12.5,
-                height: 1.4,
+                fontSize: 11.5,
+                height: 1.35,
               ),
             ),
           ],
           if (code != null) ...[
-            const SizedBox(height: 7),
+            const SizedBox(height: 4),
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
               decoration: BoxDecoration(
                 color: c.terminalBg,
-                borderRadius: BorderRadius.circular(5),
+                borderRadius: BorderRadius.circular(4),
                 border: Border.all(color: c.borderSubtle),
               ),
               child: Row(
@@ -953,11 +937,11 @@ class _SearchResultRow extends StatelessWidget {
                     r'$',
                     style: _codeStyle.copyWith(
                       color: accent.withValues(alpha: 0.85),
-                      fontSize: 11,
+                      fontSize: 10.5,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                   Expanded(
                     child: Text(
                       code!,
@@ -965,7 +949,7 @@ class _SearchResultRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: _codeStyle.copyWith(
                         color: c.textSecondary,
-                        fontSize: 11.5,
+                        fontSize: 11,
                       ),
                     ),
                   ),
@@ -1032,53 +1016,51 @@ class _CommandCatalogCardState extends State<_CommandCatalogCard> {
       onExit: (_) => setState(() => _hovered = false),
       child: OrbitInteractiveCard(
         onTap: widget.onTap,
-        padding: const EdgeInsets.all(15),
-        borderRadius: 8,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        borderRadius: 6,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                // Prompt emblem
                 Container(
-                  width: 32,
-                  height: 32,
+                  width: 24,
+                  height: 24,
                   decoration: BoxDecoration(
                     color: catStyle.accent.withValues(alpha: 0.13),
-                    borderRadius: BorderRadius.circular(7),
+                    borderRadius: BorderRadius.circular(5),
                     border: Border.all(
                       color: catStyle.accent.withValues(
-                        alpha: _hovered ? 0.55 : 0.32,
+                        alpha: _hovered ? 0.55 : 0.3,
                       ),
                     ),
                   ),
                   child: Icon(
                     LucideIcons.terminal,
-                    size: 15,
+                    size: 12.5,
                     color: catStyle.accent,
                   ),
                 ),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        m.command,
-                        style: _codeStyle.copyWith(
-                          color: _hovered ? c.accentPrimaryHover : c.textPrimary,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.2,
-                        ),
-                      ),
-                      Container(
+                const SizedBox(width: 8),
+                Text(
+                  m.command,
+                  style: _codeStyle.copyWith(
+                    color: _hovered ? c.accentPrimaryHover : c.textPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.15,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                if (widget.compact)
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Container(
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
+                          horizontal: 5.5,
+                          vertical: 1,
                         ),
                         decoration: BoxDecoration(
                           color: c.surface2,
@@ -1091,49 +1073,77 @@ class _CommandCatalogCardState extends State<_CommandCatalogCard> {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: c.textMuted,
-                            fontSize: 10.5,
+                            fontSize: 10,
                           ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                AnimatedContainer(
-                  duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                  width: 26,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: _hovered ? c.accentPrimarySoft : c.surface2,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: _hovered ? c.accentPrimaryRing : c.borderSubtle,
+                    ),
+                  )
+                else ...[
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 160),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5.5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.surface2,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: c.borderSubtle),
+                      ),
+                      child: Text(
+                        m.platform,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: c.textMuted,
+                          fontSize: 10,
+                        ),
+                      ),
                     ),
                   ),
-                  child: Icon(
-                    LucideIcons.chevronRight,
-                    size: 14,
-                    color: _hovered ? c.accentPrimary : c.textMuted,
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      m.summary,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
+                ],
+                const SizedBox(width: 6),
+                Icon(
+                  LucideIcons.chevronRight,
+                  size: 13.5,
+                  color: _hovered ? c.accentPrimary : c.textDisabled,
                 ),
               ],
             ),
-            const SizedBox(height: 10),
-            Text(
-              m.summary,
-              style: TextStyle(
-                color: c.textSecondary,
-                fontSize: 13,
-                height: 1.45,
+            if (widget.compact) ...[
+              const SizedBox(height: 4),
+              Text(
+                m.summary,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: c.textSecondary,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            // Syntax preview bar + meta badges
+            ],
+            const SizedBox(height: 5),
+            // Compact syntax preview bar + meta badges
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
                 color: c.terminalBg,
-                borderRadius: BorderRadius.circular(6),
+                borderRadius: BorderRadius.circular(5),
                 border: Border.all(color: c.borderSubtle),
               ),
               child: Row(
@@ -1142,11 +1152,11 @@ class _CommandCatalogCardState extends State<_CommandCatalogCard> {
                     r'$',
                     style: _codeStyle.copyWith(
                       color: catStyle.accent.withValues(alpha: 0.85),
-                      fontSize: 12,
+                      fontSize: 11,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(width: 7),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Text(
                       m.syntax,
@@ -1154,31 +1164,31 @@ class _CommandCatalogCardState extends State<_CommandCatalogCard> {
                       overflow: TextOverflow.ellipsis,
                       style: _codeStyle.copyWith(
                         color: c.textSecondary,
-                        fontSize: 11.5,
+                        fontSize: 11,
                       ),
                     ),
                   ),
                   if (!widget.compact) ...[
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 8),
                     _MiniStatTag(
                       icon: LucideIcons.slidersHorizontal,
                       text: '${m.options.length} ${s.t('handbook.optionsCount')}',
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                     _MiniStatTag(
                       icon: LucideIcons.codeXml,
                       text: '${m.examples.length} ${s.t('handbook.examplesCount')}',
                     ),
                   ],
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 5),
                   Tooltip(
                     message: _copied ? s.t('handbook.copied') : s.t('handbook.copy'),
                     child: OrbitPressable(
                       onTap: _handleCopySyntax,
                       builder: (context, copyHovered, _) => AnimatedContainer(
                         duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                        width: 22,
-                        height: 22,
+                        width: 20,
+                        height: 20,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
                           color: _copied
@@ -1193,7 +1203,7 @@ class _CommandCatalogCardState extends State<_CommandCatalogCard> {
                         ),
                         child: Icon(
                           _copied ? LucideIcons.check : LucideIcons.copy,
-                          size: 11,
+                          size: 10.5,
                           color: _copied
                               ? c.accentSecondary
                               : ((copyHovered || _hovered)
@@ -1223,7 +1233,7 @@ class _MiniStatTag extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
       decoration: BoxDecoration(
         color: c.surface1,
         borderRadius: BorderRadius.circular(4),
@@ -1232,13 +1242,13 @@ class _MiniStatTag extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 10.5, color: c.textMuted),
-          const SizedBox(width: 4),
+          Icon(icon, size: 10, color: c.textMuted),
+          const SizedBox(width: 3.5),
           Text(
             text,
             style: TextStyle(
               color: c.textMuted,
-              fontSize: 10.5,
+              fontSize: 10,
             ),
           ),
         ],
@@ -1439,19 +1449,19 @@ class _ManualDetailState extends State<_ManualDetail> {
             ],
           ],
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 8),
         // Scrollable manual body (MUST remain the first Scrollable descendant).
         // A Column instead of a lazy list so option/example rows are always
         // laid out and can be scrolled to by key when jumping from search.
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.only(bottom: 28),
+            padding: const EdgeInsets.only(bottom: 18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-              // Hero Command Header Card
+              // Compact Hero Command Header Card
               Container(
-                padding: EdgeInsets.all(compact ? 16 : 20),
+                padding: EdgeInsets.all(compact ? 11 : 13),
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topLeft,
@@ -1461,17 +1471,10 @@ class _ManualDetailState extends State<_ManualDetail> {
                       c.surface1,
                     ],
                   ),
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(7),
                   border: Border.all(
-                    color: Color.lerp(c.border, catStyle.accent, 0.32)!,
+                    color: Color.lerp(c.border, catStyle.accent, 0.3)!,
                   ),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Colors.black26,
-                      blurRadius: 14,
-                      offset: Offset(0, 6),
-                    ),
-                  ],
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1480,92 +1483,85 @@ class _ManualDetailState extends State<_ManualDetail> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Container(
-                          width: compact ? 38 : 44,
-                          height: compact ? 38 : 44,
+                          width: compact ? 30 : 34,
+                          height: compact ? 30 : 34,
                           decoration: BoxDecoration(
                             color: catStyle.accent.withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(7),
                             border: Border.all(
-                              color: catStyle.accent.withValues(alpha: 0.45),
+                              color: catStyle.accent.withValues(alpha: 0.42),
                             ),
                           ),
                           child: Icon(
                             catStyle.icon,
-                            size: compact ? 18 : 21,
+                            size: compact ? 15 : 17,
                             color: catStyle.accent,
                           ),
                         ),
-                        const SizedBox(width: 14),
+                        const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Wrap(
-                                spacing: 10,
-                                runSpacing: 6,
+                                spacing: 7,
+                                runSpacing: 4,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
                                   Text(
                                     manual.command,
                                     style: _codeStyle.copyWith(
                                       color: c.textPrimary,
-                                      fontSize: compact ? 20 : 24,
+                                      fontSize: compact ? 17 : 19,
                                       fontWeight: FontWeight.w700,
-                                      letterSpacing: 0.3,
+                                      letterSpacing: 0.2,
                                     ),
                                   ),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 3,
+                                      horizontal: 6,
+                                      vertical: 1.5,
                                     ),
                                     decoration: BoxDecoration(
                                       color: c.surface2,
-                                      borderRadius: BorderRadius.circular(5),
+                                      borderRadius: BorderRadius.circular(4),
                                       border: Border.all(color: c.borderControl),
                                     ),
                                     child: Text(
                                       manual.platform,
                                       style: TextStyle(
                                         color: c.textSecondary,
-                                        fontSize: 11,
+                                        fontSize: 10.5,
                                       ),
                                     ),
                                   ),
+                                  _MiniStatTag(
+                                    icon: catStyle.icon,
+                                    text: manual.category,
+                                  ),
+                                  _MiniStatTag(
+                                    icon: LucideIcons.slidersHorizontal,
+                                    text:
+                                        '${manual.options.length} ${strings.t('handbook.optionsCount')}',
+                                  ),
+                                  _MiniStatTag(
+                                    icon: LucideIcons.codeXml,
+                                    text:
+                                        '${manual.examples.length} ${strings.t('handbook.examplesCount')}',
+                                  ),
                                 ],
                               ),
-                              const SizedBox(height: 8),
+                              const SizedBox(height: 5),
                               Text(
                                 manual.summary,
                                 style: TextStyle(
                                   color: c.textSecondary,
-                                  fontSize: 13.5,
-                                  height: 1.55,
+                                  fontSize: 12.5,
+                                  height: 1.4,
                                 ),
                               ),
                             ],
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        _MiniStatTag(
-                          icon: catStyle.icon,
-                          text: manual.category,
-                        ),
-                        _MiniStatTag(
-                          icon: LucideIcons.slidersHorizontal,
-                          text:
-                              '${manual.options.length} ${strings.t('handbook.optionsCount')}',
-                        ),
-                        _MiniStatTag(
-                          icon: LucideIcons.codeXml,
-                          text:
-                              '${manual.examples.length} ${strings.t('handbook.examplesCount')}',
                         ),
                       ],
                     ),
@@ -1634,7 +1630,7 @@ class _ManualDetailState extends State<_ManualDetail> {
               for (var i = 0; i < manual.examples.length; i++)
                 Padding(
                   padding: EdgeInsets.only(
-                    bottom: i == manual.examples.length - 1 ? 0 : 14,
+                    bottom: i == manual.examples.length - 1 ? 0 : 8,
                   ),
                   child: _ExampleCard(
                     key: _exampleKeys[i],
@@ -1670,10 +1666,10 @@ class _BackPillButton extends StatelessWidget {
       onTap: onTap,
       builder: (context, hovered, _) => AnimatedContainer(
         duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
         decoration: BoxDecoration(
           color: hovered ? c.surface2 : c.surface1,
-          borderRadius: BorderRadius.circular(7),
+          borderRadius: BorderRadius.circular(6),
           border: Border.all(
             color: hovered ? c.accentPrimaryRing : c.borderControl,
           ),
@@ -1683,15 +1679,15 @@ class _BackPillButton extends StatelessWidget {
           children: [
             Icon(
               LucideIcons.arrowLeft,
-              size: 14,
+              size: 13,
               color: hovered ? c.accentPrimary : c.textSecondary,
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
             Text(
               label,
               style: TextStyle(
                 color: hovered ? c.textPrimary : c.textSecondary,
-                fontSize: 12.5,
+                fontSize: 12,
                 fontWeight: FontWeight.w500,
               ),
             ),
@@ -1719,46 +1715,39 @@ class _DetailSectionHeading extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     return Padding(
-      padding: const EdgeInsets.only(top: 22, bottom: 10),
+      padding: const EdgeInsets.only(top: 12, bottom: 6),
       child: Semantics(
         header: true,
         child: Row(
           children: [
             Container(
-              width: 3,
-              height: 15,
+              width: 2.5,
+              height: 13,
               decoration: BoxDecoration(
                 color: accent,
                 borderRadius: BorderRadius.circular(2),
               ),
             ),
-            const SizedBox(width: 8),
-            Icon(icon, size: 15, color: accent),
             const SizedBox(width: 7),
+            Icon(icon, size: 13.5, color: accent),
+            const SizedBox(width: 5.5),
             Text(
               title,
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    color: c.textPrimary,
-                    fontWeight: FontWeight.w600,
-                  ),
+              style: TextStyle(
+                color: c.textPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
             if (trailingCount != null) ...[
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                decoration: BoxDecoration(
-                  color: c.surface2,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: c.borderSubtle),
-                ),
-                child: Text(
-                  '$trailingCount',
-                  style: TextStyle(
-                    color: c.textMuted,
-                    fontSize: 10.5,
-                    fontFamily: 'JetBrains Mono',
-                    fontWeight: FontWeight.w600,
-                  ),
+              const SizedBox(width: 6),
+              Text(
+                '$trailingCount',
+                style: TextStyle(
+                  color: c.textMuted,
+                  fontSize: 10.5,
+                  fontFamily: 'JetBrains Mono',
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
@@ -1789,17 +1778,17 @@ class _OptionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     final flagBadge = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
       decoration: BoxDecoration(
         color: c.accentPrimarySoft,
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(4),
         border: Border.all(color: c.accentPrimaryRing),
       ),
       child: Text(
         option.flag,
         style: _codeStyle.copyWith(
           color: c.accentPrimary,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: FontWeight.w600,
         ),
       ),
@@ -1809,8 +1798,8 @@ class _OptionRow extends StatelessWidget {
       option.description,
       style: TextStyle(
         color: c.textSecondary,
-        fontSize: 13,
-        height: 1.5,
+        fontSize: 12,
+        height: 1.4,
       ),
     );
 
@@ -1827,15 +1816,15 @@ class _OptionRow extends StatelessWidget {
         duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
         curve: OrbitMotion.out,
         color: highlighted ? c.accentPrimarySoft : Colors.transparent,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             flagBadge,
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             desc,
             if (example != null) ...[
-              const SizedBox(height: 8),
+              const SizedBox(height: 5),
               example,
             ],
           ],
@@ -1847,27 +1836,27 @@ class _OptionRow extends StatelessWidget {
       duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
       curve: OrbitMotion.out,
       color: highlighted ? c.accentPrimarySoft : Colors.transparent,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6.5),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 164, maxWidth: 210),
+            constraints: const BoxConstraints(minWidth: 138, maxWidth: 184),
             child: Align(
               alignment: Alignment.centerLeft,
               child: flagBadge,
             ),
           ),
-          const SizedBox(width: 14),
+          const SizedBox(width: 10),
           Expanded(
             child: Padding(
-              padding: const EdgeInsets.only(top: 2),
+              padding: const EdgeInsets.only(top: 1),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   desc,
                   if (example != null) ...[
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 5),
                     example,
                   ],
                 ],
@@ -1895,10 +1884,10 @@ class _OptionExampleLine extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
       decoration: BoxDecoration(
         color: c.terminalBg,
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(4),
         border: Border.all(color: c.borderSubtle),
       ),
       child: Row(
@@ -1907,11 +1896,11 @@ class _OptionExampleLine extends StatelessWidget {
             r'$',
             style: _codeStyle.copyWith(
               color: c.accentSecondary.withValues(alpha: 0.9),
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: FontWeight.w700,
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           Expanded(
             child: SelectionArea(
               child: Text(
@@ -1920,22 +1909,22 @@ class _OptionExampleLine extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: _codeStyle.copyWith(
                   color: c.textSecondary,
-                  fontSize: 11.5,
-                  height: 1.35,
+                  fontSize: 11,
+                  height: 1.3,
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           Tooltip(
             message: strings.t('handbook.copy'),
             child: OrbitPressable(
               onTap: onCopy,
               builder: (context, hovered, _) => Padding(
-                padding: const EdgeInsets.all(2),
+                padding: const EdgeInsets.all(1.5),
                 child: Icon(
                   LucideIcons.copy,
-                  size: 11.5,
+                  size: 11,
                   color: hovered ? c.accentPrimary : c.textMuted,
                 ),
               ),
@@ -1973,19 +1962,19 @@ class _ExampleCard extends StatelessWidget {
     return AnimatedContainer(
       duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
       curve: OrbitMotion.out,
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: c.surface1,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(7),
         border: Border.all(
           color: highlighted ? c.accentSecondary : c.border,
         ),
         boxShadow: highlighted
             ? [
                 BoxShadow(
-                  color: c.accentSecondary.withValues(alpha: 0.18),
-                  blurRadius: 16,
-                  offset: const Offset(0, 3),
+                  color: c.accentSecondary.withValues(alpha: 0.16),
+                  blurRadius: 12,
+                  offset: const Offset(0, 2),
                 ),
               ]
             : null,
@@ -1997,10 +1986,10 @@ class _ExampleCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
                 decoration: BoxDecoration(
                   color: c.accentSecondarySoft,
-                  borderRadius: BorderRadius.circular(5),
+                  borderRadius: BorderRadius.circular(4),
                   border: Border.all(
                     color: c.accentSecondary.withValues(alpha: 0.42),
                   ),
@@ -2009,24 +1998,25 @@ class _ExampleCard extends StatelessWidget {
                   badgeNum,
                   style: _codeStyle.copyWith(
                     color: c.accentSecondary,
-                    fontSize: 11,
+                    fontSize: 10,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 7),
               Expanded(
                 child: Text(
                   example.title,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: c.textPrimary,
-                        fontWeight: FontWeight.w600,
-                      ),
+                  style: TextStyle(
+                    color: c.textPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 7),
           _TerminalCodeBlock(
             code: example.code,
             badge: 'SHELL',
@@ -2035,35 +2025,35 @@ class _ExampleCard extends StatelessWidget {
             onCopy: onCopy,
             onInsertToTerminal: onInsertToTerminal,
           ),
-          const SizedBox(height: 11),
+          const SizedBox(height: 6),
           Text(
             example.explanation,
             style: TextStyle(
               color: c.textSecondary,
-              fontSize: 13,
-              height: 1.55,
+              fontSize: 12,
+              height: 1.4,
             ),
           ),
           if (example.note != null) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             ClipRRect(
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: BorderRadius.circular(5),
               child: Container(
                 decoration: BoxDecoration(
                   color: c.accentPrimarySoft,
-                  borderRadius: BorderRadius.circular(7),
+                  borderRadius: BorderRadius.circular(5),
                   border: Border.all(color: c.accentPrimaryRing),
                 ),
                 child: IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Container(width: 3, color: c.accentPrimary),
+                      Container(width: 2.5, color: c.accentPrimary),
                       Expanded(
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 10,
+                            horizontal: 9,
+                            vertical: 6.5,
                           ),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2072,11 +2062,11 @@ class _ExampleCard extends StatelessWidget {
                                 padding: const EdgeInsets.only(top: 1),
                                 child: Icon(
                                   LucideIcons.triangleAlert,
-                                  size: 15,
+                                  size: 13,
                                   color: c.accentPrimary,
                                 ),
                               ),
-                              const SizedBox(width: 9),
+                              const SizedBox(width: 7),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -2085,17 +2075,17 @@ class _ExampleCard extends StatelessWidget {
                                       strings.t('handbook.caution'),
                                       style: TextStyle(
                                         color: c.accentPrimary,
-                                        fontSize: 11.5,
+                                        fontSize: 11,
                                         fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                    const SizedBox(height: 3),
+                                    const SizedBox(height: 1.5),
                                     Text(
                                       example.note!,
                                       style: TextStyle(
                                         color: c.textPrimary,
-                                        fontSize: 12.5,
-                                        height: 1.5,
+                                        fontSize: 11.5,
+                                        height: 1.4,
                                       ),
                                     ),
                                   ],
@@ -2174,7 +2164,7 @@ class _TerminalCodeBlockState extends State<_TerminalCodeBlock> {
           children: [
             // Terminal header bar
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               decoration: BoxDecoration(
                 color: c.surface2.withValues(alpha: 0.72),
                 border: Border(bottom: BorderSide(color: c.borderSubtle)),
@@ -2182,21 +2172,21 @@ class _TerminalCodeBlockState extends State<_TerminalCodeBlock> {
               child: Row(
                 children: [
                   Container(
-                    width: 6,
-                    height: 6,
+                    width: 5.5,
+                    height: 5.5,
                     decoration: BoxDecoration(
                       color: widget.accent,
                       shape: BoxShape.circle,
                     ),
                   ),
-                  const SizedBox(width: 7),
+                  const SizedBox(width: 6),
                   Text(
                     widget.badge,
                     style: _codeStyle.copyWith(
                       color: c.textMuted,
-                      fontSize: 10,
+                      fontSize: 9.5,
                       fontWeight: FontWeight.w700,
-                      letterSpacing: 0.9,
+                      letterSpacing: 0.8,
                     ),
                   ),
                   const Spacer(),
@@ -2207,7 +2197,7 @@ class _TerminalCodeBlockState extends State<_TerminalCodeBlock> {
                       accent: c.accentSecondary,
                       onTap: widget.onInsertToTerminal!,
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 5),
                   ],
                   _CodeActionButton(
                     icon: _copied ? LucideIcons.check : LucideIcons.copy,
@@ -2223,7 +2213,7 @@ class _TerminalCodeBlockState extends State<_TerminalCodeBlock> {
             ),
             // Code body with subtle left accent bar
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
               decoration: BoxDecoration(
                 border: Border(
                   left: BorderSide(
@@ -2239,19 +2229,19 @@ class _TerminalCodeBlockState extends State<_TerminalCodeBlock> {
                     r'$',
                     style: _codeStyle.copyWith(
                       color: widget.accent,
-                      fontSize: 13,
+                      fontSize: 12,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(width: 9),
+                  const SizedBox(width: 7),
                   Expanded(
                     child: SelectionArea(
                       child: Text(
                         widget.code,
                         style: _codeStyle.copyWith(
                           color: c.textPrimary,
-                          fontSize: 13,
-                          height: 1.45,
+                          fontSize: 12,
+                          height: 1.38,
                         ),
                       ),
                     ),

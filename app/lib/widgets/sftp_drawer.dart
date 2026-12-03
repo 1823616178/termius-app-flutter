@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/clipboard_entry.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
@@ -372,7 +373,7 @@ class _SftpDrawerState extends State<SftpDrawer> {
     final action = await showOrbitContextMenu<String>(
       context: context,
       position: pos,
-      minWidth: 218,
+      minWidth: 168,
       items: [
         if (targets.length == 1 && entry.isDirLike)
           OrbitPopupMenuItem(
@@ -510,8 +511,11 @@ class _SftpDrawerState extends State<SftpDrawer> {
         break;
       case 'copyPath':
         final text = targets.map((e) => e.path).join('\n');
-        await Clipboard.setData(ClipboardData(text: text));
-        widget.controller.showNotice('已复制路径');
+        await widget.controller.copyText(
+          text,
+          source: ClipboardEntrySource.sftp,
+          notice: '已复制路径',
+        );
         break;
       case 'delete':
         await _promptDelete(targets);
@@ -1368,10 +1372,11 @@ class _TransferQueueBar extends StatelessWidget {
   final WorkbenchController controller;
 
   Future<void> _copyTransferName(String name) async {
-    await Clipboard.setData(ClipboardData(text: name));
     final s = controller.strings;
-    controller.showNotice(
-      s.isEn
+    await controller.copyText(
+      name,
+      source: ClipboardEntrySource.sftp,
+      notice: s.isEn
           ? '${s.t('sftp.transferNameCopied')}: $name'
           : '${s.t('sftp.transferNameCopied')}：$name',
     );
@@ -1524,6 +1529,19 @@ class _TransferQueueBar extends StatelessWidget {
                                         fontSize: 11,
                                       ),
                                     ),
+                                    if (item.canRevealLocalFolder) ...[
+                                      const SizedBox(width: 4),
+                                      OrbitIconAction(
+                                        key: ValueKey('drawer-tx-open-folder-${item.transferId}'),
+                                        icon: LucideIcons.folderOpen,
+                                        tooltip: s.t('filesPage.revealLocal'),
+                                        size: 12.5,
+                                        padding: 3,
+                                        onTap: () => unawaited(
+                                          controller.revealTransferLocalFolder(item.localPath),
+                                        ),
+                                      ),
+                                    ],
                                     if (item.status == 'failed' || item.status == 'cancelled') ...[
                                       if (item.resumable && item.transferredBytes > 0)
                                         OrbitIconAction(

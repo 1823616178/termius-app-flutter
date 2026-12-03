@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
@@ -17,6 +19,7 @@ class HostSidebar extends StatefulWidget {
     required this.onNewHost,
     required this.onEditHost,
     this.width = 244,
+    this.showRightBorder = true,
     this.onHostAction,
   });
 
@@ -24,6 +27,7 @@ class HostSidebar extends StatefulWidget {
   final VoidCallback onNewHost;
   final ValueChanged<HostModel> onEditHost;
   final double width;
+  final bool showRightBorder;
   final VoidCallback? onHostAction;
 
   @override
@@ -31,7 +35,45 @@ class HostSidebar extends StatefulWidget {
 }
 
 class _HostSidebarState extends State<HostSidebar> {
+  static const Duration _doubleTapThreshold = Duration(milliseconds: 380);
+
   late final TextEditingController _searchCtrl;
+  final OrbitTapSerialTracker _tapTracker = OrbitTapSerialTracker();
+  String? _armedHostId;
+
+  void _resetTapTracker() {
+    _armedHostId = null;
+    _tapTracker.reset();
+  }
+
+  void _handleHostRowTap(HostModel host) {
+    final controller = widget.controller;
+    final current = _hostSessions()[host.id];
+    if (current != null) {
+      if (current.pane.state == 'running' &&
+          _tapTracker.isDoubleTap(host.id, threshold: _doubleTapThreshold)) {
+        _armedHostId = null;
+        widget.onHostAction?.call();
+        unawaited(controller.openHostTab(host));
+        return;
+      }
+      if (current.pane.state != 'running') {
+        _resetTapTracker();
+      } else {
+        _armedHostId = host.id;
+      }
+      widget.onHostAction?.call();
+      controller.activateTab(
+        current.tab.tabId,
+        paneId: current.pane.paneId,
+      );
+      return;
+    }
+
+    _resetTapTracker();
+    widget.onHostAction?.call();
+    unawaited(controller.openHostTab(host));
+  }
 
   @override
   void initState() {
@@ -95,13 +137,16 @@ class _HostSidebarState extends State<HostSidebar> {
     final sessions = _hostSessions();
     final focusedHostId =
         controller.page == OrbitPage.workspace ? controller.focusedPane?.hostId : null;
+    if (_armedHostId != null && focusedHostId != _armedHostId) {
+      _resetTapTracker();
+    }
     final listSignature = '${controller.selectedGroup}|${controller.hostSearch.isNotEmpty}';
 
     return Container(
       width: widget.width,
       decoration: BoxDecoration(
         color: c.surface1,
-        border: Border(right: BorderSide(color: c.border)),
+        border: widget.showRightBorder ? Border(right: BorderSide(color: c.border)) : null,
       ),
       child: Column(
         children: [
@@ -194,27 +239,21 @@ class _HostSidebarState extends State<HostSidebar> {
                                     ? s.t('terminal.status.running')
                                     : null,
                                 alwaysShowActions: isMobilePlatform || widget.onHostAction != null,
-                                onTapRow: () {
-                                  widget.onHostAction?.call();
-                                  final current = _hostSessions()[host.id];
-                                  if (current != null) {
-                                    controller.activateTab(
-                                      current.tab.tabId,
-                                      paneId: current.pane.paneId,
-                                    );
-                                  } else {
-                                    controller.openHostTab(host);
-                                  }
-                                },
+                                onTapRow: () => _handleHostRowTap(host),
                                 onOpenNewSsh: () {
+                                  _resetTapTracker();
                                   widget.onHostAction?.call();
-                                  controller.openHostTab(host);
+                                  unawaited(controller.openHostTab(host));
                                 },
                                 onConnectSftp: () {
+                                  _resetTapTracker();
                                   widget.onHostAction?.call();
-                                  controller.openSftpHostTab(host);
+                                  unawaited(controller.openSftpHostTab(host));
                                 },
-                                onEdit: () => widget.onEditHost(host),
+                                onEdit: () {
+                                  _resetTapTracker();
+                                  widget.onEditHost(host);
+                                },
                               ),
                             ),
                         ],

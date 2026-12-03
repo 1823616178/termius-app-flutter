@@ -1,14 +1,13 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:path/path.dart' as p;
 
 import '../theme/flutter_material.dart';
 import '../l10n/strings.dart';
+import '../models/clipboard_entry.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
@@ -373,7 +372,7 @@ class _SftpPageState extends State<SftpPage> {
     final action = await showOrbitContextMenu<String>(
       context: context,
       position: pos,
-      minWidth: 224,
+      minWidth: 168,
       items: [
         if (targets.length == 1 && entry.isDirLike)
           OrbitPopupMenuItem(
@@ -521,8 +520,11 @@ class _SftpPageState extends State<SftpPage> {
         break;
       case 'copyPath':
         final copied = targets.map((e) => e.path).join('\n');
-        await Clipboard.setData(ClipboardData(text: copied));
-        widget.controller.showNotice('已复制路径');
+        await widget.controller.copyText(
+          copied,
+          source: ClipboardEntrySource.sftp,
+          notice: '已复制路径',
+        );
         break;
       case 'delete':
         await _promptDelete(targets);
@@ -641,8 +643,13 @@ class _SftpPageState extends State<SftpPage> {
     if (ctrl && key == LogicalKeyboardKey.keyC) {
       final chosen = visibleEntries.where((e) => _selectedPaths.contains(e.path)).toList();
       if (chosen.isNotEmpty) {
-        unawaited(Clipboard.setData(ClipboardData(text: chosen.map((e) => e.path).join('\n'))));
-        widget.controller.showNotice('已复制 ${chosen.length} 条路径');
+        unawaited(
+          widget.controller.copyText(
+            chosen.map((e) => e.path).join('\n'),
+            source: ClipboardEntrySource.sftp,
+            notice: '已复制 ${chosen.length} 条路径',
+          ),
+        );
         return KeyEventResult.handled;
       }
     }
@@ -696,30 +703,6 @@ class _SftpPageState extends State<SftpPage> {
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
-  }
-
-  Future<void> _revealLocalFile(String localPath) async {
-    if (localPath.isEmpty) return;
-    if (isMobilePlatform) {
-      await Clipboard.setData(ClipboardData(text: localPath));
-      widget.controller.showNotice('已保存至：$localPath（路径已复制）');
-      return;
-    }
-    try {
-      if (Platform.isWindows) {
-        if (await File(localPath).exists()) {
-          await Process.run('explorer.exe', ['/select,', localPath]);
-        } else {
-          await Process.run('explorer.exe', [p.dirname(localPath)]);
-        }
-      } else if (Platform.isMacOS) {
-        await Process.run('open', ['-R', localPath]);
-      } else if (Platform.isLinux) {
-        await Process.run('xdg-open', [p.dirname(localPath)]);
-      }
-    } catch (_) {
-      // Ignore if file manager launch is unavailable.
-    }
   }
 
   @override
@@ -2408,10 +2391,11 @@ class _SftpPageState extends State<SftpPage> {
   }
 
   Future<void> _copyTransferName(String name) async {
-    await Clipboard.setData(ClipboardData(text: name));
     final s = widget.controller.strings;
-    widget.controller.showNotice(
-      s.isEn
+    await widget.controller.copyText(
+      name,
+      source: ClipboardEntrySource.sftp,
+      notice: s.isEn
           ? '${s.t('sftp.transferNameCopied')}: $name'
           : '${s.t('sftp.transferNameCopied')}：$name',
     );
@@ -2646,38 +2630,53 @@ class _SftpPageState extends State<SftpPage> {
                                           ),
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
+                                      if (item.canRevealLocalFolder ||
+                                          item.isActive ||
+                                          item.status == 'failed' ||
+                                          item.status == 'cancelled')
+                                        const SizedBox(width: 8),
+                                      if (item.canRevealLocalFolder) ...[
+                                        _ActionBtn(
+                                          key: ValueKey('page-tx-open-folder-${item.transferId}'),
+                                          icon: LucideIcons.folderOpen,
+                                          label: (!compact && item.status == 'completed')
+                                              ? s.t('filesPage.revealLocal')
+                                              : null,
+                                          tooltip: s.t('filesPage.revealLocal'),
+                                          onTap: () => unawaited(
+                                            ctrl.revealTransferLocalFolder(item.localPath),
+                                          ),
+                                        ),
+                                        if (item.isActive ||
+                                            item.status == 'failed' ||
+                                            item.status == 'cancelled')
+                                          const SizedBox(width: 4),
+                                      ],
                                       if (item.isActive)
                                         _ActionBtn(
                                           label: s.t('common.cancel'),
                                           danger: true,
                                           onTap: () => ctrl.cancelTransfer(item.transferId),
                                         )
-                                      else ...[
-                                        if (item.status == 'failed' || item.status == 'cancelled') ...[
-                                          if (item.resumable && item.transferredBytes > 0) ...[
-                                            _ActionBtn(
-                                              icon: LucideIcons.play,
-                                              label: s.t('sftp.resume'),
-                                              active: true,
-                                              onTap: () => ctrl.retryTransfer(
-                                                item.transferId,
-                                                resume: true,
-                                              ),
+                                      else if (item.status == 'failed' ||
+                                          item.status == 'cancelled') ...[
+                                        if (item.resumable && item.transferredBytes > 0) ...[
+                                          _ActionBtn(
+                                            icon: LucideIcons.play,
+                                            label: s.t('sftp.resume'),
+                                            active: true,
+                                            onTap: () => ctrl.retryTransfer(
+                                              item.transferId,
+                                              resume: true,
                                             ),
-                                            const SizedBox(width: 4),
-                                          ],
-                                          _ActionBtn(
-                                            icon: LucideIcons.rotateCw,
-                                            label: s.t('sftp.retry'),
-                                            onTap: () => ctrl.retryTransfer(item.transferId),
                                           ),
-                                        ] else if (item.direction == 'download' &&
-                                            item.status == 'completed')
-                                          _ActionBtn(
-                                            label: s.t('filesPage.revealLocal'),
-                                            onTap: () => _revealLocalFile(item.localPath),
-                                          ),
+                                          const SizedBox(width: 4),
+                                        ],
+                                        _ActionBtn(
+                                          icon: LucideIcons.rotateCw,
+                                          label: s.t('sftp.retry'),
+                                          onTap: () => ctrl.retryTransfer(item.transferId),
+                                        ),
                                       ],
                                     ],
                                   ),
@@ -3330,6 +3329,7 @@ class _RowActionBtn extends StatelessWidget {
 
 class _ActionBtn extends StatelessWidget {
   const _ActionBtn({
+    super.key,
     this.icon,
     this.label,
     this.tooltip,

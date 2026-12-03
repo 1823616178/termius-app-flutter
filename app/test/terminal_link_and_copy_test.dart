@@ -206,6 +206,7 @@ void main() {
 
       expect(controller.preferences.terminalCopyMode, TerminalCopyMode.manual);
       expect(controller.preferences.copyOnSelect, isFalse);
+      expect(controller.preferences.confirmMultilinePaste, isFalse);
       expect(controller.preferences.terminalLinkSniffing, isTrue);
 
       await tester.ensureVisible(find.text('手动复制模式（默认）'));
@@ -219,6 +220,22 @@ void main() {
       expect(controller.preferences.copyOnSelect, isTrue);
       expect(
         bridge.calls.where((c) => c.$1 == 'savePreferences').last.$2['copyOnSelect'],
+        isTrue,
+      );
+
+      // Toggle multiline paste confirmation on.
+      final pasteRow = find.ancestor(
+        of: find.text('多行粘贴前弹窗确认'),
+        matching: find.byType(Container),
+      );
+      final pasteSwitch = find.descendant(of: pasteRow.first, matching: find.byType(Switch));
+      await tester.ensureVisible(pasteSwitch);
+      await tester.tap(pasteSwitch);
+      await tester.pumpAndSettle();
+
+      expect(controller.preferences.confirmMultilinePaste, isTrue);
+      expect(
+        bridge.calls.where((c) => c.$1 == 'savePreferences').last.$2['confirmMultilinePaste'],
         isTrue,
       );
 

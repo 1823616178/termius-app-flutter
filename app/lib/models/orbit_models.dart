@@ -151,6 +151,7 @@ class AppPreferencesModel {
     this.terminalTypography = const TerminalTypography(),
     this.panelTypography = const PanelTypography(),
     this.copyOnSelect = false,
+    this.confirmMultilinePaste = false,
     this.terminalLinkSniffing = true,
     this.sftpShowHidden = false,
     this.sftpSpeedLimitBps = 0,
@@ -159,6 +160,8 @@ class AppPreferencesModel {
     this.sftpDualPane = false,
     this.sftpBookmarks = const {},
     this.tray = const TrayPreferencesModel(),
+    this.autoCheckUpdates = true,
+    this.skippedUpdateVersion = '',
   });
 
   final String locale;
@@ -172,6 +175,7 @@ class AppPreferencesModel {
   final TerminalTypography terminalTypography;
   final PanelTypography panelTypography;
   final bool copyOnSelect;
+  final bool confirmMultilinePaste;
   final bool terminalLinkSniffing;
   final bool sftpShowHidden;
   final int sftpSpeedLimitBps;
@@ -180,6 +184,8 @@ class AppPreferencesModel {
   final bool sftpDualPane;
   final Map<String, List<String>> sftpBookmarks;
   final TrayPreferencesModel tray;
+  final bool autoCheckUpdates;
+  final String skippedUpdateVersion;
 
   TerminalCopyMode get terminalCopyMode =>
       copyOnSelect ? TerminalCopyMode.selectToCopy : TerminalCopyMode.manual;
@@ -208,6 +214,7 @@ class AppPreferencesModel {
       terminalTypography: TerminalTypography.fromJson(j?['terminalTypography'] as Map<String, dynamic>?),
       panelTypography: PanelTypography.fromJson(j?['panelTypography'] as Map<String, dynamic>?),
       copyOnSelect: j?['copyOnSelect'] as bool? ?? false,
+      confirmMultilinePaste: j?['confirmMultilinePaste'] as bool? ?? false,
       terminalLinkSniffing: j?['terminalLinkSniffing'] as bool? ?? true,
       sftpShowHidden: j?['sftpShowHidden'] as bool? ?? false,
       sftpSpeedLimitBps: (j?['sftpSpeedLimitBps'] as num?)?.toInt() ?? 0,
@@ -216,6 +223,8 @@ class AppPreferencesModel {
       sftpDualPane: j?['sftpDualPane'] as bool? ?? false,
       sftpBookmarks: parsedBookmarks,
       tray: TrayPreferencesModel.fromJson(j?['tray'] as Map<String, dynamic>?),
+      autoCheckUpdates: j?['autoCheckUpdates'] as bool? ?? true,
+      skippedUpdateVersion: j?['skippedUpdateVersion'] as String? ?? '',
     );
   }
 
@@ -231,6 +240,7 @@ class AppPreferencesModel {
         'terminalTypography': terminalTypography.toJson(),
         'panelTypography': panelTypography.toJson(),
         'copyOnSelect': copyOnSelect,
+        'confirmMultilinePaste': confirmMultilinePaste,
         'terminalLinkSniffing': terminalLinkSniffing,
         'sftpShowHidden': sftpShowHidden,
         'sftpSpeedLimitBps': sftpSpeedLimitBps,
@@ -239,6 +249,8 @@ class AppPreferencesModel {
         'sftpDualPane': sftpDualPane,
         'sftpBookmarks': sftpBookmarks,
         'tray': tray.toJson(),
+        'autoCheckUpdates': autoCheckUpdates,
+        'skippedUpdateVersion': skippedUpdateVersion,
       };
 
   AppPreferencesModel copyWith({
@@ -254,6 +266,7 @@ class AppPreferencesModel {
     PanelTypography? panelTypography,
     bool? copyOnSelect,
     TerminalCopyMode? terminalCopyMode,
+    bool? confirmMultilinePaste,
     bool? terminalLinkSniffing,
     bool? sftpShowHidden,
     int? sftpSpeedLimitBps,
@@ -262,6 +275,8 @@ class AppPreferencesModel {
     bool? sftpDualPane,
     Map<String, List<String>>? sftpBookmarks,
     TrayPreferencesModel? tray,
+    bool? autoCheckUpdates,
+    String? skippedUpdateVersion,
   }) =>
       AppPreferencesModel(
         locale: locale ?? this.locale,
@@ -277,6 +292,7 @@ class AppPreferencesModel {
         copyOnSelect: terminalCopyMode != null
             ? terminalCopyMode == TerminalCopyMode.selectToCopy
             : (copyOnSelect ?? this.copyOnSelect),
+        confirmMultilinePaste: confirmMultilinePaste ?? this.confirmMultilinePaste,
         terminalLinkSniffing: terminalLinkSniffing ?? this.terminalLinkSniffing,
         sftpShowHidden: sftpShowHidden ?? this.sftpShowHidden,
         sftpSpeedLimitBps: sftpSpeedLimitBps ?? this.sftpSpeedLimitBps,
@@ -285,6 +301,8 @@ class AppPreferencesModel {
         sftpDualPane: sftpDualPane ?? this.sftpDualPane,
         sftpBookmarks: sftpBookmarks ?? this.sftpBookmarks,
         tray: tray ?? this.tray,
+        autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
+        skippedUpdateVersion: skippedUpdateVersion ?? this.skippedUpdateVersion,
       );
 }
 
@@ -661,6 +679,10 @@ class SftpTransferModel {
       totalBytes > 0 ? (transferredBytes / totalBytes).clamp(0.0, 1.0) : (status == 'completed' ? 1.0 : 0.0);
 
   bool get isActive => status == 'queued' || status == 'running';
+
+  bool get isDownload => direction == 'download';
+
+  bool get canRevealLocalFolder => isDownload && localPath.trim().isNotEmpty;
 
   factory SftpTransferModel.fromJson(Map<String, dynamic> j) => SftpTransferModel(
         transferId: j['transferId'] as String,

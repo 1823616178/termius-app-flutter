@@ -94,6 +94,7 @@ class LocalShellQuickButton extends StatelessWidget {
       position: bottomLeft,
       items: items,
       minWidth: 242,
+      maxWidth: 286,
     );
     if (choice == null) return;
     if (choice == 'rescan') {
@@ -492,12 +493,16 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
                       const SizedBox(width: 4),
                       Icon(LucideIcons.squareTerminal, size: 12.5, color: c.accentSecondary),
                       const SizedBox(width: 5),
-                      Text(
-                        '${s.t('local.title')} (${shells.length})',
-                        style: TextStyle(
-                          color: hovered ? c.textPrimary : c.textSecondary,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
+                      Flexible(
+                        child: Text(
+                          '${s.t('local.title')} (${shells.length})',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: hovered ? c.textPrimary : c.textSecondary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ],
@@ -521,66 +526,71 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
           ),
           if (_expanded && shells.isNotEmpty) ...[
             const SizedBox(height: 6),
-            Wrap(
-              spacing: 5,
-              runSpacing: 5,
-              children: [
-                for (final shell in shells)
-                  Tooltip(
-                    message: shell.description.isNotEmpty ? shell.description : shell.executable,
-                    waitDuration: const Duration(milliseconds: 450),
-                    child: OrbitPressable(
-                      key: ValueKey('sidebar-local-shell-${shell.id}'),
-                      pressScale: 0.95,
-                      onTap: () {
-                        widget.onLaunched?.call();
-                        unawaited(ctrl.openLocalShellTab(shell));
-                      },
-                      builder: (context, hovered, press) {
-                        final accent = localShellAccent(c, shell.kind);
-                        final lit = hovered || press > 0.12;
-                        return AnimatedContainer(
-                          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: lit ? accent.withValues(alpha: 0.16) : c.surface2,
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                              color: lit ? accent.withValues(alpha: 0.55) : c.borderSubtle,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                shell.badge,
-                                style: TextStyle(
-                                  color: accent,
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w700,
-                                  fontFamily: 'JetBrains Mono',
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final chipTextMaxWidth = (constraints.maxWidth - 62).clamp(64.0, 260.0);
+                return Wrap(
+                  spacing: 5,
+                  runSpacing: 5,
+                  children: [
+                    for (final shell in shells)
+                      Tooltip(
+                        message: shell.description.isNotEmpty ? shell.description : shell.executable,
+                        waitDuration: const Duration(milliseconds: 450),
+                        child: OrbitPressable(
+                          key: ValueKey('sidebar-local-shell-${shell.id}'),
+                          pressScale: 0.95,
+                          onTap: () {
+                            widget.onLaunched?.call();
+                            unawaited(ctrl.openLocalShellTab(shell));
+                          },
+                          builder: (context, hovered, press) {
+                            final accent = localShellAccent(c, shell.kind);
+                            final lit = hovered || press > 0.12;
+                            return AnimatedContainer(
+                              duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: lit ? accent.withValues(alpha: 0.16) : c.surface2,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: lit ? accent.withValues(alpha: 0.55) : c.borderSubtle,
                                 ),
                               ),
-                              const SizedBox(width: 5),
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 136),
-                                child: Text(
-                                  shell.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: lit ? c.textPrimary : c.textSecondary,
-                                    fontSize: 11,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    shell.badge,
+                                    style: TextStyle(
+                                      color: accent,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w700,
+                                      fontFamily: 'JetBrains Mono',
+                                    ),
                                   ),
-                                ),
+                                  const SizedBox(width: 5),
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(maxWidth: chipTextMaxWidth),
+                                    child: Text(
+                                      shell.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: lit ? c.textPrimary : c.textSecondary,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-              ],
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
           ],
         ],

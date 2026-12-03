@@ -2553,16 +2553,26 @@ void main() {
       await tester.pumpAndSettle();
       expect(splitTab.focusedPane.hostId, 'h-beta');
 
+      // Single tap switches focus to the already-running Alpha pane in 0ms without opening a duplicate.
       await tester.tap(alphaInSidebar);
       await tester.pump();
       expect(controller.activeTab, same(splitTab));
       expect(splitTab.focusedPane.hostId, 'h-alpha');
-      await tester.tap(alphaInSidebar);
-      await tester.pumpAndSettle();
       expect(controller.tabs, hasLength(2));
       expect(
         bridge.calls.where((c) => c.$1 == 'openSshSession' && c.$2['hostId'] == 'h-alpha'),
         hasLength(1),
+      );
+
+      // Rapid second tap (double-click) on already-connected Node-Alpha opens a new terminal tab!
+      await tester.tap(alphaInSidebar);
+      await tester.pumpAndSettle();
+      expect(controller.tabs, hasLength(3));
+      expect(controller.activeTab, isNot(same(splitTab)));
+      expect(controller.activeTab!.panes.single.hostId, 'h-alpha');
+      expect(
+        bridge.calls.where((c) => c.$1 == 'openSshSession' && c.$2['hostId'] == 'h-alpha'),
+        hasLength(2),
       );
 
       final onlineBadge = find.descendant(
@@ -2572,6 +2582,15 @@ void main() {
             widget.properties.label == controller.strings.t('terminal.status.running')),
       );
       expect(onlineBadge, findsOneWidget);
+      final newAlphaSessionId = controller.activeTab!.panes.single.sessionId;
+      bridge._events.add({
+        'type': 'sessionState',
+        'sessionId': newAlphaSessionId,
+        'state': 'exited',
+      });
+      await tester.pumpAndSettle();
+      // First Alpha pane in splitTab is still running, so badge remains visible.
+      expect(onlineBadge, findsOneWidget);
       bridge._events.add({
         'type': 'sessionState',
         'sessionId': splitTab.focusedPane.sessionId,
@@ -2579,6 +2598,16 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(onlineBadge, findsNothing);
+
+      // Habitually double-clicking a disconnected host must NOT open two duplicate sessions.
+      await tester.tap(alphaInSidebar);
+      await tester.pump();
+      await tester.tap(alphaInSidebar);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.calls.where((c) => c.$1 == 'openSshSession' && c.$2['hostId'] == 'h-alpha'),
+        hasLength(3),
+      );
 
       // 3. SFTP row selects in 0ms on first tap, and opens preview on rapid second tap!
       await controller.openSftpHostTab(controller.hosts.first);
@@ -3296,6 +3325,18 @@ void main() {
     await tester.tapAt(center, buttons: kSecondaryMouseButton);
     await tester.pumpAndSettle();
     expect(find.text(ctrl.strings.t('terminal.reset')), findsOneWidget);
+    double topOf(String key) => tester.getTopLeft(find.text(ctrl.strings.t(key))).dy;
+    expect(topOf('terminal.copy'), lessThan(topOf('terminal.paste')));
+    expect(topOf('terminal.paste'), lessThan(topOf('terminal.selectAll')));
+    expect(topOf('terminal.selectAll'), lessThan(topOf('terminal.sftp')));
+    expect(topOf('terminal.sftp'), lessThan(topOf('terminal.clear')));
+    expect(topOf('terminal.clear'), lessThan(topOf('terminal.reset')));
+    expect(topOf('terminal.reset'), lessThan(topOf('terminal.reconnect')));
+    final menu = find.byWidgetPredicate(
+      (widget) => widget is ConstrainedBox && widget.constraints.maxWidth == 168,
+    );
+    expect(menu, findsOneWidget);
+    expect(tester.getSize(menu).width, 168);
     await tester.tap(find.text(ctrl.strings.t('terminal.reset')));
     await tester.pumpAndSettle();
 
@@ -3550,6 +3591,8 @@ void main() {
       matching: find.byType(Scrollable),
     );
     await tester.scrollUntilVisible(find.text('ss'), 120, scrollable: catalogScroll);
+    await tester.ensureVisible(find.text('ss'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('ss'));
     await tester.pumpAndSettle();
     expect(ctrl.selectedManual?.command, 'ss');

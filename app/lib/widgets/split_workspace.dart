@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import '../theme/flutter_material.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
+import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
 import 'sftp_drawer.dart';
 import 'terminal_pane.dart';
@@ -23,11 +24,15 @@ class SplitWorkspaceView extends StatefulWidget {
     required this.controller,
     required this.drag,
     required this.onNewHost,
+    this.compactShell = false,
+    this.resizePaused = false,
   });
 
   final WorkbenchController controller;
   final WorkspaceDrag drag;
   final VoidCallback onNewHost;
+  final bool compactShell;
+  final bool resizePaused;
 
   @override
   State<SplitWorkspaceView> createState() => _SplitWorkspaceViewState();
@@ -99,7 +104,12 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
     if (_dropSpot != spot) setState(() => _dropSpot = spot);
   }
 
-  Widget _pane(WorkspaceTabState tab, TerminalPaneState pane, {required bool tabActive}) =>
+  Widget _pane(
+    WorkspaceTabState tab,
+    TerminalPaneState pane, {
+    required bool tabActive,
+    required bool resizeActive,
+  }) =>
       TerminalPaneWidget(
         controller: widget.controller,
         drag: widget.drag,
@@ -109,9 +119,17 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
             tabActive &&
             tab.focusedPane == pane,
         canClosePane: !tab.canAddPane,
+        showExtraKeysBar: isMobilePlatform || widget.compactShell,
+        resizeActive: resizeActive && tabActive,
       );
 
-  Widget _panes(BuildContext context, WorkspaceTabState tab, Size size, {required bool tabActive}) {
+  Widget _panes(
+    BuildContext context,
+    WorkspaceTabState tab,
+    Size size, {
+    required bool tabActive,
+    required bool resizeActive,
+  }) {
     final horizontal = tab.splitAxis == Axis.horizontal;
     final total = horizontal ? size.width : size.height;
     final first = tab.canAddPane ? _totalFlex : _firstFlex(tab);
@@ -123,7 +141,7 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         Expanded(
           key: ValueKey(firstPane.paneId),
           flex: first,
-          child: _pane(tab, firstPane, tabActive: tabActive),
+          child: _pane(tab, firstPane, tabActive: tabActive, resizeActive: resizeActive),
         ),
         if (!tab.canAddPane) ...[
           _ResizeHandle(
@@ -140,7 +158,7 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
           Expanded(
             key: ValueKey(tab.panes[1].paneId),
             flex: _totalFlex - first,
-            child: _pane(tab, tab.panes[1], tabActive: tabActive),
+            child: _pane(tab, tab.panes[1], tabActive: tabActive, resizeActive: resizeActive),
           ),
         ],
       ],
@@ -181,7 +199,11 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
     );
   }
 
-  Widget _terminalArea(WorkspaceTabState tab, {required bool isActive}) =>
+  Widget _terminalArea(
+    WorkspaceTabState tab, {
+    required bool isActive,
+    required bool resizeActive,
+  }) =>
       DragTarget<TerminalDragData>(
         onMove: (details) => _setDropSpot(_spotAt(tab, details)),
         onLeave: (_) => _setDropSpot(null),
@@ -204,7 +226,13 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
           return LayoutBuilder(
             builder: (context, constraints) => ListenableBuilder(
               listenable: widget.drag,
-              child: _panes(context, tab, constraints.biggest, tabActive: isActive),
+              child: _panes(
+                context,
+                tab,
+                constraints.biggest,
+                tabActive: isActive,
+                resizeActive: resizeActive,
+              ),
               builder: (context, child) {
                 final spot = _dropSpot;
                 final data = widget.drag.active;
@@ -255,7 +283,7 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
       if (nextIdx >= 0) _lastActiveTabIndex = nextIdx;
     }
 
-    final Widget mainArea = activeTab == null
+    Widget buildMainArea({required bool resizeActive}) => activeTab == null
         ? AnimatedSwitcher(
             duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
             layoutBuilder: OrbitMotion.switcherLayoutOf(context),
@@ -288,7 +316,11 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                       enabled: t == activeTab,
                       child: ExcludeFocus(
                         excluding: t != activeTab,
-                        child: _terminalArea(t, isActive: t == activeTab),
+                        child: _terminalArea(
+                          t,
+                          isActive: t == activeTab,
+                          resizeActive: resizeActive,
+                        ),
                       ),
                     ),
                   ),
@@ -309,25 +341,34 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         );
         const handleWidth = 4.0;
         final drawerExtent = drawerTargetWidth + handleWidth;
-        final targetExtent = drawerOpen ? drawerExtent : 0.0;
+        final targetExtent = (!compactDrawer && drawerOpen) ? drawerExtent : 0.0;
+        final baseResizeActive =
+            !widget.resizePaused && controller.page == OrbitPage.workspace;
 
         return Stack(
           fit: StackFit.expand,
           children: [
-            Row(
-              children: [
-                Expanded(child: mainArea),
-                if (!compactDrawer)
-                  TweenAnimationBuilder<double>(
-                    tween: Tween(end: targetExtent),
-                    duration: _resizingDrawer ? Duration.zero : drawerDuration,
-                    curve: OrbitMotion.out,
-                    builder: (context, width, child) {
-                      final extent = drawerDuration == Duration.zero || _resizingDrawer
-                          ? targetExtent
-                          : width;
-                      if (extent == 0.0 && !drawerOpen) return const SizedBox.shrink();
-                      return SizedBox(
+            TweenAnimationBuilder<double>(
+              tween: Tween(end: targetExtent),
+              duration: (compactDrawer || _resizingDrawer) ? Duration.zero : drawerDuration,
+              curve: OrbitMotion.out,
+              builder: (context, width, child) {
+                final extent = (compactDrawer || drawerDuration == Duration.zero || _resizingDrawer)
+                    ? targetExtent
+                    : width;
+                final drawerAnimating = !compactDrawer &&
+                    !_resizingDrawer &&
+                    drawerDuration > Duration.zero &&
+                    (extent - targetExtent).abs() > 0.5;
+                return Row(
+                  children: [
+                    Expanded(
+                      child: buildMainArea(
+                        resizeActive: baseResizeActive && !drawerAnimating,
+                      ),
+                    ),
+                    if (!compactDrawer && (extent > 0.0 || drawerOpen))
+                      SizedBox(
                         width: extent,
                         child: ClipRect(
                           child: OverflowBox(
@@ -340,27 +381,27 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                             ),
                           ),
                         ),
-                      );
+                      ),
+                  ],
+                );
+              },
+              child: Row(
+                children: [
+                  _ResizeHandle(
+                    horizontal: true,
+                    extent: handleWidth,
+                    onDragStateChanged: (dragging) {
+                      if (_resizingDrawer != dragging) {
+                        setState(() => _resizingDrawer = dragging);
+                      }
                     },
-                    child: Row(
-                      children: [
-                        _ResizeHandle(
-                          horizontal: true,
-                          extent: handleWidth,
-                          onDragStateChanged: (dragging) {
-                            if (_resizingDrawer != dragging) {
-                              setState(() => _resizingDrawer = dragging);
-                            }
-                          },
-                          onDelta: (dx) {
-                            controller.setSftpDrawerWidth(controller.sftpDrawerWidth - dx);
-                          },
-                        ),
-                        Expanded(child: SftpDrawer(controller: controller)),
-                      ],
-                    ),
+                    onDelta: (dx) {
+                      controller.setSftpDrawerWidth(controller.sftpDrawerWidth - dx);
+                    },
                   ),
-              ],
+                  Expanded(child: SftpDrawer(controller: controller)),
+                ],
+              ),
             ),
             if (compactDrawer) ...[
               Positioned.fill(
