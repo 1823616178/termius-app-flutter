@@ -97,17 +97,17 @@ class KnownHostModel {
 
 class TrayPreferencesModel {
   const TrayPreferencesModel({
-    this.minimizeToTray = true,
+    this.minimizeToTray = false,
     this.closeAction = 'quit',
     this.trayVisibility = 'when-minimized',
   });
 
   final bool minimizeToTray;
-  final String closeAction; // 'quit' | 'tray' | 'minimize'
+  final String closeAction; // 'quit' | 'minimize' (legacy 'tray' treated as 'minimize')
   final String trayVisibility; // 'when-minimized' | 'always'
 
   factory TrayPreferencesModel.fromJson(Map<String, dynamic>? j) => TrayPreferencesModel(
-        minimizeToTray: j?['minimizeToTray'] as bool? ?? true,
+        minimizeToTray: j?['minimizeToTray'] as bool? ?? false,
         closeAction: j?['closeAction'] as String? ?? 'quit',
         trayVisibility: j?['trayVisibility'] as String? ?? 'when-minimized',
       );

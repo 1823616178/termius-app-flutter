@@ -299,32 +299,18 @@ class SettingsPage extends StatelessWidget {
                       title: s.t('settings.tray'),
                       children: [
                         _RowSetting(
-                          label: '最小化时隐藏到系统托盘（后台零积压静默运行）',
-                          trailing: Switch(
-                            value: p.tray.minimizeToTray,
-                            onChanged: (v) => controller.updatePreferences(
-                              p.copyWith(
-                                tray: p.tray.copyWith(minimizeToTray: v),
-                              ),
-                            ),
-                          ),
-                        ),
-                        _RowSetting(
                           label: '点击标题栏关闭按钮行为',
+                          description: '最小化与后台驻留会保留底部任务栏运行状态与系统托盘图标，并自动启用后台零积压静默运行。',
                           trailing: OrbitDropdown<String>(
-                            value: p.tray.closeAction,
+                            value: p.tray.closeAction == 'quit' ? 'quit' : 'minimize',
                             items: const [
                               DropdownMenuItem(
                                 value: 'quit',
                                 child: Text('直接退出应用'),
                               ),
                               DropdownMenuItem(
-                                value: 'tray',
-                                child: Text('最小化到后台托盘'),
-                              ),
-                              DropdownMenuItem(
                                 value: 'minimize',
-                                child: Text('最小化到任务栏'),
+                                child: Text('最小化到后台（保留任务栏状态）'),
                               ),
                             ],
                             onChanged: (v) {

@@ -126,7 +126,7 @@ pub struct HostTrustChallenge {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrayPreferences {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub minimize_to_tray: bool,
     #[serde(default = "default_close_action")]
     pub close_action: String,
@@ -149,7 +149,7 @@ fn default_tray_visibility() -> String {
 impl Default for TrayPreferences {
     fn default() -> Self {
         Self {
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             close_action: default_close_action(),
             tray_visibility: default_tray_visibility(),
         }

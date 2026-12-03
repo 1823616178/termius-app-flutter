@@ -1195,6 +1195,156 @@ void main() {
     expect(windowCalls, ['minimize', 'minimize']);
   }, skip: !Platform.isWindows);
 
+  testWidgets(
+    'Background mode minimizes without skipping taskbar while keeping tray and throttling active',
+    (tester) async {
+      _mockSupportDirectory();
+      await tester.binding.setSurfaceSize(const Size(1340, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const trayChannel = MethodChannel('tray_manager');
+      const windowChannel = MethodChannel('window_manager');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final trayCalls = <String>[];
+      final windowCalls = <(String, Object?)>[];
+      var minimized = false;
+      messenger.setMockMethodCallHandler(trayChannel, (call) async {
+        trayCalls.add(call.method);
+        return true;
+      });
+      messenger.setMockMethodCallHandler(windowChannel, (call) async {
+        windowCalls.add((call.method, call.arguments));
+        if (call.method == 'minimize') minimized = true;
+        if (call.method == 'restore') minimized = false;
+        if (call.method == 'isMinimized') return minimized;
+        return true;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(trayChannel, null);
+        messenger.setMockMethodCallHandler(windowChannel, null);
+      });
+
+      final bridge = _FakeOrbitBridge();
+      final ctrl = WorkbenchController(bridge);
+      await tester.pumpWidget(GraphiteOrbitApp(controller: ctrl));
+      await tester.pumpAndSettle();
+      expect(trayCalls, ['setIcon', 'setToolTip', 'setContextMenu']);
+      windowCalls.clear();
+      bridge.calls.clear();
+
+      // Minimize button keeps taskbar icon (minimize only, never setSkipTaskbar/hide)
+      // even if legacy preferences still have minimizeToTray: true.
+      ctrl.preferences = ctrl.preferences.copyWith(
+        tray: ctrl.preferences.tray.copyWith(minimizeToTray: true, closeAction: 'tray'),
+      );
+      final titleBar = tester.widget<OrbitTitleBar>(find.byType(OrbitTitleBar));
+      titleBar.onMinimize();
+      await tester.pumpAndSettle();
+      expect(windowCalls.map((c) => c.$1).toList(), ['minimize']);
+      expect(ctrl.windowVisible, isFalse);
+      expect(
+        bridge.calls.where((c) => c.$1 == 'syncSetBackgrounded').last.$2['backgrounded'],
+        isTrue,
+      );
+
+      // Clicking the tray icon restores the minimized window.
+      windowCalls.clear();
+      const codec = StandardMethodCodec();
+      await messenger.handlePlatformMessage(
+        trayChannel.name,
+        codec.encodeMethodCall(const MethodCall('onTrayIconMouseDown')),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(
+        windowCalls.map((c) => c.$1).toList(),
+        containsAllInOrder(['setSkipTaskbar', 'isMinimized', 'restore', 'show', 'focus']),
+      );
+      expect(ctrl.windowVisible, isTrue);
+
+      // Legacy closeAction: 'tray' also minimizes while keeping taskbar status.
+      windowCalls.clear();
+      titleBar.onClose();
+      await tester.pumpAndSettle();
+      expect(windowCalls.map((c) => c.$1).toList(), ['minimize']);
+      expect(ctrl.windowVisible, isFalse);
+
+      // Explicit closeAction: 'minimize' behaves identically.
+      windowCalls.clear();
+      ctrl.setWindowVisible(true);
+      ctrl.preferences = ctrl.preferences.copyWith(
+        tray: ctrl.preferences.tray.copyWith(closeAction: 'minimize'),
+      );
+      titleBar.onClose();
+      await tester.pumpAndSettle();
+      expect(windowCalls.map((c) => c.$1).toList(), ['minimize']);
+      expect(ctrl.windowVisible, isFalse);
+
+      // Active-transfer close confirmation dialog minimizes to background without hiding taskbar.
+      windowCalls.clear();
+      ctrl.setWindowVisible(true);
+      ctrl.preferences = ctrl.preferences.copyWith(
+        tray: ctrl.preferences.tray.copyWith(closeAction: 'quit'),
+      );
+      bridge._events.add({
+        'type': 'sftpProgress',
+        'transferId': 'tx-bg-1',
+        'sessionId': 'sftp-bg-1',
+        'direction': 'upload',
+        'status': 'running',
+        'totalBytes': 100,
+        'transferredBytes': 10,
+      });
+      await tester.pumpAndSettle();
+      titleBar.onClose();
+      await tester.pumpAndSettle();
+      expect(find.text('最小化到后台'), findsOneWidget);
+      await tester.tap(find.text('最小化到后台'));
+      await tester.pumpAndSettle();
+      expect(windowCalls.map((c) => c.$1).toList(), ['minimize']);
+      expect(ctrl.windowVisible, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    skip: !Platform.isWindows,
+  );
+
+  testWidgets(
+    'SettingsPage normalizes legacy tray closeAction to background minimize option',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final ctrl = WorkbenchController(_FakeOrbitBridge());
+      addTearDown(ctrl.dispose);
+      ctrl.preferences = ctrl.preferences.copyWith(
+        tray: const TrayPreferencesModel(minimizeToTray: true, closeAction: 'tray'),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildOrbitTheme(highContrast: false),
+          home: Scaffold(body: SettingsPage(controller: ctrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('最小化到后台（保留任务栏状态）'), findsOneWidget);
+      expect(find.textContaining('最小化时隐藏到系统托盘'), findsNothing);
+
+      await tester.scrollUntilVisible(
+        find.text('最小化到后台（保留任务栏状态）'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.tap(find.text('最小化到后台（保留任务栏状态）'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直接退出应用').last);
+      await tester.pumpAndSettle();
+      expect(ctrl.preferences.tray.closeAction, 'quit');
+    },
+    skip: !Platform.isWindows && !Platform.isLinux && !Platform.isMacOS,
+  );
+
   test('WorkbenchController prevents SFTP host switch and directory refresh races', () async {
     final bridge = _FakeOrbitBridge();
     final ctrl = WorkbenchController(bridge);

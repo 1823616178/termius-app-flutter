@@ -284,17 +284,6 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     super.dispose();
   }
 
-  Future<void> _hideToTray() async {
-    if (_quitting) return;
-    if (!_trayReady) {
-      await _minimizeWindow();
-      return;
-    }
-    widget.controller.setWindowVisible(false);
-    await windowManager.setSkipTaskbar(true);
-    await windowManager.hide();
-  }
-
   Future<void> _restoreFromTray() async {
     if (_quitting) return;
     await windowManager.setSkipTaskbar(false);
@@ -307,14 +296,12 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   }
 
   Future<void> _handleMinimizeButton() async {
-    if (widget.controller.preferences.tray.minimizeToTray) {
-      await _hideToTray();
-    } else {
-      await _minimizeWindow();
-    }
+    await _minimizeWindow();
   }
 
   Future<void> _minimizeWindow() async {
+    if (_quitting) return;
+    _workspaceDrag.cancel();
     widget.controller.setWindowVisible(false);
     await windowManager.minimize();
   }
@@ -322,11 +309,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   Future<void> _handleCloseButton(BuildContext dialogCtx) async {
     if (_quitting) return;
     final action = widget.controller.preferences.tray.closeAction;
-    if (action == 'tray') {
-      await _hideToTray();
-      return;
-    }
-    if (action == 'minimize') {
+    if (action == 'tray' || action == 'minimize') {
       await _minimizeWindow();
       return;
     }
@@ -343,11 +326,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
           ),
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop('cancel'), child: const Text('取消')),
-            if (_trayReady)
-              OutlinedButton(
-                onPressed: () => Navigator.of(ctx).pop('tray'),
-                child: const Text('最小化到后台托盘'),
-              ),
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop('minimize'),
+              child: const Text('最小化到后台'),
+            ),
             ElevatedButton(
               onPressed: () => Navigator.of(ctx).pop('quit'),
               child: const Text('结束并退出'),
@@ -356,8 +338,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         ),
       );
       if (decision == 'cancel' || decision == null) return;
-      if (decision == 'tray') {
-        await _hideToTray();
+      if (decision == 'minimize' || decision == 'tray') {
+        await _minimizeWindow();
         return;
       }
     }
