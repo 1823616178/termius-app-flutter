@@ -571,4 +571,85 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         session.close().await;
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unix_pty_restores_sigpipe_and_closes_extra_slave_fd() {
+        let profile = LocalShellProfile {
+            id: "sh".into(),
+            name: "sh".into(),
+            kind: "sh".into(),
+            badge: "SH".into(),
+            executable: "/bin/sh".into(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: Some("/tmp".into()),
+            platform: "linux".into(),
+            description: "/bin/sh".into(),
+            is_default: true,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreEvent>();
+        let events: EventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        let session = open_local_session(
+            LocalConnectParams {
+                session_id: Some("linux-pty-hygiene".into()),
+                profile,
+                cwd_override: None,
+                cols: 100,
+                rows: 30,
+                appearance: TerminalAppearance::from_theme("orbit-vivid"),
+                frame_rate: 60,
+                cancel: None,
+            },
+            events,
+        )
+        .await
+        .expect("sh PTY should spawn");
+
+        // Verify SIGPIPE terminates upstream writer cleanly and no extra /dev/pts/* fd leaks.
+        // Split marker literals so local PTY command echo does not satisfy the wait loop.
+        session
+            .send_input(
+                b"yes x | head -n 2 >/dev/null; printf 'PTS''_CNT=%s\\nSIG''_IGN=%s\\n' \"$(ls -l /proc/$$/fd 2>/dev/null | grep -c /dev/pts/)\" \"$(awk '/SigIgn/{print $2}' /proc/$$/status)\"\r\n"
+                    .to_vec(),
+            )
+            .await
+            .expect("write should succeed");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut captured = String::new();
+        while Instant::now() < deadline {
+            session.vt.select_all();
+            captured = session.vt.extract_selection_text();
+            if captured.lines().any(|l| l.trim().starts_with("PTS_CNT="))
+                && captured.lines().any(|l| l.trim().starts_with("SIG_IGN="))
+            {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(60), rx.recv()).await;
+        }
+        let pts_count = captured
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("PTS_CNT="))
+            .map(str::trim);
+        assert_eq!(
+            pts_count,
+            Some("3"),
+            "expected only stdin/stdout/stderr pointing at /dev/pts, got:\n{captured}"
+        );
+        // Bit 12 (0x1000) is SIGPIPE (signal 13).
+        let sigign_hex = captured
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("SIG_IGN="))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .expect("should print SigIgn mask");
+        assert_eq!(
+            sigign_hex & (1u64 << 12),
+            0,
+            "SIGPIPE must not be ignored in child shell (SigIgn={sigign_hex:#x})"
+        );
+        session.close().await;
+    }
 }

@@ -77,7 +77,10 @@ impl NativePty {
                 CStr::from_ptr(ptr).to_owned()
             };
 
-            let slave_fd = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+            let slave_fd = libc::open(
+                slave_path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            );
             if slave_fd < 0 {
                 let err = io::Error::last_os_error();
                 libc::close(master_fd);
@@ -92,9 +95,9 @@ impl NativePty {
             };
             let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ as _, &ws);
 
-            let slave_stdin = libc::dup(slave_fd);
-            let slave_stdout = libc::dup(slave_fd);
-            let slave_stderr = libc::dup(slave_fd);
+            let slave_stdin = libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0);
+            let slave_stdout = libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0);
+            let slave_stderr = libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0);
             if slave_stdin < 0 || slave_stdout < 0 || slave_stderr < 0 {
                 let err = io::Error::last_os_error();
                 if slave_stdin >= 0 {
@@ -135,6 +138,9 @@ impl NativePty {
             cmd.stderr(Stdio::from_raw_fd(slave_stderr));
 
             cmd.pre_exec(move || {
+                // Restore default SIGPIPE so child pipelines (e.g. `yes | head`)
+                // do not inherit SIG_IGN from the GTK/Flutter host process.
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -157,13 +163,12 @@ impl NativePty {
             // Close parent's copy of slave_fd so master observes EOF when child exits.
             libc::close(slave_fd);
 
-            let read_fd = libc::dup(master_fd);
+            let read_fd = libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0);
             if read_fd < 0 {
                 let err = io::Error::last_os_error();
                 libc::close(master_fd);
                 return Err(LocalError::Spawn(format!("复制主伪终端读描述符失败: {err}")));
             }
-            let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
 
             let child_pid = child.id();
             let child_arc = Arc::new(Mutex::new(Some(child)));

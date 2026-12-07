@@ -100,6 +100,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   bool _trayReady = false;
   bool _updatingTrayMenu = false;
   bool _resizingSidebar = false;
+  bool _windowMaximized = false;
+  bool _windowFullScreen = false;
   (int, int)? _trayMenuCounts;
   String? _panelSelection;
   DisplayCornerInsets _displayCornerInsets = DisplayCornerInsets.zero;
@@ -186,7 +188,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               p.join(exeDir, 'app_icon.ico'),
               'windows/runner/resources/app_icon.ico',
             ]
-          : [p.join(exeDir, 'app_icon.png'), 'assets/icon.png'];
+          : [
+              p.join(exeDir, 'app_icon.png'),
+              if (Platform.isLinux)
+                '/usr/share/icons/hicolor/256x256/apps/com.graphite.orbit.graphite_orbit.png',
+              'macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png',
+              'assets/icon.png',
+            ];
       final iconPath = candidates.where((c) => File(c).existsSync()).firstOrNull;
       if (iconPath == null) return;
       iconRequested = true;
@@ -411,6 +419,34 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   }
 
   @override
+  void onWindowMaximize() {
+    if (!_windowMaximized && mounted) {
+      setState(() => _windowMaximized = true);
+    }
+  }
+
+  @override
+  void onWindowUnmaximize() {
+    if (_windowMaximized && mounted) {
+      setState(() => _windowMaximized = false);
+    }
+  }
+
+  @override
+  void onWindowEnterFullScreen() {
+    if (!_windowFullScreen && mounted) {
+      setState(() => _windowFullScreen = true);
+    }
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    if (_windowFullScreen && mounted) {
+      setState(() => _windowFullScreen = false);
+    }
+  }
+
+  @override
   void onWindowClose() {
     if (!_quitting) {
       final ctx = _navigatorKey.currentContext;
@@ -429,6 +465,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
 
   @override
   void onTrayIconRightMouseDown() {
+    if (Platform.isLinux) return;
     unawaited(trayManager.popUpContextMenu());
   }
 
@@ -1212,6 +1249,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                     ),
                   ),
                 );
+          final framedShell = Platform.isLinux
+              ? _wrapLinuxWindowFrame(shell, c)
+              : shell;
           final workbench = CallbackShortcuts(
             bindings: {
               const SingleActivator(LogicalKeyboardKey.keyT, control: true, shift: true): () {
@@ -1224,7 +1264,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
                   ctrl.cyclePreviousTab,
             },
-            child: shell,
+            child: framedShell,
           );
           if (!ctrl.preferences.panelTypography.copyOnSelect) {
             _panelSelection = null;
@@ -1246,6 +1286,24 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
           );
         },
       ),
+    );
+  }
+  Widget _wrapLinuxWindowFrame(Widget child, OrbitColorTokens c) {
+    final resizable = !_windowMaximized && !_windowFullScreen;
+    final bordered = resizable
+        ? DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: Border.all(color: c.border, width: 1),
+            ),
+            child: child,
+          )
+        : child;
+    return DragToResizeArea(
+      key: const ValueKey('linux-window-resize-frame'),
+      resizeEdgeSize: 5,
+      enableResizeEdges: resizable ? null : const [],
+      child: bordered,
     );
   }
 }

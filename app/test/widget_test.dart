@@ -1179,7 +1179,12 @@ void main() {
     final ctrl = WorkbenchController(_FakeOrbitBridge());
     await tester.pumpWidget(GraphiteOrbitApp(controller: ctrl));
     await tester.pumpAndSettle();
-    expect(trayCalls, ['setIcon', 'setToolTip', 'setContextMenu', 'destroy']);
+    expect(
+      trayCalls,
+      Platform.isLinux
+          ? ['setIcon', 'setContextMenu', 'destroy']
+          : ['setIcon', 'setToolTip', 'setContextMenu', 'destroy'],
+    );
     windowCalls.clear();
 
     final titleBar = tester.widget<OrbitTitleBar>(find.byType(OrbitTitleBar));
@@ -1193,7 +1198,7 @@ void main() {
     titleBar.onClose();
     await tester.pumpAndSettle();
     expect(windowCalls, ['minimize', 'minimize']);
-  }, skip: !Platform.isWindows);
+  }, skip: !Platform.isWindows && !Platform.isLinux);
 
   testWidgets(
     'Background mode minimizes without skipping taskbar while keeping tray and throttling active',
@@ -1227,7 +1232,12 @@ void main() {
       final ctrl = WorkbenchController(bridge);
       await tester.pumpWidget(GraphiteOrbitApp(controller: ctrl));
       await tester.pumpAndSettle();
-      expect(trayCalls, ['setIcon', 'setToolTip', 'setContextMenu']);
+      expect(
+        trayCalls,
+        Platform.isLinux
+            ? ['setIcon', 'setContextMenu']
+            : ['setIcon', 'setToolTip', 'setContextMenu'],
+      );
       windowCalls.clear();
       bridge.calls.clear();
 
@@ -1305,7 +1315,7 @@ void main() {
 
       await tester.pumpWidget(const SizedBox.shrink());
     },
-    skip: !Platform.isWindows,
+    skip: !Platform.isWindows && !Platform.isLinux,
   );
 
   testWidgets(

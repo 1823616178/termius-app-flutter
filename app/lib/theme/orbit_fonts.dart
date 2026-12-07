@@ -133,8 +133,8 @@ Iterable<String> systemFontIds(
                 : ['Roboto', 'Noto Serif'])
           : Platform.isLinux
           ? (terminal
-                ? ['DejaVu Sans Mono', 'Liberation Mono', 'Ubuntu Mono']
-                : ['Cantarell', 'Ubuntu', 'DejaVu Serif'])
+                ? ['Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', 'Liberation Mono']
+                : ['Ubuntu Sans', 'Cantarell', 'Ubuntu', 'DejaVu Serif'])
           : (terminal
                 ? ['Courier New', 'Cascadia Code']
                 : ['Segoe UI', 'Georgia']),
@@ -196,7 +196,9 @@ List<String> _systemDefaultLatin(FontRole role) {
   }
   if (Platform.isMacOS) return const ['.SF NS', 'Helvetica Neue'];
   if (Platform.isAndroid) return const ['Roboto'];
-  if (Platform.isLinux) return const ['Cantarell', 'Ubuntu', 'DejaVu Sans'];
+  if (Platform.isLinux) {
+    return const ['Ubuntu Sans', 'Cantarell', 'Ubuntu', 'DejaVu Sans'];
+  }
   return const ['Segoe UI Variable', 'Segoe UI'];
 }
 

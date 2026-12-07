@@ -36,12 +36,28 @@ pub struct OrbitDb {
 
 impl OrbitDb {
     pub fn open(db_path: &Path, vault: Arc<dyn SecretVault>) -> Result<Self, DbError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            #[cfg(unix)]
+            let existed = parent.exists();
             let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            if !existed || parent.file_name().is_some_and(|n| n == "orbit-flutter") {
+                restrict_unix_mode(parent, 0o700);
+            }
         }
         let conn = Connection::open(db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        #[cfg(unix)]
+        {
+            restrict_unix_mode(db_path, 0o600);
+            let raw = db_path.as_os_str();
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = raw.to_os_string();
+                sidecar.push(suffix);
+                restrict_unix_mode(Path::new(&sidecar), 0o600);
+            }
+        }
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS hosts (
@@ -1055,6 +1071,15 @@ fn map_sync_account_row(row: &rusqlite::Row<'_>) -> Result<SyncAccountRow, rusql
         doc_extra_json: row.get(22)?,
         preserved_tunnels_json: row.get(23)?,
     })
+}
+
+#[cfg(unix)]
+fn restrict_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
 }
 
 pub fn default_legacy_electron_db_path() -> Option<PathBuf> {

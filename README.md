@@ -50,6 +50,42 @@ flutter build windows --release
 
 版本默认取自 `app/pubspec.yaml` 的前三段，例如 `1.0.0+1` 打成 `Graphite-Orbit-1.0.0-x64.msi`（安装包产品名、开始菜单与桌面快捷方式及桌面窗口标题统一显示为 **剑来**）。发布更新时递增三段版本号，或显式传入 `-Version 1.0.1`。安装包支持覆盖安装同版本或升级较早版本，安装到 `Program Files\Graphite Orbit` 并兼容保留现有本地配置，自动创建桌面与开始菜单非通告快捷方式，且配置一致的 `AppUserModelID` 以支持固定到 Windows 任务栏。
 
+## Linux 构建、运行与打包（amd64 DEB）
+
+在 Ubuntu / Debian（或 Windows 下的 WSL2 Ubuntu）中先安装原生构建依赖：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  clang cmake dpkg-dev libayatana-appindicator3-dev \
+  libgtk-3-dev liblzma-dev libssl-dev ninja-build pkg-config
+```
+
+本地开发调试与运行（CMake 会自动将 `liborbit_ffi.so` 与 `app_icon.png` 打包到 bundle 目录）：
+
+```bash
+# 1. 运行 Rust 单元测试并编译动态库 (liborbit_ffi.so)
+cd rust
+cargo test --workspace
+cargo build -p orbit-ffi --release
+
+# 2. 运行 Flutter 静态分析、测试并启动 Linux 桌面版
+cd ../app
+flutter analyze
+flutter test
+flutter build linux --release
+./build/linux/x64/release/bundle/graphite_orbit
+```
+
+一键打包 Linux amd64 `.deb`（同时生成 `.deb.sha256` 校验文件；在 WSL2 挂载盘上会自动复制到原生临时目录构建；若尚未安装原生 Linux Flutter SDK，可追加 `--install-flutter`）：
+
+```bash
+cd app
+bash scripts/build_linux_deb.sh
+```
+
+> 提示：Linux 桌面端通过 D-Bus `org.freedesktop.secrets`（GNOME Keyring / KWallet / KeePassXC）保护本机加密主密钥；在无密钥环守护进程的环境（如精简 WSL）下会安全降级为“凭据加密不可用”，不会明文保存密码。
+
 ## Android 构建与运行
 
 ```powershell

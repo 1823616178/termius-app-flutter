@@ -161,6 +161,7 @@ class OrbitBridge {
         _shutdown = lib.lookupFunction<_OrbitShutdownNative, _OrbitShutdownDart>('orbit_shutdown');
 
   static const _androidVaultChannel = MethodChannel('com.graphite.orbit/android_vault');
+  static const _linuxVaultChannel = MethodChannel('com.graphite.orbit/linux_vault');
 
   final _OrbitSetDeviceVaultKeyDart? _setDeviceVaultKey;
   final _OrbitInitDart _init;
@@ -210,10 +211,27 @@ class OrbitBridge {
 
     final candidates = <String>[
       p.join(exeDir, fileName),
+      if (Platform.isLinux) p.join(exeDir, 'lib', fileName),
       p.join(Directory.current.path, 'rust', 'target', 'release', fileName),
+      if (Platform.isLinux) ...[
+        p.join(Directory.current.path, 'rust', 'target', 'x86_64-unknown-linux-gnu', 'release', fileName),
+        p.join(Directory.current.path, 'rust', 'target', 'aarch64-unknown-linux-gnu', 'release', fileName),
+      ],
       p.join(Directory.current.path, 'rust', 'target', 'debug', fileName),
+      if (Platform.isLinux) ...[
+        p.join(Directory.current.path, 'rust', 'target', 'x86_64-unknown-linux-gnu', 'debug', fileName),
+        p.join(Directory.current.path, 'rust', 'target', 'aarch64-unknown-linux-gnu', 'debug', fileName),
+      ],
       p.join(p.dirname(Directory.current.path), 'rust', 'target', 'release', fileName),
+      if (Platform.isLinux) ...[
+        p.join(p.dirname(Directory.current.path), 'rust', 'target', 'x86_64-unknown-linux-gnu', 'release', fileName),
+        p.join(p.dirname(Directory.current.path), 'rust', 'target', 'aarch64-unknown-linux-gnu', 'release', fileName),
+      ],
       p.join(p.dirname(Directory.current.path), 'rust', 'target', 'debug', fileName),
+      if (Platform.isLinux) ...[
+        p.join(p.dirname(Directory.current.path), 'rust', 'target', 'x86_64-unknown-linux-gnu', 'debug', fileName),
+        p.join(p.dirname(Directory.current.path), 'rust', 'target', 'aarch64-unknown-linux-gnu', 'debug', fileName),
+      ],
       fileName,
     ];
     for (final path in candidates) {
@@ -228,24 +246,59 @@ class OrbitBridge {
     throw StateError('Unable to locate native library $fileName. Checked: ${candidates.join(", ")}');
   }
 
-  Future<void> _configureAndroidVaultKey() async {
+  Future<void> _configureDeviceVaultKey() async {
     final setter = _setDeviceVaultKey;
-    if (!Platform.isAndroid || setter == null) return;
-    try {
-      final keyBytes = await _androidVaultChannel.invokeMethod<Uint8List>('getOrCreateMasterKey');
-      if (keyBytes == null || keyBytes.length != 32) return;
-      final backendPtr = 'android-keystore'.toNativeUtf8();
-      final keyPtr = calloc<Uint8>(32);
+    if (setter == null) return;
+    if (Platform.isAndroid) {
       try {
-        keyPtr.asTypedList(32).setAll(0, keyBytes);
-        setter(backendPtr, keyPtr, 32);
-      } finally {
-        keyPtr.asTypedList(32).fillRange(0, 32, 0);
-        calloc.free(keyPtr);
-        calloc.free(backendPtr);
+        final keyBytes = await _androidVaultChannel.invokeMethod<Uint8List>('getOrCreateMasterKey');
+        if (keyBytes == null || keyBytes.length != 32) return;
+        _installDeviceVaultKey(setter, 'android-keystore', keyBytes);
+      } catch (_) {
+        // Fallback to unavailable encryption backend if Android Keystore is unavailable.
       }
-    } catch (_) {
-      // Fallback to unavailable encryption backend if Android Keystore is unavailable.
+      return;
+    }
+    if (Platform.isLinux) {
+      try {
+        final raw = await _linuxVaultChannel.invokeMethod<dynamic>('getOrCreateMasterKey');
+        String backend = 'secret-service';
+        Uint8List? keyBytes;
+        if (raw is Uint8List) {
+          keyBytes = raw;
+        } else if (raw is Map) {
+          final maybeBackend = raw['backend'];
+          if (maybeBackend is String && maybeBackend.trim().isNotEmpty) {
+            backend = maybeBackend.trim();
+          }
+          final maybeKey = raw['key'];
+          if (maybeKey is Uint8List) {
+            keyBytes = maybeKey;
+          }
+        }
+        if (keyBytes == null || keyBytes.length != 32) return;
+        _installDeviceVaultKey(setter, backend, keyBytes);
+      } catch (_) {
+        // Fallback to unavailable encryption backend when no unlocked Secret Service exists.
+      }
+    }
+  }
+
+  static void _installDeviceVaultKey(
+    _OrbitSetDeviceVaultKeyDart setter,
+    String backend,
+    Uint8List keyBytes,
+  ) {
+    final backendPtr = backend.toNativeUtf8();
+    final keyPtr = calloc<Uint8>(32);
+    try {
+      keyPtr.asTypedList(32).setAll(0, keyBytes);
+      setter(backendPtr, keyPtr, 32);
+    } finally {
+      keyBytes.fillRange(0, keyBytes.length, 0);
+      keyPtr.asTypedList(32).fillRange(0, 32, 0);
+      calloc.free(keyPtr);
+      calloc.free(backendPtr);
     }
   }
 
@@ -254,7 +307,7 @@ class OrbitBridge {
       final raw = await invoke('bootstrap', const {});
       return BootstrapModel.fromJson(raw as Map<String, dynamic>);
     }
-    await _configureAndroidVaultKey();
+    await _configureDeviceVaultKey();
     final eventCallable = NativeCallable<_NativeEventCb>.listener(_onNativeEvent);
     final respCallable = NativeCallable<_NativeResponseCb>.listener(_onNativeResponse);
 

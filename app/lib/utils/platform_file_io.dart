@@ -134,6 +134,49 @@ Future<File> allocateExternalEditTempFile(String sessionTag, String remoteName) 
   return File(p.join(dir.path, safeName));
 }
 
+Future<bool> _startFirstAvailableDetached(
+  List<(String executable, List<String> arguments)> candidates,
+) async {
+  for (final (executable, arguments) in candidates) {
+    try {
+      await Process.start(
+        executable,
+        arguments,
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } catch (_) {
+      // Try the next desktop launcher candidate.
+    }
+  }
+  return false;
+}
+
+Future<bool> _revealLinuxFileManagerDbus(String filePath) async {
+  try {
+    // Percent-encode single quotes so the URI cannot break GVariant literal syntax.
+    final uri = Uri.file(filePath).toString().replaceAll("'", '%27');
+    final result = await Process.run(
+      'gdbus',
+      [
+        'call',
+        '--session',
+        '--dest',
+        'org.freedesktop.FileManager1',
+        '--object-path',
+        '/org/freedesktop/FileManager1',
+        '--method',
+        'org.freedesktop.FileManager1.ShowItems',
+        "['$uri']",
+        '',
+      ],
+    ).timeout(const Duration(seconds: 2));
+    return result.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Launches the OS default editor/viewer for [filePath] without shell-injection risk.
 Future<bool> openWithSystemDefaultApp(String filePath) async {
   if (!isDesktopPlatform || filePath.isEmpty) return false;
@@ -149,8 +192,10 @@ Future<bool> openWithSystemDefaultApp(String filePath) async {
       await Process.start('open', [filePath], mode: ProcessStartMode.detached);
       return true;
     } else if (Platform.isLinux) {
-      await Process.start('xdg-open', [filePath], mode: ProcessStartMode.detached);
-      return true;
+      return await _startFirstAvailableDetached([
+        ('xdg-open', [filePath]),
+        ('gio', ['open', filePath]),
+      ]);
     }
   } catch (_) {}
   return false;
@@ -293,8 +338,22 @@ Future<LocalFolderRevealResult> revealLocalPathInFolder(
           ? LocalFolderRevealResult.opened
           : LocalFolderRevealResult.failed;
     } else if (Platform.isLinux) {
+      if (target.selectTarget && processStarter == null) {
+        if (await _revealLinuxFileManagerDbus(target.path)) {
+          return LocalFolderRevealResult.opened;
+        }
+      }
       final folderPath =
           target.selectTarget ? p.dirname(target.path) : target.path;
+      if (processStarter == null) {
+        final ok = await _startFirstAvailableDetached([
+          ('xdg-open', [folderPath]),
+          ('gio', ['open', folderPath]),
+        ]);
+        return ok
+            ? LocalFolderRevealResult.opened
+            : LocalFolderRevealResult.failed;
+      }
       final ok = await start('xdg-open', [folderPath]);
       return ok
           ? LocalFolderRevealResult.opened
@@ -362,8 +421,11 @@ Future<bool> openExternalUrl(String rawUrl) async {
       await Process.start('open', [safeUrl], mode: ProcessStartMode.detached);
       return true;
     } else if (Platform.isLinux) {
-      await Process.start('xdg-open', [safeUrl], mode: ProcessStartMode.detached);
-      return true;
+      return await _startFirstAvailableDetached([
+        ('xdg-open', [safeUrl]),
+        ('gio', ['open', safeUrl]),
+        ('wslview', [safeUrl]),
+      ]);
     } else if (Platform.isAndroid) {
       final ok = await _androidSystemChannel.invokeMethod<bool>(
         'openUrl',
@@ -425,11 +487,37 @@ List<String> windowsDriveRoots() {
 final _getLogicalDrives = DynamicLibrary.open('kernel32.dll')
     .lookupFunction<Uint32 Function(), int Function()>('GetLogicalDrives');
 
+/// Common quick-jump directories shown in the POSIX local file explorer.
+List<({String label, String path})> posixQuickJumpRoots() {
+  if (Platform.isWindows || !isDesktopPlatform) return const [];
+  final roots = <({String label, String path})>[];
+  final seen = <String>{};
+  void addIfExists(String label, String? path) {
+    if (path == null || path.isEmpty) return;
+    final normalized = p.normalize(path);
+    if (!seen.add(normalized)) return;
+    try {
+      if (Directory(normalized).existsSync()) {
+        roots.add((label: label, path: normalized));
+      }
+    } catch (_) {}
+  }
+
+  addIfExists('主目录 ~', Platform.environment['HOME']);
+  addIfExists('根目录 /', '/');
+  addIfExists('/tmp', '/tmp');
+  addIfExists('/mnt', '/mnt');
+  addIfExists('/media', '/media');
+  return roots;
+}
+
 /// Returns default initial local directory for Dual-Pane Local Explorer.
 Future<String> resolveDefaultLocalExplorerPath() async {
   try {
     if (isDesktopPlatform) {
-      final home = Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'];
+      final home = Platform.isWindows
+          ? (Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'])
+          : (Platform.environment['HOME'] ?? Platform.environment['USERPROFILE']);
       if (home != null && home.isNotEmpty && await Directory(home).exists()) {
         return home;
       }

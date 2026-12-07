@@ -19,10 +19,12 @@ build_dir="$app_dir/build"
 output_dir="$source_app_dir/build/installers"
 version=""
 flutter_sdk=""
+update_repo="${GITHUB_REPOSITORY:-}"
 install_flutter_requested=false
 work_dir=""
 install_work_dir=""
 output_tmp=""
+sha_tmp=""
 
 usage() {
   cat <<'EOF'
@@ -33,6 +35,7 @@ Build 剑来 (graphite-orbit) for Linux x86_64 and package it as an amd64 DEB.
 Options:
   --version major.minor.patch  Override the version from pubspec.yaml
   --flutter-sdk PATH          Use or install a native Linux Flutter SDK at PATH
+  --update-repo OWNER/REPO    Override ORBIT_UPDATE_REPO for in-app updates
   --install-flutter           Install Flutter 3.50.1 stable if the SDK is missing
   -h, --help                  Show this help
 EOF
@@ -52,6 +55,9 @@ cleanup() {
   fi
   if [[ -n "$output_tmp" && -f "$output_tmp" ]]; then
     rm -f -- "$output_tmp"
+  fi
+  if [[ -n "$sha_tmp" && -f "$sha_tmp" ]]; then
+    rm -f -- "$sha_tmp"
   fi
 }
 trap cleanup EXIT
@@ -106,6 +112,11 @@ while (($# > 0)); do
     --flutter-sdk)
       (($# >= 2)) || die "--flutter-sdk requires a path"
       flutter_sdk="$2"
+      shift 2
+      ;;
+    --update-repo)
+      (($# >= 2)) || die "--update-repo requires a value (owner/repo)"
+      update_repo="$2"
       shift 2
       ;;
     --install-flutter)
@@ -208,6 +219,7 @@ for tool in cargo cmake ninja clang clang++ pkg-config dpkg-deb dpkg-shlibdeps s
   require_command "$tool"
 done
 pkg-config --exists gtk+-3.0 || die "GTK3 development files are required (libgtk-3-dev)"
+pkg-config --exists openssl || die "OpenSSL development files are required (libssl-dev)"
 if ! pkg-config --exists ayatana-appindicator3-0.1 && ! pkg-config --exists appindicator3-0.1; then
   die "Ayatana AppIndicator development files are required (libayatana-appindicator3-dev)"
 fi
@@ -260,10 +272,17 @@ if [[ "$rust_dir" != "$source_rust_dir" ]]; then
 fi
 
 printf '[2/4] Building Flutter Linux Release\n'
+flutter_args=(
+  build linux --release
+  --build-name "$version"
+  "--dart-define=ORBIT_APP_VERSION=$version"
+)
+if [[ -n "$update_repo" ]]; then
+  flutter_args+=("--dart-define=ORBIT_UPDATE_REPO=$update_repo")
+fi
 (
   cd -- "$app_dir"
-  CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-Wno-error=deprecated-declarations" \
-    "$flutter" build linux --release --build-name "$version"
+  ORBIT_LINUX_FFI_SO="$rust_so" "$flutter" "${flutter_args[@]}"
 )
 bundle_dir="$build_dir/linux/x64/release/bundle"
 assert_file "$bundle_dir/graphite_orbit"
@@ -334,6 +353,7 @@ Architecture: $DEB_ARCH
 Maintainer: 剑来
 Installed-Size: $installed_size
 Depends: $dependencies
+Recommends: xdg-utils
 Description: 剑来 SSH and SFTP terminal
  剑来 is a lightweight desktop SSH and SFTP terminal workbench.
 EOF
@@ -379,5 +399,13 @@ output_tmp="$(mktemp "$output_dir/.deb-copy-XXXXXXXX")"
 cp -- "$stage_deb" "$output_tmp"
 mv -f -- "$output_tmp" "$output_dir/$deb_name"
 output_tmp=""
+deb_sha256="$(sha256sum "$output_dir/$deb_name")"
+deb_sha256="${deb_sha256%% *}"
+sha_tmp="$(mktemp "$output_dir/.deb-sha-XXXXXXXX")"
+printf '%s  %s\n' "$deb_sha256" "$deb_name" > "$sha_tmp"
+mv -f -- "$sha_tmp" "$output_dir/$deb_name.sha256"
+sha_tmp=""
 printf 'DEB: %s\n' "$output_dir/$deb_name"
+printf 'DEB SHA-256: %s\n' "$deb_sha256"
+printf 'Checksum file: %s\n' "$output_dir/$deb_name.sha256"
 printf 'Verified Rust library SHA-256: %s\n' "$rust_hash"

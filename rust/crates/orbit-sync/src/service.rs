@@ -2412,7 +2412,9 @@ fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(read_unix_hostname)
         .unwrap_or_else(|| {
             if cfg!(target_os = "android") {
                 "Orbit Android".to_string()
@@ -2420,6 +2422,21 @@ fn default_device_name() -> String {
                 "Orbit Desktop".to_string()
             }
         })
+}
+
+fn read_unix_hostname() -> Option<String> {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn desktop_platform_name() -> &'static str {

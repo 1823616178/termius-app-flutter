@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
@@ -55,7 +57,9 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
               ? '主机认证方式选择 OpenSSH Agent 即可自动免密登录'
               : isMobilePlatform
                   ? '移动端建议使用加密保存密码或云同步保管库'
-                  : 'Windows 可启动 ssh-agent 服务并执行 ssh-add 添加私钥',
+                  : Platform.isWindows
+                      ? 'Windows 可启动 ssh-agent 服务并执行 ssh-add 添加私钥'
+                      : '可执行 eval "\$(ssh-agent -s)" && ssh-add 添加私钥',
           ok: ctrl.agentAvailable,
         );
         final vaultCard = _StatusBadgeCard(
@@ -63,7 +67,9 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
           title: ctrl.encryptionAvailable
               ? '凭据加密就绪 (${ctrl.encryptionBackend})'
               : '凭据加密不可用',
-          subtitle: '密码仅以系统原生加密密文落盘，绝不明文保存',
+          subtitle: !ctrl.encryptionAvailable && Platform.isLinux
+              ? '未检测到已解锁的系统密钥环（GNOME Keyring / KWallet），暂不支持加密保存密码'
+              : '密码仅以系统原生加密密文落盘，绝不明文保存',
           ok: ctrl.encryptionAvailable,
         );
 

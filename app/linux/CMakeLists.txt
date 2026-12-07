@@ -74,6 +74,12 @@ set_target_properties(${BINARY_NAME}
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# libayatana-appindicator3 >= 0.5.94 marks app_indicator_new deprecated, which
+# breaks default `flutter build linux` / `flutter run -d linux` under -Werror.
+if(TARGET tray_manager_plugin)
+  target_compile_options(tray_manager_plugin PRIVATE -Wno-error=deprecated-declarations)
+endif()
+
 
 # === Installation ===
 # By default, "installing" just makes a relocatable bundle in the build
@@ -105,6 +111,56 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endforeach(bundled_library)
+
+# Bundle Rust core FFI shared library (liborbit_ffi.so) next to the executable when built.
+set(ORBIT_RUST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../rust")
+set(ORBIT_FFI_SO "")
+if(DEFINED ENV{ORBIT_LINUX_FFI_SO} AND NOT "$ENV{ORBIT_LINUX_FFI_SO}" STREQUAL "")
+  set(ORBIT_FFI_SO "$ENV{ORBIT_LINUX_FFI_SO}")
+  if(NOT EXISTS "${ORBIT_FFI_SO}")
+    message(FATAL_ERROR "Rust shared library requested by packaging script was not found: ${ORBIT_FFI_SO}")
+  endif()
+else()
+  if(CMAKE_BUILD_TYPE MATCHES "Debug")
+    set(ORBIT_FFI_CANDIDATES
+      "${ORBIT_RUST_DIR}/target/debug/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/x86_64-unknown-linux-gnu/debug/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/aarch64-unknown-linux-gnu/debug/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/release/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/x86_64-unknown-linux-gnu/release/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/aarch64-unknown-linux-gnu/release/liborbit_ffi.so"
+    )
+  else()
+    set(ORBIT_FFI_CANDIDATES
+      "${ORBIT_RUST_DIR}/target/release/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/x86_64-unknown-linux-gnu/release/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/aarch64-unknown-linux-gnu/release/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/debug/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/x86_64-unknown-linux-gnu/debug/liborbit_ffi.so"
+      "${ORBIT_RUST_DIR}/target/aarch64-unknown-linux-gnu/debug/liborbit_ffi.so"
+    )
+  endif()
+  foreach(_candidate ${ORBIT_FFI_CANDIDATES})
+    if(EXISTS "${_candidate}")
+      set(ORBIT_FFI_SO "${_candidate}")
+      break()
+    endif()
+  endforeach()
+endif()
+if(ORBIT_FFI_SO)
+  install(FILES "${ORBIT_FFI_SO}"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()
+
+# Bundle PNG icon next to the executable so GTK window icon and tray_manager work from any cwd.
+set(ORBIT_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/../macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png")
+if(EXISTS "${ORBIT_APP_ICON}")
+  install(FILES "${ORBIT_APP_ICON}"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    RENAME "app_icon.png"
+    COMPONENT Runtime)
+endif()
 
 # Copy the native assets provided by the build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")

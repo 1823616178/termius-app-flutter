@@ -21,7 +21,9 @@ mod tests {
         format_unix_permissions, join_remote_posix_path, normalize_remote_posix_path,
         parent_remote_posix_path, sanitize_download_filename, validate_host_input,
     };
-    use crate::vault::{SecretVault, SystemVault, TestVault};
+    #[cfg(windows)]
+    use crate::vault::{SecretVault, SystemVault};
+    use crate::vault::TestVault;
 
     fn sample_host() -> HostInput {
         HostInput {
@@ -97,6 +99,22 @@ mod tests {
         let cipher = vault.encrypt("OrbitDPAPI!2026").unwrap();
         assert_ne!(cipher, b"OrbitDPAPI!2026");
         assert_eq!(vault.decrypt(&cipher).unwrap(), "OrbitDPAPI!2026");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_db_sets_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("orbit-flutter");
+        let db_path = data_dir.join("orbit.sqlite");
+        let _db = OrbitDb::open(&db_path, Arc::new(TestVault)).unwrap();
+
+        let dir_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
     }
 
     #[test]

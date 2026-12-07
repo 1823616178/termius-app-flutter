@@ -151,6 +151,7 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
   final List<String> _forwardStack = [];
   List<LocalFsEntry> _entries = [];
   final _windowsDrives = windowsDriveRoots();
+  final _posixRoots = posixQuickJumpRoots();
   Completer<void>? _queuedRefresh;
   bool _loading = true;
   bool _showLoadingIndicator = true;
@@ -528,6 +529,57 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                                   const SizedBox(width: 4),
                                   Text(
                                     _currentPath.length >= 3 ? _currentPath.substring(0, 3) : '盘符',
+                                    style: TextStyle(
+                                      color: c.textSecondary,
+                                      fontSize: 11,
+                                      fontFamily: 'JetBrains Mono',
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        else if (_posixRoots.isNotEmpty)
+                          PopupMenuButton<String>(
+                            key: const ValueKey('local-posix-roots-btn'),
+                            popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
+                            tooltip: '快速跳转目录',
+                            onSelected: (root) => refresh(path: root),
+                            constraints: const BoxConstraints(minWidth: 168, maxWidth: 240),
+                            itemBuilder: (_) => [
+                              const OrbitPopupMenuHeader('常用目录'),
+                              for (final r in _posixRoots)
+                                OrbitPopupMenuItem(
+                                  value: r.path,
+                                  icon: r.path == '/' ? LucideIcons.hardDrive : LucideIcons.folder,
+                                  label: r.label,
+                                  mono: true,
+                                  selected: _currentPath == r.path,
+                                ),
+                            ],
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: c.appBg,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(color: c.borderControl),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(LucideIcons.hardDrive, size: 11.5, color: c.accentPrimary),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    () {
+                                      final home = Platform.environment['HOME'];
+                                      if (home != null &&
+                                          home.isNotEmpty &&
+                                          (_currentPath == home ||
+                                              _currentPath.startsWith('$home/'))) {
+                                        return '~';
+                                      }
+                                      return '/';
+                                    }(),
                                     style: TextStyle(
                                       color: c.textSecondary,
                                       fontSize: 11,

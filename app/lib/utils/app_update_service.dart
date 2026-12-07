@@ -314,12 +314,28 @@ AppReleaseAsset? selectPlatformReleaseAsset(
   }
 
   if (os == 'linux') {
-    return assets
-            .where((a) => a.name.toLowerCase().endsWith('.deb'))
-            .firstOrNull ??
-        assets
-            .where((a) => a.name.toLowerCase().endsWith('.appimage'))
-            .firstOrNull;
+    final isArm64 = Platform.version.toLowerCase().contains('arm64') ||
+        Platform.version.toLowerCase().contains('aarch64');
+    bool matchesArch(AppReleaseAsset a) {
+      final lower = a.name.toLowerCase();
+      return isArm64
+          ? (lower.contains('arm64') || lower.contains('aarch64'))
+          : (lower.contains('amd64') || lower.contains('x86_64') || lower.contains('x64'));
+    }
+
+    final debs = assets
+        .where((a) => a.name.toLowerCase().endsWith('.deb'))
+        .toList(growable: false);
+    if (debs.isNotEmpty) {
+      return debs.where(matchesArch).firstOrNull ?? debs.first;
+    }
+    final appImages = assets
+        .where((a) => a.name.toLowerCase().endsWith('.appimage'))
+        .toList(growable: false);
+    if (appImages.isNotEmpty) {
+      return appImages.where(matchesArch).firstOrNull ?? appImages.first;
+    }
+    return null;
   }
 
   if (os == 'android') {
@@ -612,13 +628,22 @@ class AppUpdateService {
         try {
           final decoded = jsonDecode(text);
           if (decoded is Map<String, dynamic>) {
-            final win = decoded['windowsX64'];
-            if (win is Map<String, dynamic>) {
-              final sha = (win['sha256'] as String? ?? '').trim().toLowerCase();
-              final name = (win['fileName'] as String? ?? '').trim().toLowerCase();
-              if (sha.length == 64 &&
-                  (name.isEmpty || name == asset.name.toLowerCase())) {
-                return sha;
+            final manifestKeys = switch (operatingSystem.toLowerCase()) {
+              'windows' => const ['windowsX64'],
+              'linux' => const ['linuxAmd64', 'linuxArm64', 'linux'],
+              'macos' => const ['macosArm64', 'macosX64', 'macos'],
+              'android' => const ['androidArm64', 'android'],
+              _ => const <String>[],
+            };
+            for (final key in manifestKeys) {
+              final entry = decoded[key];
+              if (entry is Map<String, dynamic>) {
+                final sha = (entry['sha256'] as String? ?? '').trim().toLowerCase();
+                final name = (entry['fileName'] as String? ?? '').trim().toLowerCase();
+                if (sha.length == 64 &&
+                    (name.isEmpty || name == asset.name.toLowerCase())) {
+                  return sha;
+                }
               }
             }
           }
@@ -771,6 +796,15 @@ class AppUpdateService {
         await Process.start(
           'msiexec.exe',
           ['/i', trimmed],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isLinux && trimmed.toLowerCase().endsWith('.appimage')) {
+        await Process.run('chmod', ['+x', trimmed]);
+        await Process.start(
+          trimmed,
+          const [],
           mode: ProcessStartMode.detached,
         );
         return true;
