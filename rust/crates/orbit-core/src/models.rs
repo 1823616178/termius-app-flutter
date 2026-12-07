@@ -185,6 +185,16 @@ pub struct AppPreferences {
     pub confirm_multiline_paste: bool,
     #[serde(default = "default_true")]
     pub terminal_link_sniffing: bool,
+    #[serde(default = "default_keepalive")]
+    pub ssh_keepalive_interval: u32,
+    #[serde(default)]
+    pub ssh_keepalive_override_host: bool,
+    #[serde(default = "default_ssh_keepalive_max_count")]
+    pub ssh_keepalive_max_count: u8,
+    #[serde(default)]
+    pub ssh_keepalive_max_duration_minutes: u32,
+    #[serde(default)]
+    pub ssh_keepalive_anti_idle_nul: bool,
     #[serde(default)]
     pub sftp_show_hidden: bool,
     #[serde(default)]
@@ -250,6 +260,10 @@ pub fn default_sftp_concurrency() -> u8 {
     4
 }
 
+pub fn default_ssh_keepalive_max_count() -> u8 {
+    3
+}
+
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
@@ -266,6 +280,11 @@ impl Default for AppPreferences {
             copy_on_select: false,
             confirm_multiline_paste: false,
             terminal_link_sniffing: true,
+            ssh_keepalive_interval: default_keepalive(),
+            ssh_keepalive_override_host: false,
+            ssh_keepalive_max_count: default_ssh_keepalive_max_count(),
+            ssh_keepalive_max_duration_minutes: 0,
+            ssh_keepalive_anti_idle_nul: false,
             sftp_show_hidden: false,
             sftp_speed_limit_bps: 0,
             sftp_concurrency: default_sftp_concurrency(),

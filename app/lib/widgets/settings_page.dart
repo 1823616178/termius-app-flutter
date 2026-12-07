@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
@@ -202,6 +203,8 @@ class SettingsPage extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 16),
+                  _buildSshKeepaliveSection(context),
+                  const SizedBox(height: 16),
                   _SectionCard(
                     title: s.t('settings.sftp'),
                     children: [
@@ -353,6 +356,190 @@ class SettingsPage extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+
+  static String _formatKeepaliveSecondsSummary(int secs, bool isEn) {
+    if (secs <= 0) return isEn ? 'Off' : '已关闭';
+    if (secs < 60) return isEn ? 'Every ${secs}s' : '每 $secs 秒';
+    final mins = secs ~/ 60;
+    final rem = secs % 60;
+    if (rem == 0) return isEn ? 'Every ${mins}m' : '每 $mins 分钟（${secs}s）';
+    return isEn ? 'Every ${mins}m ${rem}s' : '每 $mins 分 $rem 秒';
+  }
+
+  static String _formatKeepaliveMinutesSummary(int mins, bool isEn) {
+    if (mins <= 0) return isEn ? 'Unlimited' : '持续保活（不限时）';
+    if (mins < 60) return isEn ? 'Stop after ${mins}m idle' : '空闲 $mins 分钟后停止';
+    final hours = mins ~/ 60;
+    final rem = mins % 60;
+    if (rem == 0) {
+      if (hours % 24 == 0) {
+        final days = hours ~/ 24;
+        return isEn ? 'Stop after ${days}d idle' : '空闲 $days 天后停止';
+      }
+      return isEn ? 'Stop after ${hours}h idle' : '空闲 $hours 小时后停止';
+    }
+    return isEn ? 'Stop after ${hours}h ${rem}m idle' : '空闲 $hours 小时 $rem 分钟后停止';
+  }
+
+  Widget _buildSshKeepaliveSection(BuildContext context) {
+    final c = context.orbit;
+    final p = controller.preferences;
+    final s = controller.strings;
+    final isEn = p.locale == 'en-US';
+    final maxCountChoices = const [0, 1, 3, 5, 10, 20];
+    final currentMaxCount = maxCountChoices.contains(p.sshKeepaliveMaxCount)
+        ? p.sshKeepaliveMaxCount
+        : 3;
+
+    final intervalLabel = _formatKeepaliveSecondsSummary(p.sshKeepaliveInterval, isEn);
+    final retryLabel = p.sshKeepaliveMaxCount == 0
+        ? (isEn ? 'Never auto-disconnect' : '仅发心跳不断开')
+        : (isEn ? '${p.sshKeepaliveMaxCount} missed -> disconnect' : '连续 ${p.sshKeepaliveMaxCount} 次无响应断开');
+    final durationLabel = _formatKeepaliveMinutesSummary(p.sshKeepaliveMaxDurationMinutes, isEn);
+    final scopeLabel = p.sshKeepaliveOverrideHost
+        ? (isEn ? 'Overrides all hosts' : '已统一覆盖全部主机')
+        : (isEn ? 'Default for new & quick connect' : '作用于新建主机与快速连接');
+    final activeSsh = controller.activeSshSessionCount;
+    final summaryText = [
+      intervalLabel,
+      if (p.sshKeepaliveInterval > 0 || !p.sshKeepaliveOverrideHost) ...[
+        retryLabel,
+        durationLabel,
+        if (p.sshKeepaliveAntiIdleNul) (isEn ? 'Anti-TMOUT NUL on' : '防 TMOUT 已开启'),
+      ],
+      scopeLabel,
+      if (activeSsh > 0)
+        (isEn ? 'Live on $activeSsh SSH session(s)' : '已实时同步 $activeSsh 个活动 SSH 会话'),
+    ].join(' · ');
+
+    return _SectionCard(
+      key: const ValueKey('settings-ssh-keepalive-section'),
+      title: s.t('settings.sshKeepalive'),
+      children: [
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.only(bottom: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: p.sshKeepaliveInterval > 0 ? c.accentPrimarySoft : c.surface2,
+            borderRadius: BorderRadius.circular(5),
+            border: Border.all(
+              color: p.sshKeepaliveInterval > 0 ? c.accentPrimaryRing : c.borderSubtle,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                LucideIcons.activity,
+                size: 13.5,
+                color: p.sshKeepaliveInterval > 0 ? c.accentPrimary : c.textMuted,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  summaryText,
+                  key: const ValueKey('ssh-keepalive-summary'),
+                  style: TextStyle(
+                    color: p.sshKeepaliveInterval > 0 ? c.textPrimary : c.textSecondary,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        _KeepaliveNumberSetting(
+          fieldKey: const ValueKey('ssh-keepalive-interval-input'),
+          label: s.t('settings.sshKeepaliveInterval'),
+          description: s.t('settings.sshKeepaliveIntervalHint'),
+          value: p.sshKeepaliveInterval,
+          max: 3600,
+          unit: isEn ? 'sec' : '秒',
+          presets: [
+            (value: 0, label: isEn ? 'Off' : '关闭'),
+            const (value: 15, label: '15s'),
+            const (value: 30, label: '30s'),
+            const (value: 60, label: '60s'),
+            const (value: 120, label: '120s'),
+            const (value: 300, label: '300s'),
+          ],
+          onCommit: (next) => controller.updatePreferences(
+            controller.preferences.copyWith(sshKeepaliveInterval: next),
+          ),
+        ),
+        _RowSetting(
+          label: s.t('settings.sshKeepaliveOverrideHost'),
+          description: s.t('settings.sshKeepaliveOverrideHostHint'),
+          trailing: Switch(
+            key: const ValueKey('ssh-keepalive-override-switch'),
+            value: p.sshKeepaliveOverrideHost,
+            onChanged: (v) => controller.updatePreferences(
+              controller.preferences.copyWith(sshKeepaliveOverrideHost: v),
+            ),
+          ),
+        ),
+        _RowSetting(
+          label: s.t('settings.sshKeepaliveMaxCount'),
+          description: s.t('settings.sshKeepaliveMaxCountHint'),
+          trailing: OrbitDropdown<int>(
+            key: const ValueKey('ssh-keepalive-max-count-dropdown'),
+            value: currentMaxCount,
+            items: [
+              DropdownMenuItem(
+                value: 0,
+                child: Text(isEn ? '0 (probe only)' : '0 次（仅发心跳不断开）'),
+              ),
+              DropdownMenuItem(value: 1, child: Text(isEn ? '1 miss' : '1 次')),
+              DropdownMenuItem(
+                value: 3,
+                child: Text(isEn ? '3 misses (default)' : '3 次（推荐）'),
+              ),
+              DropdownMenuItem(value: 5, child: Text(isEn ? '5 misses' : '5 次')),
+              DropdownMenuItem(value: 10, child: Text(isEn ? '10 misses' : '10 次')),
+              DropdownMenuItem(value: 20, child: Text(isEn ? '20 misses' : '20 次')),
+            ],
+            onChanged: (v) {
+              if (v != null) {
+                controller.updatePreferences(
+                  controller.preferences.copyWith(sshKeepaliveMaxCount: v),
+                );
+              }
+            },
+          ),
+        ),
+        _KeepaliveNumberSetting(
+          fieldKey: const ValueKey('ssh-keepalive-duration-input'),
+          label: s.t('settings.sshKeepaliveMaxDuration'),
+          description: s.t('settings.sshKeepaliveMaxDurationHint'),
+          value: p.sshKeepaliveMaxDurationMinutes,
+          max: 10080,
+          unit: isEn ? 'min' : '分钟',
+          presets: [
+            (value: 0, label: isEn ? 'Unlimited' : '不限时'),
+            (value: 30, label: isEn ? '30m' : '30 分钟'),
+            (value: 60, label: isEn ? '1h' : '1 小时'),
+            (value: 120, label: isEn ? '2h' : '2 小时'),
+            (value: 480, label: isEn ? '8h' : '8 小时'),
+            (value: 1440, label: isEn ? '24h' : '24 小时'),
+          ],
+          onCommit: (next) => controller.updatePreferences(
+            controller.preferences.copyWith(sshKeepaliveMaxDurationMinutes: next),
+          ),
+        ),
+        _RowSetting(
+          label: s.t('settings.sshKeepaliveAntiIdleNul'),
+          description: s.t('settings.sshKeepaliveAntiIdleNulHint'),
+          trailing: Switch(
+            key: const ValueKey('ssh-keepalive-anti-idle-switch'),
+            value: p.sshKeepaliveAntiIdleNul,
+            onChanged: (v) => controller.updatePreferences(
+              controller.preferences.copyWith(sshKeepaliveAntiIdleNul: v),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1136,8 +1323,218 @@ class _TypographySliderState extends State<_TypographySlider> {
   }
 }
 
+class _KeepaliveNumberSetting extends StatefulWidget {
+  const _KeepaliveNumberSetting({
+    required this.fieldKey,
+    required this.label,
+    required this.description,
+    required this.value,
+    required this.max,
+    required this.unit,
+    required this.presets,
+    required this.onCommit,
+  });
+
+  final Key fieldKey;
+  final String label;
+  final String description;
+  final int value;
+  final int max;
+  final String unit;
+  final List<({int value, String label})> presets;
+  final ValueChanged<int> onCommit;
+
+  @override
+  State<_KeepaliveNumberSetting> createState() => _KeepaliveNumberSettingState();
+}
+
+class _KeepaliveNumberSettingState extends State<_KeepaliveNumberSetting> {
+  late final TextEditingController _ctrl =
+      TextEditingController(text: '${widget.value}');
+  late final FocusNode _focusNode = FocusNode()..addListener(_onFocusChange);
+
+  @override
+  void didUpdateWidget(covariant _KeepaliveNumberSetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && !_focusNode.hasFocus) {
+      final text = '${widget.value}';
+      if (_ctrl.text != text) {
+        _ctrl.text = text;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _focusNode
+      ..removeListener(_onFocusChange)
+      ..dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _onFocusChange() {
+    if (!_focusNode.hasFocus) {
+      _commitText(_ctrl.text);
+    }
+  }
+
+  void _commitText(String raw) {
+    final trimmed = raw.trim();
+    final parsed = trimmed.isEmpty ? 0 : int.tryParse(trimmed);
+    final next = (parsed ?? widget.value).clamp(0, widget.max);
+    final canonical = '$next';
+    if (_ctrl.text != canonical) {
+      _ctrl.value = TextEditingValue(
+        text: canonical,
+        selection: TextSelection.collapsed(offset: canonical.length),
+      );
+    }
+    if (next != widget.value) {
+      widget.onCommit(next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: c.borderSubtle)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.label,
+                      style: TextStyle(color: c.textSecondary, fontSize: 13),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      widget.description,
+                      style: TextStyle(color: c.textMuted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              SizedBox(
+                width: 124,
+                height: 32,
+                child: OrbitFocusRing(
+                  child: TextField(
+                    key: widget.fieldKey,
+                    controller: _ctrl,
+                    focusNode: _focusNode,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    textAlign: TextAlign.right,
+                    textAlignVertical: TextAlignVertical.center,
+                    style: TextStyle(
+                      color: c.textPrimary,
+                      fontSize: 12.5,
+                      fontFamily: 'JetBrains Mono',
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 6,
+                      ),
+                      suffixText: ' ${widget.unit}',
+                      suffixStyle: TextStyle(color: c.textMuted, fontSize: 11.5),
+                    ),
+                    onSubmitted: _commitText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final preset in widget.presets)
+                _KeepalivePresetChip(
+                  label: preset.label,
+                  selected: widget.value == preset.value,
+                  onTap: () {
+                    final canonical = '${preset.value}';
+                    _ctrl.value = TextEditingValue(
+                      text: canonical,
+                      selection: TextSelection.collapsed(offset: canonical.length),
+                    );
+                    if (preset.value != widget.value) {
+                      widget.onCommit(preset.value);
+                    }
+                  },
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _KeepalivePresetChip extends StatelessWidget {
+  const _KeepalivePresetChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitPressable(
+      onTap: onTap,
+      pressScale: 0.96,
+      builder: (context, hovered, _) => AnimatedContainer(
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        decoration: BoxDecoration(
+          color: selected
+              ? c.accentPrimarySoft
+              : (hovered ? c.surface2 : c.appBg),
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: selected
+                ? c.accentPrimaryRing
+                : (hovered ? c.borderControl : c.borderSubtle),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected
+                ? c.accentPrimaryHover
+                : (hovered ? c.textPrimary : c.textSecondary),
+            fontSize: 11.5,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            fontFamily: 'JetBrains Mono',
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SectionCard extends StatelessWidget {
-  const _SectionCard({required this.title, required this.children});
+  const _SectionCard({super.key, required this.title, required this.children});
 
   final String title;
   final List<Widget> children;

@@ -153,6 +153,11 @@ class AppPreferencesModel {
     this.copyOnSelect = false,
     this.confirmMultilinePaste = false,
     this.terminalLinkSniffing = true,
+    this.sshKeepaliveInterval = 30,
+    this.sshKeepaliveOverrideHost = false,
+    this.sshKeepaliveMaxCount = 3,
+    this.sshKeepaliveMaxDurationMinutes = 0,
+    this.sshKeepaliveAntiIdleNul = false,
     this.sftpShowHidden = false,
     this.sftpSpeedLimitBps = 0,
     this.sftpConcurrency = 4,
@@ -177,6 +182,11 @@ class AppPreferencesModel {
   final bool copyOnSelect;
   final bool confirmMultilinePaste;
   final bool terminalLinkSniffing;
+  final int sshKeepaliveInterval;
+  final bool sshKeepaliveOverrideHost;
+  final int sshKeepaliveMaxCount;
+  final int sshKeepaliveMaxDurationMinutes;
+  final bool sshKeepaliveAntiIdleNul;
   final bool sftpShowHidden;
   final int sftpSpeedLimitBps;
   final int sftpConcurrency;
@@ -216,6 +226,14 @@ class AppPreferencesModel {
       copyOnSelect: j?['copyOnSelect'] as bool? ?? false,
       confirmMultilinePaste: j?['confirmMultilinePaste'] as bool? ?? false,
       terminalLinkSniffing: j?['terminalLinkSniffing'] as bool? ?? true,
+      sshKeepaliveInterval:
+          ((j?['sshKeepaliveInterval'] as num?)?.toInt() ?? 30).clamp(0, 3600),
+      sshKeepaliveOverrideHost: j?['sshKeepaliveOverrideHost'] as bool? ?? false,
+      sshKeepaliveMaxCount:
+          ((j?['sshKeepaliveMaxCount'] as num?)?.toInt() ?? 3).clamp(0, 20),
+      sshKeepaliveMaxDurationMinutes:
+          ((j?['sshKeepaliveMaxDurationMinutes'] as num?)?.toInt() ?? 0).clamp(0, 10080),
+      sshKeepaliveAntiIdleNul: j?['sshKeepaliveAntiIdleNul'] as bool? ?? false,
       sftpShowHidden: j?['sftpShowHidden'] as bool? ?? false,
       sftpSpeedLimitBps: (j?['sftpSpeedLimitBps'] as num?)?.toInt() ?? 0,
       sftpConcurrency: ((j?['sftpConcurrency'] as num?)?.toInt() ?? 4).clamp(1, 16),
@@ -242,6 +260,11 @@ class AppPreferencesModel {
         'copyOnSelect': copyOnSelect,
         'confirmMultilinePaste': confirmMultilinePaste,
         'terminalLinkSniffing': terminalLinkSniffing,
+        'sshKeepaliveInterval': sshKeepaliveInterval,
+        'sshKeepaliveOverrideHost': sshKeepaliveOverrideHost,
+        'sshKeepaliveMaxCount': sshKeepaliveMaxCount,
+        'sshKeepaliveMaxDurationMinutes': sshKeepaliveMaxDurationMinutes,
+        'sshKeepaliveAntiIdleNul': sshKeepaliveAntiIdleNul,
         'sftpShowHidden': sftpShowHidden,
         'sftpSpeedLimitBps': sftpSpeedLimitBps,
         'sftpConcurrency': sftpConcurrency,
@@ -268,6 +291,11 @@ class AppPreferencesModel {
     TerminalCopyMode? terminalCopyMode,
     bool? confirmMultilinePaste,
     bool? terminalLinkSniffing,
+    int? sshKeepaliveInterval,
+    bool? sshKeepaliveOverrideHost,
+    int? sshKeepaliveMaxCount,
+    int? sshKeepaliveMaxDurationMinutes,
+    bool? sshKeepaliveAntiIdleNul,
     bool? sftpShowHidden,
     int? sftpSpeedLimitBps,
     int? sftpConcurrency,
@@ -294,6 +322,17 @@ class AppPreferencesModel {
             : (copyOnSelect ?? this.copyOnSelect),
         confirmMultilinePaste: confirmMultilinePaste ?? this.confirmMultilinePaste,
         terminalLinkSniffing: terminalLinkSniffing ?? this.terminalLinkSniffing,
+        sshKeepaliveInterval:
+            (sshKeepaliveInterval ?? this.sshKeepaliveInterval).clamp(0, 3600),
+        sshKeepaliveOverrideHost:
+            sshKeepaliveOverrideHost ?? this.sshKeepaliveOverrideHost,
+        sshKeepaliveMaxCount:
+            (sshKeepaliveMaxCount ?? this.sshKeepaliveMaxCount).clamp(0, 20),
+        sshKeepaliveMaxDurationMinutes:
+            (sshKeepaliveMaxDurationMinutes ?? this.sshKeepaliveMaxDurationMinutes)
+                .clamp(0, 10080),
+        sshKeepaliveAntiIdleNul:
+            sshKeepaliveAntiIdleNul ?? this.sshKeepaliveAntiIdleNul,
         sftpShowHidden: sftpShowHidden ?? this.sftpShowHidden,
         sftpSpeedLimitBps: sftpSpeedLimitBps ?? this.sftpSpeedLimitBps,
         sftpConcurrency: sftpConcurrency ?? this.sftpConcurrency,

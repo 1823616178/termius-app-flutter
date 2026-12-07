@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,10 +11,13 @@ use orbit_core::known_hosts::{
     format_host_for_known_hosts, lookup_openssh_known_host,
 };
 use orbit_core::models::{
-    AuthKind, CoreEvent, Host, HostTrustChallenge, SessionInfo, SessionState, SessionStateEvent,
-    MAX_INPUT_BYTES_PER_SEC,
+    AppPreferences, AuthKind, CoreEvent, Host, HostTrustChallenge, SessionInfo, SessionState,
+    SessionStateEvent, MAX_INPUT_BYTES_PER_SEC,
 };
-use orbit_core::validation::{normalize_ssh_host, resolve_keepalive_interval_ms};
+use orbit_core::validation::{
+    normalize_ssh_host, resolve_effective_keepalive_secs, MAX_KEEPALIVE_COUNT,
+    MAX_KEEPALIVE_DURATION_MINUTES, MAX_KEEPALIVE_SECS,
+};
 use orbit_vt::{ClipboardStoreCallback, HeadlessTerminal, PtyReplyCallback};
 use parking_lot::Mutex;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -22,7 +26,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelStream, SshId};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -268,19 +272,74 @@ impl client::Handler for OrbitSshHandler {
     }
 }
 
+/// Effective runtime SSH keepalive settings for a single connected session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SshKeepalivePolicy {
+    /// Heartbeat interval in milliseconds (`0` disables keepalive).
+    pub interval_ms: u64,
+    /// Consecutive unanswered pings before disconnecting (`0` = never auto-disconnect).
+    pub max_count: u8,
+    /// Maximum idle keepalive window in milliseconds (`0` = unlimited).
+    pub max_duration_ms: u64,
+    /// When true, sends a harmless NUL (`0x00`) byte to idle non-alt-screen shells
+    /// to prevent server-side shell `TMOUT` disconnects.
+    pub anti_idle_nul: bool,
+}
+
+impl Default for SshKeepalivePolicy {
+    fn default() -> Self {
+        Self {
+            interval_ms: 30_000,
+            max_count: 3,
+            max_duration_ms: 0,
+            anti_idle_nul: false,
+        }
+    }
+}
+
+impl SshKeepalivePolicy {
+    pub fn from_preferences(
+        host_keepalive_secs: u32,
+        is_saved_host: bool,
+        prefs: &AppPreferences,
+    ) -> Self {
+        let interval_secs =
+            resolve_effective_keepalive_secs(host_keepalive_secs, is_saved_host, prefs);
+        let duration_mins = prefs
+            .ssh_keepalive_max_duration_minutes
+            .min(MAX_KEEPALIVE_DURATION_MINUTES);
+        Self {
+            interval_ms: u64::from(interval_secs.min(MAX_KEEPALIVE_SECS)) * 1000,
+            max_count: prefs.ssh_keepalive_max_count.min(MAX_KEEPALIVE_COUNT),
+            max_duration_ms: u64::from(duration_mins) * 60_000,
+            anti_idle_nul: prefs.ssh_keepalive_anti_idle_nul,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ShellCmd {
     Input(Vec<u8>, Option<oneshot::Sender<()>>),
+    KeepaliveNul,
     Resize(u16, u16),
 }
 
 pub struct LiveSshSession {
     pub info: SessionInfo,
     pub vt: Option<Arc<HeadlessTerminal>>,
-    handle: Arc<AsyncMutex<client::Handle<OrbitSshHandler>>>,
+    handle: Arc<client::Handle<OrbitSshHandler>>,
     cmd_tx: Option<mpsc::Sender<ShellCmd>>,
     cancel: CancellationToken,
-    frame_interval_ns: Arc<std::sync::atomic::AtomicU64>,
+    frame_interval_ns: Arc<AtomicU64>,
+    host_keepalive_secs: AtomicU32,
+    keepalive_tx: watch::Sender<SshKeepalivePolicy>,
+    session_epoch: Instant,
+    last_user_activity_ms: Arc<AtomicU64>,
+    activity_notify: Arc<Notify>,
+}
+
+fn elapsed_ms_since(epoch: Instant) -> u64 {
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn frame_interval_ns(fps: u16) -> u64 {
@@ -288,10 +347,17 @@ fn frame_interval_ns(fps: u16) -> u64 {
 }
 
 impl LiveSshSession {
+    fn record_user_activity(&self) {
+        self.last_user_activity_ms
+            .store(elapsed_ms_since(self.session_epoch), Ordering::Release);
+        self.activity_notify.notify_one();
+    }
+
     pub async fn send_input(&self, data: Vec<u8>) -> Result<(), SshError> {
         let Some(tx) = &self.cmd_tx else {
             return Err(SshError::Channel("该会话不包含交互式终端".into()));
         };
+        self.record_user_activity();
         let (done, written) = oneshot::channel();
         tx.send(ShellCmd::Input(data, Some(done)))
             .await
@@ -308,6 +374,7 @@ impl LiveSshSession {
             }
         }
         if let Some(tx) = &self.cmd_tx {
+            self.record_user_activity();
             tx.send(ShellCmd::Resize(clamped_cols, clamped_rows))
                 .await
                 .map_err(|_| SshError::Channel("终端写入通道已关闭".into()))?;
@@ -317,8 +384,35 @@ impl LiveSshSession {
 
     pub fn set_frame_rate(&self, fps: u16) {
         let interval = frame_interval_ns(fps);
-        self.frame_interval_ns
-            .store(interval, std::sync::atomic::Ordering::Relaxed);
+        self.frame_interval_ns.store(interval, Ordering::Relaxed);
+    }
+
+    pub fn set_keepalive_policy(&self, policy: SshKeepalivePolicy) {
+        let changed = self.keepalive_tx.send_if_modified(|current| {
+            if *current == policy {
+                false
+            } else {
+                *current = policy;
+                true
+            }
+        });
+        if changed {
+            // Reset idle keepalive window so newly applied duration/interval starts cleanly.
+            self.record_user_activity();
+        }
+    }
+
+    pub fn apply_keepalive_preferences(&self, prefs: &AppPreferences) {
+        let is_saved_host = self.info.host_id.is_some();
+        let host_secs = self.host_keepalive_secs.load(Ordering::Relaxed);
+        let next = SshKeepalivePolicy::from_preferences(host_secs, is_saved_host, prefs);
+        self.set_keepalive_policy(next);
+    }
+
+    pub fn update_host_keepalive(&self, host_keepalive_secs: u32, prefs: &AppPreferences) {
+        self.host_keepalive_secs
+            .store(host_keepalive_secs.min(MAX_KEEPALIVE_SECS), Ordering::Relaxed);
+        self.apply_keepalive_preferences(prefs);
     }
 
     /// Opens a multiplexed SFTP subsystem stream over this existing SSH connection.
@@ -330,9 +424,9 @@ impl LiveSshSession {
         &self,
         cancel: &CancellationToken,
     ) -> Result<ChannelStream<client::Msg>, SshError> {
+        self.record_user_activity();
         let open_channel_fut = async {
-            let guard = self.handle.lock().await;
-            guard
+            self.handle
                 .channel_open_session()
                 .await
                 .map_err(|e| SshError::Channel(format!("无法打开 SFTP 通道: {e}")))
@@ -380,13 +474,224 @@ impl LiveSshSession {
     pub async fn close(&self) {
         self.cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            let guard = self.handle.lock().await;
-            let _ = guard
+            let _ = self
+                .handle
                 .disconnect(russh::Disconnect::ByApplication, "closed", "en")
                 .await;
         })
         .await;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PingOutcome {
+    Ack,
+    Closed,
+    Timeout,
+    PolicyChanged,
+    Cancelled,
+}
+
+async fn run_keepalive_loop<F, Fut, G, H>(
+    mut policy_rx: watch::Receiver<SshKeepalivePolicy>,
+    cancel: CancellationToken,
+    session_epoch: Instant,
+    last_user_activity_ms: Arc<AtomicU64>,
+    last_server_rx_ms: Arc<AtomicU64>,
+    activity_notify: Arc<Notify>,
+    mut send_ping: F,
+    mut send_anti_idle_nul: G,
+    mut on_timeout_disconnect: H,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ()>>,
+    G: FnMut(),
+    H: FnMut(u32, u64),
+{
+    let mut missed_pings: u32 = 0;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let policy = *policy_rx.borrow_and_update();
+        if policy.interval_ms == 0 {
+            missed_pings = 0;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                changed = policy_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let now_ms = elapsed_ms_since(session_epoch);
+        let idle_ms = now_ms.saturating_sub(last_user_activity_ms.load(Ordering::Acquire));
+        if policy.max_duration_ms > 0 && idle_ms >= policy.max_duration_ms {
+            missed_pings = 0;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                changed = policy_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = activity_notify.notified() => continue,
+            }
+        }
+
+        let interval = Duration::from_millis(policy.interval_ms);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            changed = policy_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                missed_pings = 0;
+                continue;
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+
+        let tick_ms = elapsed_ms_since(session_epoch);
+        let tick_idle_ms = tick_ms.saturating_sub(last_user_activity_ms.load(Ordering::Acquire));
+        if policy.max_duration_ms > 0 && tick_idle_ms >= policy.max_duration_ms {
+            missed_pings = 0;
+            continue;
+        }
+
+        if policy.anti_idle_nul && tick_idle_ms >= policy.interval_ms {
+            send_anti_idle_nul();
+        }
+
+        let ping_start_ms = elapsed_ms_since(session_epoch);
+        let ping_fut = send_ping();
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => PingOutcome::Cancelled,
+            changed = policy_rx.changed() => {
+                if changed.is_err() {
+                    PingOutcome::Cancelled
+                } else {
+                    PingOutcome::PolicyChanged
+                }
+            }
+            res = ping_fut => match res {
+                Ok(()) => PingOutcome::Ack,
+                Err(()) => PingOutcome::Closed,
+            },
+            _ = tokio::time::sleep(interval) => PingOutcome::Timeout,
+        };
+
+        match outcome {
+            PingOutcome::Cancelled | PingOutcome::Closed => break,
+            PingOutcome::PolicyChanged => {
+                missed_pings = 0;
+                continue;
+            }
+            PingOutcome::Ack => {
+                missed_pings = 0;
+                last_server_rx_ms.store(elapsed_ms_since(session_epoch), Ordering::Release);
+            }
+            PingOutcome::Timeout => {
+                if last_server_rx_ms.load(Ordering::Acquire) > ping_start_ms {
+                    missed_pings = 0;
+                    continue;
+                }
+                if policy.max_count == 0 {
+                    continue;
+                }
+                missed_pings = missed_pings.saturating_add(1);
+                if missed_pings >= u32::from(policy.max_count) {
+                    on_timeout_disconnect(missed_pings, policy.interval_ms);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ssh_keepalive_task(
+    session_id: String,
+    handle: Arc<client::Handle<OrbitSshHandler>>,
+    vt: Option<Arc<HeadlessTerminal>>,
+    cmd_tx: Option<mpsc::Sender<ShellCmd>>,
+    policy_rx: watch::Receiver<SshKeepalivePolicy>,
+    cancel: CancellationToken,
+    session_epoch: Instant,
+    last_user_activity_ms: Arc<AtomicU64>,
+    last_server_rx_ms: Arc<AtomicU64>,
+    activity_notify: Arc<Notify>,
+    events: EventSink,
+    diagnostics: Arc<DiagnosticLog>,
+) {
+    tokio::spawn(async move {
+        let ping_handle = Arc::clone(&handle);
+        let disconnect_handle = Arc::clone(&handle);
+        let disconnect_cancel = cancel.clone();
+        run_keepalive_loop(
+            policy_rx,
+            cancel,
+            session_epoch,
+            last_user_activity_ms,
+            last_server_rx_ms,
+            activity_notify,
+            move || {
+                let h = Arc::clone(&ping_handle);
+                async move {
+                    if h.is_closed() {
+                        return Err(());
+                    }
+                    h.send_ping().await.map_err(|_| ())?;
+                    if h.is_closed() {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            move || {
+                if let (Some(tx), Some(term)) = (&cmd_tx, &vt) {
+                    if !term.is_alternate_screen() {
+                        let _ = tx.try_send(ShellCmd::KeepaliveNul);
+                    }
+                }
+            },
+            move |missed, interval_ms| {
+                let secs = (interval_ms / 1000).max(1);
+                let msg = format!(
+                    "SSH 保活超时：连续 {missed} 次心跳无响应（间隔 {secs} 秒）"
+                );
+                diagnostics.write("ssh-keepalive", &format!("[{session_id}] {msg}"));
+                disconnect_cancel.cancel();
+                emit_state(
+                    &events,
+                    &session_id,
+                    SessionState::Error,
+                    Some(msg),
+                    None,
+                    Some("keepalive-timeout".into()),
+                );
+                let h = Arc::clone(&disconnect_handle);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        h.disconnect(russh::Disconnect::ConnectionLost, "keepalive timeout", "en"),
+                    )
+                    .await;
+                });
+            },
+        )
+        .await;
+    });
 }
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(15);
@@ -563,6 +868,12 @@ pub async fn probe_ssh_node(
     let latency_ms = started.elapsed().as_millis() as u64;
     match auth_res {
         Ok(Ok(())) => {
+            let (keepalive_tx, _keepalive_rx) = watch::channel(SshKeepalivePolicy {
+                interval_ms: 0,
+                max_count: 0,
+                max_duration_ms: 0,
+                anti_idle_nul: false,
+            });
             let session = Arc::new(LiveSshSession {
                 info: SessionInfo {
                     id: format!("probe-{}", Uuid::new_v4()),
@@ -574,12 +885,15 @@ pub async fn probe_ssh_node(
                     mode: "probe".into(),
                 },
                 vt: None,
-                handle: Arc::new(AsyncMutex::new(handle)),
+                handle: Arc::new(handle),
                 cmd_tx: None,
                 cancel: params.cancel,
-                frame_interval_ns: Arc::new(std::sync::atomic::AtomicU64::new(
-                    frame_interval_ns(60),
-                )),
+                frame_interval_ns: Arc::new(AtomicU64::new(frame_interval_ns(60))),
+                host_keepalive_secs: AtomicU32::new(0),
+                keepalive_tx,
+                session_epoch: Instant::now(),
+                last_user_activity_ms: Arc::new(AtomicU64::new(0)),
+                activity_notify: Arc::new(Notify::new()),
             });
             Ok(NodeProbeOutcome {
                 tcp_reachable: true,
@@ -655,6 +969,7 @@ pub struct ConnectParams {
     pub rows: u16,
     pub appearance: orbit_vt::themes::TerminalAppearance,
     pub frame_rate: u16,
+    pub keepalive: SshKeepalivePolicy,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -675,7 +990,8 @@ pub async fn connect_ssh_session(
     let address = normalize_ssh_host(&params.host.address);
     let port = params.host.port;
     let username = params.host.username.clone();
-    let keepalive_ms = resolve_keepalive_interval_ms(params.host.keepalive);
+    let host_keepalive_secs = params.host.keepalive.min(MAX_KEEPALIVE_SECS);
+    let initial_keepalive = params.keepalive;
 
     emit_state(
         &events,
@@ -686,17 +1002,15 @@ pub async fn connect_ssh_session(
         None,
     );
 
+    // Keepalive heartbeats are driven by `spawn_ssh_keepalive_task` so users can
+    // change interval, max retry count, idle expiry, and anti-idle NUL live.
     let mut config = client::Config {
         client_id: SshId::Standard(Cow::Borrowed("SSH-2.0-GraphiteOrbit_2.0")),
         nodelay: true,
         window_size: 8 * 1024 * 1024,
         maximum_packet_size: 65536,
-        keepalive_interval: if keepalive_ms > 0 {
-            Some(Duration::from_millis(keepalive_ms))
-        } else {
-            None
-        },
-        keepalive_max: 3,
+        keepalive_interval: None,
+        keepalive_max: 0,
         ..Default::default()
     };
     config.inactivity_timeout = None;
@@ -834,9 +1148,12 @@ pub async fn connect_ssh_session(
         mode: params.mode.clone(),
     };
 
-    let frame_interval_ns = Arc::new(std::sync::atomic::AtomicU64::new(
-        frame_interval_ns(params.frame_rate),
-    ));
+    let frame_interval_ns = Arc::new(AtomicU64::new(frame_interval_ns(params.frame_rate)));
+    let session_epoch = Instant::now();
+    let last_user_activity_ms = Arc::new(AtomicU64::new(0));
+    let last_server_rx_ms = Arc::new(AtomicU64::new(0));
+    let activity_notify = Arc::new(Notify::new());
+    let (keepalive_tx, keepalive_rx) = watch::channel(initial_keepalive);
 
     if params.mode == "sftp" {
         if cancel.is_cancelled() {
@@ -845,6 +1162,21 @@ pub async fn connect_ssh_session(
                 .await;
             return Err(SshError::Cancelled);
         }
+        let shared_handle = Arc::new(handle);
+        spawn_ssh_keepalive_task(
+            session_id.clone(),
+            Arc::clone(&shared_handle),
+            None,
+            None,
+            keepalive_rx,
+            cancel.clone(),
+            session_epoch,
+            Arc::clone(&last_user_activity_ms),
+            Arc::clone(&last_server_rx_ms),
+            Arc::clone(&activity_notify),
+            Arc::clone(&events),
+            Arc::clone(&diagnostics),
+        );
         emit_state(
             &events,
             &session_id,
@@ -856,10 +1188,15 @@ pub async fn connect_ssh_session(
         return Ok(Arc::new(LiveSshSession {
             info,
             vt: None,
-            handle: Arc::new(AsyncMutex::new(handle)),
+            handle: shared_handle,
             cmd_tx: None,
             cancel,
             frame_interval_ns,
+            host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
+            keepalive_tx,
+            session_epoch,
+            last_user_activity_ms,
+            activity_notify,
         }));
     }
 
@@ -982,6 +1319,16 @@ pub async fn connect_ssh_session(
                                 let _ = done.send(());
                             }
                         }
+                        ShellCmd::KeepaliveNul => {
+                            let nul = [0x00u8];
+                            let write = tokio::select! {
+                                _ = cancel_writer.cancelled() => return,
+                                write = write_half.data(&nul[..]) => write,
+                            };
+                            if write.is_err() {
+                                break;
+                            }
+                        }
                         ShellCmd::Resize(c, r) => {
                             tokio::select! {
                                 _ = cancel_writer.cancelled() => break,
@@ -1001,6 +1348,7 @@ pub async fn connect_ssh_session(
     let events_reader = Arc::clone(&events);
     let sid_reader = session_id.clone();
     let frame_interval_reader = Arc::clone(&frame_interval_ns);
+    let server_rx_reader = Arc::clone(&last_server_rx_ms);
     tokio::spawn(async move {
         let mut next_frame = tokio::time::Instant::now();
         let mut pending_frame = false;
@@ -1050,6 +1398,7 @@ pub async fn connect_ssh_session(
                 msg = read_half.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                            server_rx_reader.store(elapsed_ms_since(session_epoch), Ordering::Release);
                             let outcome = vt_reader.advance_stream(&data);
                             sync_deadline = outcome.sync_deadline.map(tokio::time::Instant::from_std);
                             if outcome.dirty && vt_reader.is_visible() {
@@ -1100,6 +1449,22 @@ pub async fn connect_ssh_session(
         }
     });
 
+    let shared_handle = Arc::new(handle);
+    spawn_ssh_keepalive_task(
+        session_id.clone(),
+        Arc::clone(&shared_handle),
+        Some(Arc::clone(&vt)),
+        Some(cmd_tx.clone()),
+        keepalive_rx,
+        cancel.clone(),
+        session_epoch,
+        Arc::clone(&last_user_activity_ms),
+        Arc::clone(&last_server_rx_ms),
+        Arc::clone(&activity_notify),
+        Arc::clone(&events),
+        Arc::clone(&diagnostics),
+    );
+
     (events)(CoreEvent::FrameDirty {
         session_id: session_id.clone(),
         generation: vt.generation(),
@@ -1108,10 +1473,15 @@ pub async fn connect_ssh_session(
     Ok(Arc::new(LiveSshSession {
         info,
         vt: Some(vt),
-        handle: Arc::new(AsyncMutex::new(handle)),
+        handle: shared_handle,
         cmd_tx: Some(cmd_tx),
         cancel,
         frame_interval_ns,
+        host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
+        keepalive_tx,
+        session_epoch,
+        last_user_activity_ms,
+        activity_notify,
     }))
 }
 
@@ -1303,6 +1673,7 @@ mod tests {
                 rows: 24,
                 appearance: orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),
                 frame_rate: 60,
+                keepalive: SshKeepalivePolicy::default(),
                 cancel: Some(cancel),
             },
             db,
@@ -1397,5 +1768,200 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keepalive_policy_resolves_host_vs_global_and_clamps_bounds() {
+        let mut prefs = AppPreferences::default();
+        prefs.ssh_keepalive_interval = 45;
+        prefs.ssh_keepalive_override_host = false;
+        prefs.ssh_keepalive_max_count = 5;
+        prefs.ssh_keepalive_max_duration_minutes = 120;
+        prefs.ssh_keepalive_anti_idle_nul = true;
+
+        // Saved host retains its own interval when override is off.
+        let saved = SshKeepalivePolicy::from_preferences(90, true, &prefs);
+        assert_eq!(saved.interval_ms, 90_000);
+        assert_eq!(saved.max_count, 5);
+        assert_eq!(saved.max_duration_ms, 120 * 60_000);
+        assert!(saved.anti_idle_nul);
+
+        // Quick-connect uses global interval even when override is off.
+        let quick = SshKeepalivePolicy::from_preferences(90, false, &prefs);
+        assert_eq!(quick.interval_ms, 45_000);
+
+        // Enabling override forces saved hosts onto global interval.
+        prefs.ssh_keepalive_override_host = true;
+        let overridden = SshKeepalivePolicy::from_preferences(90, true, &prefs);
+        assert_eq!(overridden.interval_ms, 45_000);
+
+        // Out-of-range inputs are strictly clamped.
+        prefs.ssh_keepalive_interval = 99_999;
+        prefs.ssh_keepalive_max_count = 99;
+        prefs.ssh_keepalive_max_duration_minutes = 99_999;
+        let clamped = SshKeepalivePolicy::from_preferences(99_999, true, &prefs);
+        assert_eq!(clamped.interval_ms, u64::from(MAX_KEEPALIVE_SECS) * 1000);
+        assert_eq!(clamped.max_count, MAX_KEEPALIVE_COUNT);
+        assert_eq!(
+            clamped.max_duration_ms,
+            u64::from(MAX_KEEPALIVE_DURATION_MINUTES) * 60_000
+        );
+    }
+
+    #[tokio::test]
+    async fn keepalive_loop_supports_live_updates_idle_expiry_and_anti_idle_nul() {
+        let (policy_tx, policy_rx) = watch::channel(SshKeepalivePolicy {
+            interval_ms: 0,
+            max_count: 3,
+            max_duration_ms: 0,
+            anti_idle_nul: false,
+        });
+        let cancel = CancellationToken::new();
+        let epoch = Instant::now();
+        let last_user = Arc::new(AtomicU64::new(0));
+        let last_rx = Arc::new(AtomicU64::new(0));
+        let notify = Arc::new(Notify::new());
+        let pings = Arc::new(AtomicU32::new(0));
+        let nuls = Arc::new(AtomicU32::new(0));
+        let disconnects = Arc::new(AtomicU32::new(0));
+
+        let pings_c = Arc::clone(&pings);
+        let nuls_c = Arc::clone(&nuls);
+        let disc_c = Arc::clone(&disconnects);
+        let task = tokio::spawn(run_keepalive_loop(
+            policy_rx,
+            cancel.clone(),
+            epoch,
+            Arc::clone(&last_user),
+            Arc::clone(&last_rx),
+            Arc::clone(&notify),
+            move || {
+                let p = Arc::clone(&pings_c);
+                async move {
+                    p.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+            move || {
+                nuls_c.fetch_add(1, Ordering::Relaxed);
+            },
+            move |_, _| {
+                disc_c.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+
+        // Disabled -> zero pings.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(pings.load(Ordering::Relaxed), 0);
+        assert_eq!(nuls.load(Ordering::Relaxed), 0);
+
+        // Live-enable with anti-idle NUL and a 90ms idle expiry window.
+        last_user.store(elapsed_ms_since(epoch), Ordering::Release);
+        policy_tx
+            .send(SshKeepalivePolicy {
+                interval_ms: 25,
+                max_count: 3,
+                max_duration_ms: 95,
+                anti_idle_nul: true,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        let count_after_expiry = pings.load(Ordering::Relaxed);
+        assert!(count_after_expiry >= 1, "expected at least 1 ping before expiry");
+        assert!(
+            nuls.load(Ordering::Relaxed) >= 1,
+            "expected anti-idle NUL to fire when enabled"
+        );
+        assert_eq!(disconnects.load(Ordering::Relaxed), 0);
+
+        // Once expired, no further pings are emitted while idle.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            pings.load(Ordering::Relaxed),
+            count_after_expiry,
+            "keepalive must pause after idle max_duration_ms"
+        );
+
+        // New user activity resumes keepalive immediately.
+        last_user.store(elapsed_ms_since(epoch), Ordering::Release);
+        notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert!(
+            pings.load(Ordering::Relaxed) > count_after_expiry,
+            "keepalive should resume after user activity"
+        );
+
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn keepalive_loop_disconnects_after_max_missed_pings_and_respects_zero_unlimited() {
+        // 1. max_count = 2 -> disconnects after 2 consecutive stalled pings.
+        let (_tx, rx) = watch::channel(SshKeepalivePolicy {
+            interval_ms: 25,
+            max_count: 2,
+            max_duration_ms: 0,
+            anti_idle_nul: false,
+        });
+        let cancel = CancellationToken::new();
+        let timed_out = Arc::new(AtomicU32::new(0));
+        let timed_out_c = Arc::clone(&timed_out);
+        run_keepalive_loop(
+            rx,
+            cancel.clone(),
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Notify::new()),
+            || async {
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            || {},
+            move |missed, _| {
+                timed_out_c.store(missed, Ordering::Relaxed);
+            },
+        )
+        .await;
+        assert_eq!(timed_out.load(Ordering::Relaxed), 2);
+
+        // 2. max_count = 0 -> probes without disconnecting even on stalled pings.
+        let (_tx0, rx0) = watch::channel(SshKeepalivePolicy {
+            interval_ms: 20,
+            max_count: 0,
+            max_duration_ms: 0,
+            anti_idle_nul: false,
+        });
+        let cancel0 = CancellationToken::new();
+        let probes0 = Arc::new(AtomicU32::new(0));
+        let probes0_c = Arc::clone(&probes0);
+        let disc0 = Arc::new(AtomicU32::new(0));
+        let disc0_c = Arc::clone(&disc0);
+        let h = tokio::spawn(run_keepalive_loop(
+            rx0,
+            cancel0.clone(),
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Notify::new()),
+            move || {
+                let p = Arc::clone(&probes0_c);
+                async move {
+                    p.fetch_add(1, Ordering::Relaxed);
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            },
+            || {},
+            move |_, _| {
+                disc0_c.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(probes0.load(Ordering::Relaxed) >= 2);
+        assert_eq!(disc0.load(Ordering::Relaxed), 0);
+        cancel0.cancel();
+        let _ = h.await;
     }
 }

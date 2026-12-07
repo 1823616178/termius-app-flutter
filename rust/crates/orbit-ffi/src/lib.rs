@@ -17,6 +17,7 @@ use orbit_core::models::{
     AppPreferences, AuthKind, BootstrapSnapshot, CoreEvent, Host, HostGroupInput, HostInput,
     KnownHostEntry, LocalShellProfile, SftpConflictDecision,
 };
+use orbit_core::validation::{clamp_keepalive_preferences, MAX_KEEPALIVE_SECS};
 #[cfg(not(windows))]
 use orbit_core::vault::KeyedAesGcmVault;
 use orbit_core::vault::{SecretVault, SystemVault};
@@ -24,7 +25,7 @@ use orbit_local::{detect_local_shells, open_local_session, LiveLocalSession, Loc
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
     connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
-    LiveSshSession, ProbeSshParams, TrustBroker,
+    LiveSshSession, ProbeSshParams, SshKeepalivePolicy, TrustBroker,
 };
 use orbit_sync::{
     SyncConflictResolutionItem, SyncLoginInput, SyncPreferencesUpdate, SyncRegisterInput,
@@ -794,6 +795,18 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "saveHost" => {
             let input: HostInput = serde_json::from_value(payload)?;
             let saved = core.db.save_host(&input)?;
+            {
+                let _guard = core.preferences_lock.lock();
+                if let Ok(prefs) = core.db.load_preferences() {
+                    for sess in core.sessions.connected_values() {
+                        if let Some(ssh) = sess.as_ssh() {
+                            if ssh.info.host_id.as_deref() == Some(saved.id.as_str()) {
+                                ssh.update_host_keepalive(saved.keepalive, &prefs);
+                            }
+                        }
+                    }
+                }
+            }
             core.sync.notify_local_mutation();
             Ok(serde_json::to_value(saved)?)
         }
@@ -832,7 +845,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             Ok(json!({ "removed": removed }))
         }
         "savePreferences" => {
-            let prefs: AppPreferences = serde_json::from_value(payload)?;
+            let mut prefs: AppPreferences = serde_json::from_value(payload)?;
+            clamp_keepalive_preferences(&mut prefs);
             let _guard = core.preferences_lock.lock();
             core.db.save_preferences(&prefs)?;
             core.sftp_limiter.set_limit_bps(prefs.sftp_speed_limit_bps);
@@ -842,6 +856,9 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let appearance = terminal_appearance(&prefs);
             for sess in core.sessions.connected_values() {
                 sess.set_frame_rate(prefs.terminal_frame_rate);
+                if let Some(ssh) = sess.as_ssh() {
+                    ssh.apply_keepalive_preferences(&prefs);
+                }
                 if let Some(vt) = sess.vt() {
                     if let Some(gen) = vt.set_appearance(appearance).filter(|_| vt.is_visible()) {
                         events(CoreEvent::FrameDirty {
@@ -976,7 +993,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     } else {
                         AuthKind::Password
                     },
-                    keepalive: 30,
+                    keepalive: prefs.ssh_keepalive_interval.min(MAX_KEEPALIVE_SECS),
                     group: String::new(),
                     notes: String::new(),
                     favorite: false,
@@ -992,6 +1009,9 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 return Err(anyhow!("SSH 连接已取消"));
             };
 
+            let is_saved_host = !host.id.is_empty();
+            let keepalive =
+                SshKeepalivePolicy::from_preferences(host.keepalive, is_saved_host, &prefs);
             let connect_res = connect_ssh_session(
                 ConnectParams {
                     session_id: Some(session_id.clone()),
@@ -1002,6 +1022,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     rows: req.rows.unwrap_or(36),
                     appearance: terminal_appearance(&prefs),
                     frame_rate: prefs.terminal_frame_rate,
+                    keepalive,
                     cancel: Some(cancel_token),
                 },
                 Arc::clone(&core.db),
@@ -1025,6 +1046,15 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 // Authentication may have taken longer than a preference edit.
                 if let Ok(latest) = core.db.load_preferences() {
                     session.set_frame_rate(latest.terminal_frame_rate);
+                    if let Some(host_id) = session.info.host_id.as_deref() {
+                        if let Ok(latest_host) = core.db.get_host(host_id) {
+                            session.update_host_keepalive(latest_host.keepalive, &latest);
+                        } else {
+                            session.apply_keepalive_preferences(&latest);
+                        }
+                    } else {
+                        session.apply_keepalive_preferences(&latest);
+                    }
                     if let Some(vt) = &session.vt {
                         vt.set_appearance(terminal_appearance(&latest));
                     }

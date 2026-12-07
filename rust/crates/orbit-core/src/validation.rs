@@ -1,6 +1,10 @@
 use thiserror::Error;
 
-use crate::models::{HostInput, SftpEntryKind};
+use crate::models::{AppPreferences, HostInput, SftpEntryKind};
+
+pub const MAX_KEEPALIVE_SECS: u32 = 3600;
+pub const MAX_KEEPALIVE_COUNT: u8 = 20;
+pub const MAX_KEEPALIVE_DURATION_MINUTES: u32 = 10_080;
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
@@ -21,7 +25,27 @@ pub fn resolve_keepalive_interval_ms(keepalive: u32) -> u64 {
     if keepalive == 0 {
         0
     } else {
-        u64::from(keepalive.min(3600)) * 1000
+        u64::from(keepalive.min(MAX_KEEPALIVE_SECS)) * 1000
+    }
+}
+
+pub fn clamp_keepalive_preferences(prefs: &mut AppPreferences) {
+    prefs.ssh_keepalive_interval = prefs.ssh_keepalive_interval.min(MAX_KEEPALIVE_SECS);
+    prefs.ssh_keepalive_max_count = prefs.ssh_keepalive_max_count.min(MAX_KEEPALIVE_COUNT);
+    prefs.ssh_keepalive_max_duration_minutes = prefs
+        .ssh_keepalive_max_duration_minutes
+        .min(MAX_KEEPALIVE_DURATION_MINUTES);
+}
+
+pub fn resolve_effective_keepalive_secs(
+    host_keepalive: u32,
+    is_saved_host: bool,
+    prefs: &AppPreferences,
+) -> u32 {
+    if !is_saved_host || prefs.ssh_keepalive_override_host {
+        prefs.ssh_keepalive_interval.min(MAX_KEEPALIVE_SECS)
+    } else {
+        host_keepalive.min(MAX_KEEPALIVE_SECS)
     }
 }
 
@@ -52,7 +76,7 @@ pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
     if username.is_empty() || username.chars().count() > 128 {
         return Err(ValidationError::Invalid("用户名长度需在 1–128 个字符之间".into()));
     }
-    if input.keepalive > 3600 {
+    if input.keepalive > MAX_KEEPALIVE_SECS {
         return Err(ValidationError::Invalid("保活间隔不能超过 3600 秒".into()));
     }
     if input.group.trim().chars().count() > 60 {

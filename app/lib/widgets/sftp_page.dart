@@ -3425,7 +3425,7 @@ class _QuickSftpConnectDialogState extends State<_QuickSftpConnectDialog> {
           'port': port,
           'username': user,
           'auth': _auth,
-          'keepalive': 30,
+          'keepalive': widget.controller.preferences.sshKeepaliveInterval,
           'group': '',
           'notes': '',
           'favorite': false,

@@ -439,6 +439,10 @@ impl HeadlessTerminal {
         self.visible.load(Ordering::Acquire)
     }
 
+    pub fn is_alternate_screen(&self) -> bool {
+        self.inner.lock().term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn set_visible(&self, visible: bool) -> u64 {
         self.visible.store(visible, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel) + 1

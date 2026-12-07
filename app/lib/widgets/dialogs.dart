@@ -661,6 +661,8 @@ class HostEditorDialog extends StatefulWidget {
     this.initial,
     required this.groups,
     required this.encryptionAvailable,
+    this.defaultKeepalive = 30,
+    this.globalKeepaliveOverride = false,
     required this.onSave,
     this.onTestConnectivity,
     this.onCancelTestConnectivity,
@@ -669,6 +671,8 @@ class HostEditorDialog extends StatefulWidget {
   final HostModel? initial;
   final List<HostGroupModel> groups;
   final bool encryptionAvailable;
+  final int defaultKeepalive;
+  final bool globalKeepaliveOverride;
   final Future<void> Function(Map<String, dynamic> input) onSave;
   final Future<HostConnectivityTestResult> Function(Map<String, dynamic> input)?
       onTestConnectivity;
@@ -739,7 +743,9 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _address = TextEditingController(text: h?.address ?? '');
     _port = TextEditingController(text: '${h?.port ?? 22}');
     _username = TextEditingController(text: h?.username ?? 'root');
-    _keepalive = TextEditingController(text: '${h?.keepalive ?? 30}');
+    _keepalive = TextEditingController(
+      text: '${h?.keepalive ?? widget.defaultKeepalive.clamp(0, 3600)}',
+    );
     _group = TextEditingController(text: h?.group ?? '');
     _notes = TextEditingController(text: h?.notes ?? '');
     _auth = h?.auth ?? 'password';
@@ -994,13 +1000,20 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
       setState(() => _error = '端口需为 1–65535 之间的整数');
       return;
     }
+    final rawKeepalive = _keepalive.text.trim();
+    final keepalive = rawKeepalive.isEmpty
+        ? widget.defaultKeepalive.clamp(0, 3600)
+        : int.tryParse(rawKeepalive);
+    if (keepalive == null || keepalive < 0 || keepalive > 3600) {
+      setState(() => _error = '保活心跳间隔需为 0–3600 之间的整数（0 表示关闭）');
+      return;
+    }
     _cancelActiveProbe(updateUi: false);
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      final keepalive = (int.tryParse(_keepalive.text.trim()) ?? 30).clamp(0, 86400);
       await widget.onSave({
         if (widget.initial != null) 'id': widget.initial!.id,
         'name': _name.text.trim(),
@@ -1824,32 +1837,34 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   }
 
   Widget _buildKeepaliveField(OrbitColorTokens c) {
+    final defaultSec = widget.defaultKeepalive.clamp(0, 3600);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
-            Expanded(
-              child: Text(
-                '保活心跳间隔 (秒，0=关闭)',
-                style: TextStyle(color: c.textSecondary, fontSize: 12),
-              ),
+            Text(
+              '保活心跳间隔 (0–3600 秒，0=关闭)',
+              style: TextStyle(color: c.textSecondary, fontSize: 12),
             ),
             ListenableBuilder(
               listenable: _keepalive,
               builder: (_, _) {
                 final cur = _keepalive.text.trim();
-                return Row(
-                  mainAxisSize: MainAxisSize.min,
+                return Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
                   children: [
-                    for (final sec in const ['0', '30', '60']) ...[
-                      if (sec != '0') const SizedBox(width: 4),
+                    for (final sec in const ['0', '15', '30', '60', '120'])
                       _QuickPickChip(
                         label: sec == '0' ? '关闭' : '${sec}s',
                         selected: cur == sec,
                         onTap: () => _keepalive.text = sec,
                       ),
-                    ],
                   ],
                 );
               },
@@ -1859,6 +1874,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         const SizedBox(height: 6),
         OrbitFocusRing(
           child: TextField(
+            key: const ValueKey('host-editor-keepalive-input'),
             controller: _keepalive,
             keyboardType: TextInputType.number,
             inputFormatters: [FilteringTextInputFormatter.digitsOnly],
@@ -1868,13 +1884,39 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
               fontFamily: 'JetBrains Mono',
             ),
             decoration: InputDecoration(
-              hintText: '30',
+              hintText: '$defaultSec',
               prefixIcon: const Icon(LucideIcons.activity, size: 14),
               prefixIconConstraints: const BoxConstraints(minWidth: 34, minHeight: 34),
               suffixText: '秒',
               suffixStyle: TextStyle(color: c.textMuted, fontSize: 12),
             ),
           ),
+        ),
+        ListenableBuilder(
+          listenable: _keepalive,
+          builder: (_, _) {
+            final parsed = int.tryParse(_keepalive.text.trim());
+            final hint = parsed != null && parsed >= 60 && parsed <= 3600
+                ? (parsed % 60 == 0
+                    ? '约 ${parsed ~/ 60} 分钟发送一次心跳'
+                    : '约 ${parsed ~/ 60} 分 ${parsed % 60} 秒发送一次心跳')
+                : null;
+            if (hint == null && !widget.globalKeepaliveOverride) {
+              return const SizedBox.shrink();
+            }
+            return Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: Text(
+                widget.globalKeepaliveOverride
+                    ? '当前设置已开启全局保活覆盖（${defaultSec == 0 ? "关闭" : "${defaultSec}s"}），关闭覆盖后将使用此处间隔'
+                    : hint!,
+                style: TextStyle(
+                  color: widget.globalKeepaliveOverride ? c.warning : c.textMuted,
+                  fontSize: 11,
+                ),
+              ),
+            );
+          },
         ),
       ],
     );

@@ -518,6 +518,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         initial: host,
         groups: widget.controller.groups,
         encryptionAvailable: widget.controller.encryptionAvailable,
+        defaultKeepalive: widget.controller.preferences.sshKeepaliveInterval,
+        globalKeepaliveOverride: widget.controller.preferences.sshKeepaliveOverrideHost,
         onSave: widget.controller.saveHost,
         onTestConnectivity: widget.controller.testHostConnectivity,
         onCancelTestConnectivity: widget.controller.cancelHostConnectivityTest,
