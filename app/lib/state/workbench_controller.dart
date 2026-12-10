@@ -2347,8 +2347,11 @@ class WorkbenchController extends ChangeNotifier {
   // ---- SFTP Operations ----
 
   Future<void> toggleSftpDrawer({TerminalPaneState? pane}) async {
-    sftpDrawerOpen = pane != null || !sftpDrawerOpen;
-    if (pane != null) {
+    // Clicking the folder button of the pane already shown in the drawer closes it;
+    // clicking a different pane switches the drawer to that pane.
+    final showsThisPane = pane != null && sftpDrawerOpen && activeSftpSshSessionId == pane.sessionId;
+    sftpDrawerOpen = pane == null ? !sftpDrawerOpen : !showsThisPane;
+    if (pane != null && sftpDrawerOpen) {
       final prevPage = page;
       final prevTabId = activeTabId;
       page = OrbitPage.workspace;

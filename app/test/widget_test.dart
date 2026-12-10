@@ -1561,6 +1561,45 @@ void main() {
     expect(ctrl.activeSftpSessionId, 'lease-a');
   });
 
+  test('Tapping the same pane folder button twice closes the SFTP drawer, another pane switches it', () async {
+    final bridge = _FakeOrbitBridge();
+    final ctrl = WorkbenchController(bridge);
+    addTearDown(ctrl.dispose);
+    final a = await _openTerminal(ctrl, 'alpha');
+    final b = await _openTerminal(ctrl, 'bravo');
+    final paneA = a.focusedPane;
+    final paneB = b.focusedPane;
+    bridge.handler = (method, payload) async {
+      if (method == 'openSftp') {
+        final sid = payload['sshSessionId'] as String;
+        return {'sftpSessionId': 'lease-$sid', 'home': '/home/$sid'};
+      }
+      if (method == 'sftpList') return {'path': payload['path'], 'parentPath': '/', 'entries': []};
+      return {};
+    };
+
+    // First click opens the drawer for paneA.
+    await ctrl.toggleSftpDrawer(pane: paneA);
+    expect(ctrl.sftpDrawerOpen, isTrue);
+    expect(ctrl.activeSftpSshSessionId, paneA.sessionId);
+
+    // Second click on the same pane closes it without tearing down the session.
+    await ctrl.toggleSftpDrawer(pane: paneA);
+    expect(ctrl.sftpDrawerOpen, isFalse);
+    expect(bridge.calls.where((c) => c.$1 == 'closeSftp'), isEmpty);
+
+    // Reopening still works, and clicking another pane switches instead of closing.
+    await ctrl.toggleSftpDrawer(pane: paneA);
+    expect(ctrl.sftpDrawerOpen, isTrue);
+    await ctrl.toggleSftpDrawer(pane: paneB);
+    expect(ctrl.sftpDrawerOpen, isTrue);
+    expect(ctrl.activeSftpSshSessionId, paneB.sessionId);
+
+    // Clicking paneB again now closes the drawer.
+    await ctrl.toggleSftpDrawer(pane: paneB);
+    expect(ctrl.sftpDrawerOpen, isFalse);
+  });
+
   test('SFTP drawer recovers after pane button focus, closed background drawer target, and SFTP page tab close', () async {
     final bridge = _FakeOrbitBridge();
     final ctrl = WorkbenchController(bridge);

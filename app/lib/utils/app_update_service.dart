@@ -8,7 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'platform_file_io.dart';
 
-const String kDefaultAppVersion = '2.0.0';
+const String kDefaultAppVersion = '2.0.1';
 const String kAppVersion = String.fromEnvironment(
   'ORBIT_APP_VERSION',
   defaultValue: kDefaultAppVersion,
