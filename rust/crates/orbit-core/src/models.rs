@@ -102,6 +102,139 @@ fn default_group_color() -> String {
     "#d4af63".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TunnelType {
+    #[default]
+    #[serde(rename = "L")]
+    Local,
+    #[serde(rename = "R")]
+    Remote,
+    #[serde(rename = "D")]
+    Dynamic,
+}
+
+impl TunnelType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "L",
+            Self::Remote => "R",
+            Self::Dynamic => "D",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "R" | "REMOTE" => Self::Remote,
+            "D" | "DYNAMIC" | "SOCKS5" => Self::Dynamic,
+            _ => Self::Local,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelRule {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub group_id: Option<String>,
+    #[serde(rename = "type")]
+    pub tunnel_type: TunnelType,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub dest_host: String,
+    pub dest_port: u16,
+    #[serde(default)]
+    pub dest_server_id: String,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notes: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelRuleInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub host_id: String,
+    pub group_id: Option<String>,
+    #[serde(rename = "type", default)]
+    pub tunnel_type: TunnelType,
+    #[serde(default = "default_listen_host")]
+    pub listen_host: String,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default = "default_dest_host")]
+    pub dest_host: String,
+    #[serde(default)]
+    pub dest_port: u16,
+    #[serde(default)]
+    pub dest_server_id: String,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_listen_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_dest_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelRuntimeState {
+    #[default]
+    Stopped,
+    Stopping,
+    Starting,
+    Running,
+    Reconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelStatusEvent {
+    #[serde(default)]
+    pub run_id: u64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub shared: bool,
+    pub tunnel_id: String,
+    pub host_id: Option<String>,
+    pub ssh_session_id: Option<String>,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub tunnel_type: TunnelType,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub bound_port: u16,
+    pub dest_host: String,
+    pub dest_port: u16,
+    #[serde(default)]
+    pub ephemeral: bool,
+    pub state: TunnelRuntimeState,
+    pub message: Option<String>,
+    pub reason: Option<String>,
+    pub active_connections: u32,
+    pub total_connections: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub started_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownHostEntry {
@@ -337,6 +470,10 @@ pub struct BootstrapSnapshot {
     pub legacy_db_detected: bool,
     #[serde(default)]
     pub local_shells: Vec<LocalShellProfile>,
+    #[serde(default)]
+    pub tunnels: Vec<TunnelRule>,
+    #[serde(default)]
+    pub tunnel_statuses: Vec<TunnelStatusEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +662,7 @@ pub enum CoreEvent {
     HostTrust(HostTrustChallenge),
     SftpProgress(SftpProgressEvent),
     SftpConflict(SftpConflictPrompt),
+    TunnelStatus { status: TunnelStatusEvent },
     SyncStatus {
         status: serde_json::Value,
     },
@@ -612,6 +750,12 @@ pub struct SyncCommitGroupRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct SyncCommitTunnelRow {
+    pub tunnel: TunnelRule,
+    pub unknown_extra_json: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SyncCommitFingerprint {
     pub host_key: String,
     pub fingerprint: String,
@@ -622,6 +766,8 @@ pub struct SyncCommitPayload {
     pub hosts: Vec<SyncCommitHostRow>,
     pub deleted_host_ids: Vec<String>,
     pub groups: Vec<SyncCommitGroupRow>,
+    pub tunnels: Vec<SyncCommitTunnelRow>,
+    pub deleted_tunnel_ids: Vec<String>,
     pub fingerprints: Vec<SyncCommitFingerprint>,
     pub sync_passwords: bool,
     pub sync_private_keys: bool,

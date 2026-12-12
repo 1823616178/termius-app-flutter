@@ -61,6 +61,7 @@ pub struct MergeResult {
     pub deleted_host_ids: Vec<String>,
     pub local_groups: Vec<LocalMergedGroup>,
     pub preserved_tunnels: Vec<WireTunnel>,
+    pub deleted_tunnel_ids: Vec<String>,
     pub next_sync_passwords: bool,
     pub next_sync_private_keys: bool,
     pub remote_host_fingerprints: Vec<RemoteHostFingerprint>,
@@ -888,6 +889,143 @@ fn merge_group(
     }
 }
 
+fn merge_tunnel(
+    base: Option<&WireTunnel>,
+    local: &WireTunnel,
+    remote: &WireTunnel,
+    has_base: bool,
+    conflicts: &mut Vec<SyncConflict>,
+    resolutions: &HashMap<String, String>,
+) -> WireTunnel {
+    let entity_name = if !local.name.is_empty() {
+        local.name.as_str()
+    } else {
+        remote.name.as_str()
+    };
+    let mut ctx = FieldMergeCtx {
+        entity_type: "tunnel",
+        entity_id: &local.id,
+        entity_name,
+        has_base,
+        conflicts,
+        resolutions,
+    };
+    WireTunnel {
+        id: local.id.clone(),
+        name: merge_field(
+            &mut ctx,
+            "name",
+            "隧道名称",
+            base.map(|b| &b.name),
+            local.name.clone(),
+            remote.name.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        server_id: merge_field(
+            &mut ctx,
+            "serverId",
+            "关联主机",
+            base.map(|b| &b.server_id),
+            local.server_id.clone(),
+            remote.server_id.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        group_id: merge_field(
+            &mut ctx,
+            "groupId",
+            "分组",
+            base.map(|b| &b.group_id),
+            local.group_id.clone(),
+            remote.group_id.clone(),
+            false,
+            |v| v.clone().unwrap_or_default(),
+        ),
+        tunnel_type: merge_field(
+            &mut ctx,
+            "type",
+            "转发类型",
+            base.map(|b| &b.tunnel_type),
+            local.tunnel_type.clone(),
+            remote.tunnel_type.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        listen_host: merge_field(
+            &mut ctx,
+            "listenHost",
+            "监听地址",
+            base.map(|b| &b.listen_host),
+            local.listen_host.clone(),
+            remote.listen_host.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        listen_port: merge_field(
+            &mut ctx,
+            "listenPort",
+            "监听端口",
+            base.map(|b| &b.listen_port),
+            local.listen_port,
+            remote.listen_port,
+            false,
+            |v| v.to_string(),
+        ),
+        dest_host: merge_field(
+            &mut ctx,
+            "destHost",
+            "目标地址",
+            base.map(|b| &b.dest_host),
+            local.dest_host.clone(),
+            remote.dest_host.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        dest_port: merge_field(
+            &mut ctx,
+            "destPort",
+            "目标端口",
+            base.map(|b| &b.dest_port),
+            local.dest_port,
+            remote.dest_port,
+            false,
+            |v| v.to_string(),
+        ),
+        dest_server_id: merge_field(
+            &mut ctx,
+            "destServerId",
+            "目标主机",
+            base.map(|b| &b.dest_server_id),
+            local.dest_server_id.clone(),
+            remote.dest_server_id.clone(),
+            false,
+            |v| v.clone(),
+        ),
+        auto_reconnect: merge_field(
+            &mut ctx,
+            "autoReconnect",
+            "自动重连",
+            base.map(|b| &b.auto_reconnect),
+            local.auto_reconnect,
+            remote.auto_reconnect,
+            false,
+            |v| if *v { "开启".into() } else { "关闭".into() },
+        ),
+        enabled: merge_field(
+            &mut ctx,
+            "enabled",
+            "启用状态",
+            base.map(|b| &b.enabled),
+            local.enabled,
+            remote.enabled,
+            false,
+            |v| if *v { "开启".into() } else { "关闭".into() },
+        ),
+        extra: merge_extra_maps(&remote.extra, &local.extra),
+    }
+}
+
 fn merge_collection<T, FId, FName, FMerge>(
     entity_type: &str,
     get_id: FId,
@@ -1014,6 +1152,7 @@ pub fn three_way_merge(
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             &local_host_map,
             local_source,
             now_iso,
@@ -1024,6 +1163,7 @@ pub fn three_way_merge(
     let local_is_pristine = !has_base
         && local_doc.servers.is_empty()
         && local_doc.groups.is_empty()
+        && local_doc.tunnels.is_empty()
         && !local_doc.preferences.sync_passwords;
     let mut conflicts = Vec::new();
 
@@ -1091,10 +1231,19 @@ pub fn three_way_merge(
         resolutions,
     );
 
-    // Phase 1 Flutter client does not mutate tunnels, so always adopt remote tunnels verbatim
-    // to preserve tunnels created on Electron / HarmonyOS without losing a single field.
-    let mut preserved_tunnels = remote.tunnels.clone();
-    preserved_tunnels.sort_by(|a, b| a.id.cmp(&b.id));
+    let (mut merged_tunnels, deleted_tunnel_ids) = merge_collection(
+        "tunnel",
+        |t| t.id.as_str(),
+        |t| t.name.as_str(),
+        base_doc.map(|b| b.tunnels.as_slice()).unwrap_or(&[]),
+        &local_doc.tunnels,
+        &remote.tunnels,
+        has_base,
+        |b, l, r, c| merge_tunnel(b, l, r, has_base, c, resolutions),
+        &mut conflicts,
+        resolutions,
+    );
+    merged_tunnels.sort_by(|a, b| a.id.cmp(&b.id));
 
     if !merged_prefs.sync_passwords {
         for server in &mut merged_servers {
@@ -1107,7 +1256,7 @@ pub fn three_way_merge(
         updated_at: now_iso.to_string(),
         preferences: merged_prefs,
         servers: merged_servers,
-        tunnels: preserved_tunnels,
+        tunnels: merged_tunnels,
         groups: merged_groups,
         extra: merge_extra_maps(&remote.extra, &local_doc.extra),
     };
@@ -1117,17 +1266,20 @@ pub fn three_way_merge(
         Some(remote),
         conflicts,
         deleted_host_ids,
+        deleted_tunnel_ids,
         &local_host_map,
         local_source,
         now_iso,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_result_from_merged(
     mut merged: SyncDocumentV1,
     remote_doc: Option<&SyncDocumentV1>,
     conflicts: Vec<SyncConflict>,
     deleted_host_ids: Vec<String>,
+    deleted_tunnel_ids: Vec<String>,
     local_host_map: &HashMap<&str, &Host>,
     source: &LocalSyncSource,
     now_iso: &str,
@@ -1255,6 +1407,7 @@ fn build_result_from_merged(
 
     MergeResult {
         preserved_tunnels: merged.tunnels.clone(),
+        deleted_tunnel_ids,
         next_sync_passwords: merged.preferences.sync_passwords,
         next_sync_private_keys: merged.preferences.sync_private_keys,
         merged,

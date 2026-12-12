@@ -15,9 +15,12 @@ use orbit_core::known_hosts::{
 };
 use orbit_core::models::{
     AppPreferences, AuthKind, BootstrapSnapshot, CoreEvent, Host, HostGroupInput, HostInput,
-    KnownHostEntry, LocalShellProfile, SftpConflictDecision,
+    KnownHostEntry, LocalShellProfile, SftpConflictDecision, TunnelRuleInput, TunnelRuntimeState,
+    TunnelStatusEvent, TunnelType,
 };
-use orbit_core::validation::{clamp_keepalive_preferences, MAX_KEEPALIVE_SECS};
+use orbit_core::validation::{
+    clamp_keepalive_preferences, normalize_ssh_host, validate_tunnel_input, MAX_KEEPALIVE_SECS,
+};
 #[cfg(not(windows))]
 use orbit_core::vault::KeyedAesGcmVault;
 use orbit_core::vault::{SecretVault, SystemVault};
@@ -25,7 +28,7 @@ use orbit_local::{detect_local_shells, open_local_session, LiveLocalSession, Loc
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
     connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
-    LiveSshSession, ProbeSshParams, SshKeepalivePolicy, TrustBroker,
+    LiveSshSession, ProbeSshParams, SshKeepalivePolicy, TrustBroker, TunnelManager, TunnelSpec,
 };
 use orbit_sync::{
     SyncConflictResolutionItem, SyncLoginInput, SyncPreferencesUpdate, SyncRegisterInput,
@@ -365,6 +368,7 @@ struct CoreState {
     probe_cancels: Mutex<HashMap<String, CancellationToken>>,
     preferences_lock: Mutex<()>,
     sftp_sessions: Arc<SftpLeaseRegistry>,
+    tunnels: Arc<TunnelManager>,
     callbacks: Arc<Mutex<Option<CoreCallbacks>>>,
 }
 
@@ -513,7 +517,26 @@ pub unsafe extern "C" fn orbit_init(
         response: resp_cb,
     })));
     let sync_callbacks = Arc::clone(&callbacks);
-    let sync_events: EventSink = Arc::new(move |ev| emit_event(&sync_callbacks, ev));
+    let tunnels = Arc::new(TunnelManager::new());
+    let sync_tunnels = tunnels.clone();
+    let sync_db = db.clone();
+    let sync_diag = diagnostics.clone();
+    let sync_runtime = rt.handle().clone();
+    let sync_events: EventSink = Arc::new(move |ev| {
+        if matches!(ev, CoreEvent::SyncDataChanged) {
+            let (manager, db, log, callbacks) = (
+                sync_tunnels.clone(), sync_db.clone(), sync_diag.clone(), sync_callbacks.clone(),
+            );
+            sync_runtime.spawn(async move {
+                if let Err(err) = manager.reconcile(&db).await {
+                    log.write("tunnel", &format!("sync reconciliation failed: {err}"));
+                }
+                emit_event(&callbacks, ev);
+            });
+        } else {
+            emit_event(&sync_callbacks, ev);
+        }
+    });
     let sync = SyncService::new(Arc::clone(&db), sync_events, Arc::clone(&diagnostics));
 
     let initial_speed_limit = db
@@ -533,6 +556,7 @@ pub unsafe extern "C" fn orbit_init(
         probe_cancels: Mutex::new(HashMap::new()),
         preferences_lock: Mutex::new(()),
         sftp_sessions: Arc::new(SftpLeaseRegistry::new()),
+        tunnels,
         callbacks,
     });
 
@@ -579,6 +603,63 @@ pub unsafe extern "C" fn orbit_call(
             .unwrap_or_else(|_| Err(anyhow!("Rust core request failed: {method_str}")));
         send_response(&state.callbacks, req_id, result);
     });
+}
+
+/// Accept one binary input request. As with orbit_call, the completion callback
+/// runs only after the transport has acknowledged the write.
+///
+/// # Safety
+/// session_id must be a NUL-terminated UTF-8 string. data must be readable for
+/// len bytes. Both buffers are borrowed only until this function returns.
+#[no_mangle]
+pub unsafe extern "C" fn orbit_send_terminal_input(
+    req_id: u64,
+    session_id: *const c_char,
+    data: *const u8,
+    len: usize,
+    flags: u8,
+) -> i32 {
+    if session_id.is_null() || data.is_null() || len > 2 * 1024 * 1024 {
+        return -1;
+    }
+    let Ok(sid) = CStr::from_ptr(session_id).to_str() else { return -1 };
+    let sid = sid.to_owned();
+    let bytes = std::slice::from_raw_parts(data, len).to_vec();
+    let slot = core_slot().lock();
+    let Some(core) = slot.as_ref() else { return -2 };
+    let state = Arc::clone(&core.state);
+    core.rt.spawn(async move {
+        let result = AssertUnwindSafe(send_terminal_input(
+            &state, sid, bytes, flags & 1 != 0, flags & 2 != 0,
+        ))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("Rust core request failed: sendTerminalInput")));
+        send_response(&state.callbacks, req_id, result);
+    });
+    0
+}
+
+async fn send_terminal_input(
+    core: &CoreState,
+    sid: String,
+    data: Vec<u8>,
+    clear_selection: bool,
+    scroll_to_bottom: bool,
+) -> Result<Value> {
+    let sess = get_session(core, &sid)?;
+    if clear_selection || scroll_to_bottom {
+        if let Some(vt) = sess.vt() {
+            if let Some(generation) = vt
+                .prepare_for_input(clear_selection, scroll_to_bottom)
+                .filter(|_| vt.is_visible())
+            {
+                emit_event(&core.callbacks, CoreEvent::FrameDirty { session_id: sid, generation });
+            }
+        }
+    }
+    sess.send_input(data).await?;
+    Ok(json!({ "ok": true }))
 }
 
 /// Synchronous zero-allocation hot-path FFI call for Flutter CustomPainter.
@@ -696,7 +777,11 @@ pub extern "C" fn orbit_shutdown() {
         }
         let sessions = state.sessions.drain_all();
         let sftps = state.sftp_sessions.drain_all();
+        let tunnels = Arc::clone(&state.tunnels);
         let mut closing = tokio::task::JoinSet::new();
+        closing.spawn(async move {
+            let _ = tunnels.stop_all().await;
+        });
         for sftp in sftps {
             closing.spawn(async move { sftp.close().await });
         }
@@ -753,6 +838,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .await
                 .unwrap_or_default();
             *core.local_shells.lock() = Some(local_shells.clone());
+            let tunnels = core.db.list_tunnels()?;
+            let tunnel_statuses = core.tunnels.list_statuses();
             let sync_resume = Arc::clone(&core.sync);
             tokio::spawn(async move {
                 sync_resume.resume_session().await;
@@ -767,6 +854,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 agent_available: is_ssh_agent_available(),
                 legacy_db_detected,
                 local_shells,
+                tunnels,
+                tunnel_statuses,
             };
             Ok(serde_json::to_value(snap)?)
         }
@@ -808,15 +897,191 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 }
             }
             core.sync.notify_local_mutation();
+            core.tunnels.reconcile(&core.db).await?;
             Ok(serde_json::to_value(saved)?)
         }
         "deleteHost" => {
             let id = req_str(&payload, "id")?;
             let deleted = core.db.delete_host(&id)?;
+            let _ = core.tunnels.stop_tunnels_for_host(&id).await;
             if deleted {
                 core.sync.notify_local_mutation();
             }
             Ok(json!({ "deleted": deleted }))
+        }
+        "listTunnels" => Ok(serde_json::to_value(core.db.list_tunnels()?)?),
+        "saveTunnel" => {
+            let input: TunnelRuleInput = serde_json::from_value(payload)?;
+            core.db.get_host(input.host_id.trim())?;
+            let saved = core.db.save_tunnel(&input)?;
+            core.sync.notify_local_mutation();
+            core.tunnels.reconcile(&core.db).await?;
+            Ok(serde_json::to_value(saved)?)
+        }
+        "deleteTunnel" => {
+            let id = req_str(&payload, "id")?;
+            let deleted = core.db.delete_tunnel(&id)?;
+            core.tunnels.remove_tunnel(&id).await;
+            if deleted {
+                core.sync.notify_local_mutation();
+            }
+            Ok(json!({ "deleted": deleted }))
+        }
+        "listTunnelStatuses" => Ok(serde_json::to_value(core.tunnels.list_statuses())?),
+        "startTunnel" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                tunnel_id: Option<String>,
+                ssh_session_id: Option<String>,
+                password: Option<String>,
+                rule: Option<TunnelRuleInput>,
+                #[serde(default)]
+                share_connection: bool,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let ssh_sid = req
+                .ssh_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(inline_rule) = req.rule {
+                validate_tunnel_input(&inline_rule, false)?;
+                let sid = ssh_sid
+                    .ok_or_else(|| anyhow!("临时隧道必须绑定到一个运行中的 SSH 会话"))?;
+                let sess = get_session(core, &sid)?;
+                let ssh = sess
+                    .as_ssh()
+                    .ok_or_else(|| anyhow!("本地终端会话不支持 SSH 隧道转发"))?;
+                let requested_host = inline_rule.host_id.trim();
+                if !requested_host.is_empty() && ssh.info.host_id.as_deref() != Some(requested_host) {
+                    return Err(anyhow!("临时隧道与 SSH 会话的主机不一致"));
+                }
+                let listen_host_raw = inline_rule.listen_host.trim();
+                let listen_host = if listen_host_raw.is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    normalize_ssh_host(listen_host_raw)
+                };
+                let (dest_host, dest_port) = match inline_rule.tunnel_type {
+                    TunnelType::Dynamic => (String::new(), 0),
+                    TunnelType::Local | TunnelType::Remote => (
+                        normalize_ssh_host(&inline_rule.dest_host),
+                        inline_rule.dest_port,
+                    ),
+                };
+                let spec = TunnelSpec {
+                    id: format!("ephemeral-{}", Uuid::new_v4()),
+                    name: inline_rule.name.trim().to_string(),
+                    host_id: ssh.info.host_id.clone(),
+                    tunnel_type: inline_rule.tunnel_type,
+                    listen_host,
+                    listen_port: inline_rule.listen_port,
+                    dest_host,
+                    dest_port,
+                    auto_reconnect: false,
+                    ephemeral: true,
+                };
+                let status = core
+                    .tunnels
+                    .start_multiplexed(
+                        spec,
+                        sid,
+                        Arc::clone(ssh),
+                        events,
+                        Arc::clone(&core.diagnostics),
+                    )
+                    .await?;
+                return Ok(serde_json::to_value(status)?);
+            }
+
+            let tunnel_id = req
+                .tunnel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("缺少必需参数: tunnelId"))?;
+            let rule = core.db.get_tunnel(tunnel_id)?;
+            let spec = TunnelSpec::from_rule(&rule);
+            let host = core.db.get_host(&rule.host_id)?;
+
+            if let Some(sid) = ssh_sid {
+                let sess = get_session(core, &sid)?;
+                let ssh = sess
+                    .as_ssh()
+                    .ok_or_else(|| anyhow!("本地终端会话不支持 SSH 隧道转发"))?;
+                if ssh.info.host_id.as_deref() != Some(host.id.as_str())
+                    || ssh.info.address != host.address || ssh.info.port != host.port
+                    || ssh.info.username != host.username
+                {
+                    return Err(anyhow!("隧道主机与 SSH 会话不一致，请重新连接或独立启动"));
+                }
+                let status = core.tunnels.start_multiplexed(
+                    spec, sid, Arc::clone(ssh), events, Arc::clone(&core.diagnostics),
+                ).await?;
+                return Ok(serde_json::to_value(status)?);
+            }
+
+            let status = core
+                .tunnels
+                .start_standalone(
+                    spec,
+                    host,
+                    req.password.filter(|p| !p.is_empty()),
+                    req.share_connection,
+                    Arc::clone(&core.db),
+                    Arc::clone(&core.trust_broker),
+                    events,
+                    Arc::clone(&core.diagnostics),
+                )
+                .await?;
+            Ok(serde_json::to_value(status)?)
+        }
+        "stopTunnel" => {
+            let tunnel_id = req_str(&payload, "tunnelId")?;
+            if let Some(status) = core.tunnels.stop_tunnel(&tunnel_id).await {
+                Ok(serde_json::to_value(status)?)
+            } else {
+                Ok(serde_json::to_value(TunnelStatusEvent {
+                    run_id: 0,
+                    revision: 0,
+                    shared: false,
+                    tunnel_id,
+                    host_id: None,
+                    ssh_session_id: None,
+                    name: String::new(),
+                    tunnel_type: TunnelType::Local,
+                    listen_host: String::new(),
+                    listen_port: 0,
+                    bound_port: 0,
+                    dest_host: String::new(),
+                    dest_port: 0,
+                    ephemeral: false,
+                    state: TunnelRuntimeState::Stopped,
+                    message: None,
+                    reason: None,
+                    active_connections: 0,
+                    total_connections: 0,
+                    bytes_up: 0,
+                    bytes_down: 0,
+                    started_at_ms: None,
+                })?)
+            }
+        }
+        "stopAllTunnels" => {
+            let ssh_sid = payload
+                .get("sshSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let stopped = if let Some(sid) = ssh_sid {
+                core.tunnels.stop_tunnels_for_session(sid).await
+            } else {
+                core.tunnels.stop_all().await
+            };
+            Ok(json!({ "stopped": stopped }))
         }
         "listGroups" => Ok(serde_json::to_value(core.db.list_groups()?)?),
         "saveGroup" => {
@@ -849,6 +1114,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             clamp_keepalive_preferences(&mut prefs);
             let _guard = core.preferences_lock.lock();
             core.db.save_preferences(&prefs)?;
+            core.tunnels.apply_keepalive_preferences(&prefs);
             core.sftp_limiter.set_limit_bps(prefs.sftp_speed_limit_bps);
             for sftp in core.sftp_sessions.all_sessions() {
                 sftp.set_file_concurrency(prefs.sftp_concurrency.into());
@@ -1383,7 +1649,6 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "sendTerminalInput" => {
             let sid = req_str(&payload, "sessionId")?;
             let data = terminal_input_bytes(&payload)?;
-            let sess = get_session(core, &sid)?;
             let clear_selection = payload
                 .get("clearSelection")
                 .and_then(Value::as_bool)
@@ -1392,18 +1657,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .get("scrollToBottom")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if clear_selection || scroll_to_bottom {
-                if let Some(vt) = sess.vt() {
-                    if let Some(generation) = vt
-                        .prepare_for_input(clear_selection, scroll_to_bottom)
-                        .filter(|_| vt.is_visible())
-                    {
-                        events(CoreEvent::FrameDirty { session_id: sid, generation });
-                    }
-                }
-            }
-            sess.send_input(data).await?;
-            Ok(json!({ "ok": true }))
+            send_terminal_input(core, sid, data, clear_selection, scroll_to_bottom).await
         }
         "resizeTerminal" => {
             let sid = req_str(&payload, "sessionId")?;
@@ -1569,10 +1823,11 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "extractSelection" => {
             let sid = req_str(&payload, "sessionId")?;
             let sess = get_session(core, &sid)?;
-            let text = sess
-                .vt()
-                .map(|vt| vt.extract_selection_text())
-                .unwrap_or_default();
+            let text = if let Some(vt) = sess.vt().cloned() {
+                tokio::task::spawn_blocking(move || vt.extract_selection_text()).await?
+            } else {
+                String::new()
+            };
             Ok(json!({ "text": text }))
         }
         "searchTerminal" => {
@@ -1614,6 +1869,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "closeSession" => {
             let sid = req_str(&payload, "sessionId")?;
             core.trust_broker.cancel(&sid);
+            let _ = core.tunnels.stop_tunnels_for_session(&sid).await;
             if let Some(sftp) = core.sftp_sessions.detach_ssh_session(&sid) {
                 sftp.close().await;
             }

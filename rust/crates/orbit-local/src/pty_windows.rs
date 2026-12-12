@@ -3,6 +3,7 @@ use std::ffi::{c_void, OsStr};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
@@ -122,14 +123,14 @@ fn build_env_block(extra: &BTreeMap<String, String>) -> Vec<u16> {
 
 pub struct NativePty {
     hpc: Arc<Mutex<Option<SendHpcon>>>,
-    process: Arc<Mutex<Option<SendHandle>>>,
+    process: Arc<OwnedHandle>,
     in_write: Arc<Mutex<Option<SendHandle>>>,
     out_read: Mutex<Option<SendHandle>>,
 }
 
 pub struct PtyReader {
     out_read: SendHandle,
-    process: Arc<Mutex<Option<SendHandle>>>,
+    process: Arc<OwnedHandle>,
 }
 
 impl PtyReader {
@@ -157,8 +158,7 @@ impl PtyReader {
 
     /// Queries the exited child process status code after EOF.
     pub fn wait_exit_code(&self) -> Option<i32> {
-        let guard = self.process.lock();
-        let handle = guard.as_ref()?.0;
+        let handle = self.process.as_raw_handle();
         unsafe {
             let _ = WaitForSingleObject(handle, 400);
             let mut code: u32 = 0;
@@ -306,26 +306,22 @@ impl NativePty {
             CloseHandle(pi.hThread);
 
             let hpc_arc = Arc::new(Mutex::new(Some(SendHpcon(hpc))));
-            let proc_arc = Arc::new(Mutex::new(Some(SendHandle(pi.hProcess))));
+            let proc_arc = Arc::new(OwnedHandle::from_raw_handle(pi.hProcess));
             let in_write_arc = Arc::new(Mutex::new(Some(SendHandle(in_write))));
 
             // Watch child process termination so ClosePseudoConsole always unblocks
             // the reader pipe even if a detached grandchild inherited console handles.
             let watcher_proc = Arc::clone(&proc_arc);
             let watcher_hpc = Arc::clone(&hpc_arc);
-            let raw_proc = SendHandle(pi.hProcess);
             std::thread::Builder::new()
                 .name("orbit-conpty-wait".into())
                 .spawn(move || {
-                    let proc_handle = raw_proc;
-                    WaitForSingleObject(proc_handle.0, INFINITE);
+                    WaitForSingleObject(watcher_proc.as_raw_handle(), INFINITE);
                     // Brief drain window so trailing shell output flushes cleanly.
                     std::thread::sleep(std::time::Duration::from_millis(60));
                     if let Some(h) = watcher_hpc.lock().take() {
                         ClosePseudoConsole(h.0);
                     }
-                    // Keep watcher_proc alive for exit code query until NativePty drops/closes.
-                    let _ = watcher_proc;
                 })
                 .ok();
 
@@ -371,7 +367,7 @@ impl NativePty {
                 )));
             }
             if written == 0 {
-                break;
+                return Err(LocalError::Io("本地终端写入未取得进展".into()));
             }
             offset += written as usize;
         }
@@ -397,24 +393,21 @@ impl NativePty {
     }
 
     pub fn close(&self) {
-        if let Some(in_h) = self.in_write.lock().take() {
-            unsafe {
-                CloseHandle(in_h.0);
-            }
-        }
-        if let Some(proc_h) = self.process.lock().take() {
-            unsafe {
-                let mut code: u32 = 0;
-                if GetExitCodeProcess(proc_h.0, &mut code) != 0 && code == STILL_ACTIVE as u32 {
-                    TerminateProcess(proc_h.0, 0);
-                }
-                CloseHandle(proc_h.0);
+        // Break any blocked pipe write before acquiring its mutex. The watcher
+        // and reader independently keep the process handle alive.
+        unsafe {
+            let handle = self.process.as_raw_handle();
+            if WaitForSingleObject(handle, 0) == windows_sys::Win32::Foundation::WAIT_TIMEOUT {
+                TerminateProcess(handle, 0);
             }
         }
         if let Some(hpc) = self.hpc.lock().take() {
             unsafe {
                 ClosePseudoConsole(hpc.0);
             }
+        }
+        if let Some(in_h) = self.in_write.lock().take() {
+            unsafe { CloseHandle(in_h.0); }
         }
         if let Some(out_h) = self.out_read.lock().take() {
             unsafe {

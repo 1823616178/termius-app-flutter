@@ -188,14 +188,18 @@ class OrbitBridge {
 
   Pointer<Uint8> _snapshotBuf = calloc<Uint8>(256 * 1024);
   int _snapshotBufCap = 256 * 1024;
-  String? _cachedSnapshotSid;
-  Pointer<Utf8> _cachedSnapshotSidPtr = nullptr;
+  final _sessionIds = <String, Pointer<Utf8>>{};
+
+  Pointer<Utf8> _sessionPointer(String sid) =>
+      _sessionIds.putIfAbsent(sid, () => sid.toNativeUtf8());
 
   Stream<Map<String, dynamic>> get events => _eventsController.stream;
 
   static OrbitBridge open() {
     final lib = _loadDynamicLibrary();
-    return OrbitBridge._(lib);
+    return lib.providesSymbol('orbit_send_terminal_input')
+        ? _BinaryOrbitBridge(lib)
+        : OrbitBridge._(lib);
   }
 
   static DynamicLibrary _loadDynamicLibrary() {
@@ -397,6 +401,8 @@ class OrbitBridge {
       if (sid is String) {
         _snapshotRings.remove(sid);
         _nativeSnapshots.remove(sid);
+        final ptr = _sessionIds.remove(sid);
+        if (ptr != null) malloc.free(ptr);
       }
     }
     final reqId = _nextReqId++;
@@ -422,14 +428,7 @@ class OrbitBridge {
   /// Returns `null` if viewport generation has not changed since [lastGeneration].
   ViewportSnapshot? getViewportSnapshot(String sessionId, int lastGeneration, {void Function()? onBusy}) {
     if (_disposed || !_initialized) return null;
-    if (_cachedSnapshotSid != sessionId || _cachedSnapshotSidPtr == nullptr) {
-      if (_cachedSnapshotSidPtr != nullptr) {
-        calloc.free(_cachedSnapshotSidPtr);
-      }
-      _cachedSnapshotSid = sessionId;
-      _cachedSnapshotSidPtr = sessionId.toNativeUtf8();
-    }
-    final idPtr = _cachedSnapshotSidPtr;
+    final idPtr = _sessionPointer(sessionId);
     final update = _updateViewport;
     if (onBusy != null && update != null) {
       return _nativeSnapshots.putIfAbsent(sessionId, _NativeSnapshotRing.new)
@@ -510,12 +509,84 @@ class OrbitBridge {
       _eventCallable.close();
       _respCallable.close();
     }
-    if (_cachedSnapshotSidPtr != nullptr) {
-      calloc.free(_cachedSnapshotSidPtr);
-      _cachedSnapshotSidPtr = nullptr;
-      _cachedSnapshotSid = null;
+    for (final ptr in _sessionIds.values) {
+      malloc.free(ptr);
     }
+    _sessionIds.clear();
     calloc.free(_snapshotBuf);
     _eventsController.close();
+  }
+}
+
+typedef _SendInputNative = Int32 Function(
+    Uint64, Pointer<Utf8>, Pointer<Uint8>, UintPtr, Uint8);
+typedef _SendInputDart = int Function(
+    int, Pointer<Utf8>, Pointer<Uint8>, int, int);
+
+// Keep the public bridge interface compatible with older libraries and test doubles.
+extension TerminalInputBridge on OrbitBridge {
+  bool get supportsBinaryInput => this is _BinaryOrbitBridge;
+
+  Future<dynamic> sendTerminalBytes(
+    String sessionId,
+    Uint8List bytes, {
+    String? originalText,
+    bool clearSelection = false,
+    bool scrollToBottom = true,
+  }) {
+    final bridge = this;
+    if (bridge is _BinaryOrbitBridge) {
+      final flags = (clearSelection ? 1 : 0) | (scrollToBottom ? 2 : 0);
+      return bridge._sendBytes(sessionId, bytes, flags);
+    }
+    return invoke('sendTerminalInput', {
+      'sessionId': sessionId,
+      if (originalText != null) 'data': originalText else 'dataBytes': bytes,
+      if (clearSelection) 'clearSelection': true,
+      'scrollToBottom': scrollToBottom,
+    });
+  }
+}
+
+class _BinaryOrbitBridge extends OrbitBridge {
+  _BinaryOrbitBridge(super.lib)
+      : _sendInput = lib.lookupFunction<_SendInputNative, _SendInputDart>(
+          'orbit_send_terminal_input',
+        ),
+        super._();
+
+  final _SendInputDart _sendInput;
+  static const _scratchSize = 4096;
+  final _scratch = malloc<Uint8>(_scratchSize);
+
+  Future<dynamic> _sendBytes(String sid, Uint8List bytes, int flags) {
+    if (_disposed || !_initialized) {
+      return Future.error(StateError('OrbitBridge is unavailable'));
+    }
+    // Rust owns a copy before returning. No await or callback can reuse the
+    // scratch space while it is borrowed by this synchronous call.
+    final temporary = bytes.length > _scratchSize;
+    final ptr = temporary ? malloc<Uint8>(bytes.length) : _scratch;
+    final id = _nextReqId++;
+    final completer = Completer<dynamic>();
+    try {
+      ptr.asTypedList(bytes.length).setAll(0, bytes);
+      _pending[id] = completer;
+      if (_sendInput(id, _sessionPointer(sid), ptr, bytes.length, flags) != 0) {
+        throw StateError('Terminal input request rejected');
+      }
+    } catch (error, stack) {
+      _pending.remove(id);
+      completer.completeError(error, stack);
+    } finally {
+      if (temporary) malloc.free(ptr);
+    }
+    return completer.future;
+  }
+
+  @override
+  void _releaseResources() {
+    malloc.free(_scratch);
+    super._releaseResources();
   }
 }

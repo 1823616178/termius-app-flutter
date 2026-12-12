@@ -71,6 +71,204 @@ class HostGroupModel {
       );
 }
 
+class TunnelRuleModel {
+  const TunnelRuleModel({
+    required this.id,
+    required this.name,
+    required this.hostId,
+    this.groupId,
+    required this.type,
+    required this.listenHost,
+    required this.listenPort,
+    required this.destHost,
+    required this.destPort,
+    this.destServerId = '',
+    this.autoReconnect = true,
+    this.enabled = false,
+    this.notes = '',
+    this.updatedAt = '',
+  });
+
+  final String id;
+  final String name;
+  final String hostId;
+  final String? groupId;
+  final String type; // 'L' | 'R' | 'D'
+  final String listenHost;
+  final int listenPort;
+  final String destHost;
+  final int destPort;
+  final String destServerId;
+  final bool autoReconnect;
+  final bool enabled;
+  final String notes;
+  final String updatedAt;
+
+  bool get isLocal => type == 'L';
+  bool get isRemote => type == 'R';
+  bool get isDynamic => type == 'D';
+  String get typeFlag => '-$type';
+
+  String listenEndpoint({int? boundPort}) {
+    final host = listenHost.trim().isEmpty ? '127.0.0.1' : listenHost.trim();
+    final port = (boundPort != null && boundPort > 0) ? boundPort : listenPort;
+    return formatHostPort(host, port);
+  }
+
+  String get destEndpoint => isDynamic ? '' : formatHostPort(destHost, destPort);
+
+  String copyableAddress({int? boundPort}) {
+    final ep = listenEndpoint(boundPort: boundPort);
+    return isDynamic ? 'socks5://$ep' : ep;
+  }
+
+  String openSshCommand({HostModel? host, String? username, String? address, int? port, int? boundPort}) {
+    final u = host?.username ?? username ?? 'user';
+    final a = host?.address ?? address ?? '<host>';
+    final p = host?.port ?? port ?? 22;
+    final lp = (boundPort != null && boundPort > 0) ? boundPort : listenPort;
+    final lh = listenHost.trim().isEmpty ? '127.0.0.1' : listenHost.trim();
+    final portFlag = p == 22 ? '' : ' -p $p';
+    if (isDynamic) {
+      return 'ssh -N -D ${formatHostPort(lh, lp)} $u@$a$portFlag';
+    }
+    return 'ssh -N -$type ${formatHostPort(lh, lp)}:${formatHostPort(destHost, destPort)} $u@$a$portFlag';
+  }
+
+  factory TunnelRuleModel.fromJson(Map<String, dynamic> j) => TunnelRuleModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        hostId: j['hostId'] as String? ?? '',
+        groupId: j['groupId'] as String?,
+        type: (j['type'] as String? ?? 'L').toUpperCase(),
+        listenHost: j['listenHost'] as String? ?? '127.0.0.1',
+        listenPort: (j['listenPort'] as num?)?.toInt() ?? 0,
+        destHost: j['destHost'] as String? ?? '',
+        destPort: (j['destPort'] as num?)?.toInt() ?? 0,
+        destServerId: j['destServerId'] as String? ?? '',
+        autoReconnect: j['autoReconnect'] as bool? ?? true,
+        enabled: j['enabled'] as bool? ?? false,
+        notes: j['notes'] as String? ?? '',
+        updatedAt: j['updatedAt'] as String? ?? '',
+      );
+
+  Map<String, dynamic> toInputJson() => {
+        if (id.isNotEmpty) 'id': id,
+        'name': name,
+        'hostId': hostId,
+        if (groupId != null) 'groupId': groupId,
+        'type': type,
+        'listenHost': listenHost,
+        'listenPort': listenPort,
+        'destHost': destHost,
+        'destPort': destPort,
+        'destServerId': destServerId,
+        'autoReconnect': autoReconnect,
+        'enabled': enabled,
+        'notes': notes,
+      };
+}
+
+class TunnelStatusModel {
+  const TunnelStatusModel({
+    required this.tunnelId,
+    this.runId = 0,
+    this.revision = 0,
+    this.shared = false,
+    this.hostId,
+    this.sshSessionId,
+    required this.name,
+    required this.type,
+    required this.listenHost,
+    required this.listenPort,
+    required this.boundPort,
+    required this.destHost,
+    required this.destPort,
+    this.ephemeral = false,
+    required this.state,
+    this.message,
+    this.reason,
+    this.activeConnections = 0,
+    this.totalConnections = 0,
+    this.bytesUp = 0,
+    this.bytesDown = 0,
+    this.startedAtMs,
+  });
+
+  final String tunnelId;
+  final int runId;
+  final int revision;
+  final bool shared;
+  final String? hostId;
+  final String? sshSessionId;
+  final String name;
+  final String type; // 'L' | 'R' | 'D'
+  final String listenHost;
+  final int listenPort;
+  final int boundPort;
+  final String destHost;
+  final int destPort;
+  final bool ephemeral;
+  final String state; // 'stopped' | 'starting' | 'running' | 'reconnecting' | 'error'
+  final String? message;
+  final String? reason;
+  final int activeConnections;
+  final int totalConnections;
+  final int bytesUp;
+  final int bytesDown;
+  final int? startedAtMs;
+
+  bool get isRunning => state == 'running';
+  bool get isActive => const {'running', 'starting', 'reconnecting', 'stopping'}.contains(state);
+  bool get isMultiplexed => sshSessionId != null && sshSessionId!.isNotEmpty;
+  int get effectiveListenPort => boundPort > 0 ? boundPort : listenPort;
+  bool get isLocal => type == 'L';
+  bool get isRemote => type == 'R';
+  bool get isDynamic => type == 'D';
+
+  String get listenEndpoint {
+    final host = listenHost.trim().isEmpty ? '127.0.0.1' : listenHost.trim();
+    return formatHostPort(host, effectiveListenPort);
+  }
+
+  String get destEndpoint => isDynamic ? '' : formatHostPort(destHost, destPort);
+
+  String get copyableAddress => isDynamic ? 'socks5://$listenEndpoint' : listenEndpoint;
+
+  factory TunnelStatusModel.fromJson(Map<String, dynamic> j) => TunnelStatusModel(
+        tunnelId: j['tunnelId'] as String? ?? '',
+        runId: (j['runId'] as num?)?.toInt() ?? 0,
+        revision: (j['revision'] as num?)?.toInt() ?? 0,
+        shared: j['shared'] == true,
+        hostId: j['hostId'] as String?,
+        sshSessionId: j['sshSessionId'] as String?,
+        name: j['name'] as String? ?? '',
+        type: (j['type'] as String? ?? 'L').toUpperCase(),
+        listenHost: j['listenHost'] as String? ?? '127.0.0.1',
+        listenPort: (j['listenPort'] as num?)?.toInt() ?? 0,
+        boundPort: (j['boundPort'] as num?)?.toInt() ?? 0,
+        destHost: j['destHost'] as String? ?? '',
+        destPort: (j['destPort'] as num?)?.toInt() ?? 0,
+        ephemeral: j['ephemeral'] as bool? ?? false,
+        state: j['state'] as String? ?? 'stopped',
+        message: j['message'] as String?,
+        reason: j['reason'] as String?,
+        activeConnections: (j['activeConnections'] as num?)?.toInt() ?? 0,
+        totalConnections: (j['totalConnections'] as num?)?.toInt() ?? 0,
+        bytesUp: (j['bytesUp'] as num?)?.toInt() ?? 0,
+        bytesDown: (j['bytesDown'] as num?)?.toInt() ?? 0,
+        startedAtMs: (j['startedAtMs'] as num?)?.toInt(),
+      );
+}
+
+String formatHostPort(String host, int port) {
+  final h = host.trim();
+  if (h.contains(':') && !h.startsWith('[')) {
+    return '[$h]:$port';
+  }
+  return '$h:$port';
+}
+
 class KnownHostModel {
   const KnownHostModel({
     required this.hostKey,
@@ -422,6 +620,8 @@ class BootstrapModel {
     required this.agentAvailable,
     required this.legacyDbDetected,
     this.localShells = const [],
+    this.tunnels = const [],
+    this.tunnelStatuses = const [],
   });
 
   final String platform;
@@ -434,6 +634,8 @@ class BootstrapModel {
   final bool agentAvailable;
   final bool legacyDbDetected;
   final List<LocalShellProfileModel> localShells;
+  final List<TunnelRuleModel> tunnels;
+  final List<TunnelStatusModel> tunnelStatuses;
 
   factory BootstrapModel.fromJson(Map<String, dynamic> j) {
     final enc = j['encryption'] as Map<String, dynamic>? ?? const {};
@@ -456,6 +658,14 @@ class BootstrapModel {
       localShells: (j['localShells'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(LocalShellProfileModel.fromJson)
+          .toList(),
+      tunnels: (j['tunnels'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TunnelRuleModel.fromJson)
+          .toList(),
+      tunnelStatuses: (j['tunnelStatuses'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TunnelStatusModel.fromJson)
           .toList(),
     );
   }

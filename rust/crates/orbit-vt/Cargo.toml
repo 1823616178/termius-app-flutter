@@ -8,3 +8,6 @@ alacritty_terminal.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true
+memchr = "2"
+tokio.workspace = true
+tokio-util.workspace = true

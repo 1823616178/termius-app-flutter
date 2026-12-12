@@ -151,4 +151,82 @@ mod tests {
         assert_eq!(sanitize_download_filename("a/b/hello:world?.bin"), "hello_world_.bin");
         assert_eq!(format_unix_permissions(0o755, SftpEntryKind::Directory), "drwxr-xr-x");
     }
+
+    #[test]
+    fn tunnel_validation_and_sqlite_crud_roundtrip() {
+        use crate::models::{TunnelRuleInput, TunnelType};
+        use crate::validation::validate_tunnel_input;
+
+        let dir = tempdir().unwrap();
+        let db = OrbitDb::open(&dir.path().join("orbit.sqlite"), Arc::new(TestVault)).unwrap();
+
+        let local_in = TunnelRuleInput {
+            id: None,
+            name: "Postgres Local".into(),
+            host_id: "host-1".into(),
+            group_id: None,
+            tunnel_type: TunnelType::Local,
+            listen_host: "127.0.0.1".into(),
+            listen_port: 15432,
+            dest_host: "127.0.0.1".into(),
+            dest_port: 5432,
+            dest_server_id: String::new(),
+            auto_reconnect: true,
+            enabled: false,
+            notes: "dev db".into(),
+        };
+        assert!(validate_tunnel_input(&local_in, true).is_ok());
+
+        let mut bad_local = local_in.clone();
+        bad_local.listen_port = 0;
+        assert!(validate_tunnel_input(&bad_local, true).is_err());
+
+        let saved_local = db.save_tunnel(&local_in).unwrap();
+        assert_eq!(saved_local.tunnel_type, TunnelType::Local);
+        assert_eq!(saved_local.listen_port, 15432);
+        assert_eq!(saved_local.dest_port, 5432);
+
+        let socks_in = TunnelRuleInput {
+            id: None,
+            name: "SOCKS5 Proxy".into(),
+            host_id: "host-1".into(),
+            group_id: None,
+            tunnel_type: TunnelType::Dynamic,
+            listen_host: "127.0.0.1".into(),
+            listen_port: 1080,
+            dest_host: "ignored.example".into(),
+            dest_port: 9999,
+            dest_server_id: String::new(),
+            auto_reconnect: true,
+            enabled: false,
+            notes: String::new(),
+        };
+        let saved_socks = db.save_tunnel(&socks_in).unwrap();
+        assert_eq!(saved_socks.tunnel_type, TunnelType::Dynamic);
+        assert_eq!(saved_socks.dest_host, "");
+        assert_eq!(saved_socks.dest_port, 0);
+
+        let remote_in = TunnelRuleInput {
+            id: None,
+            name: "Remote Webhook".into(),
+            host_id: "host-1".into(),
+            group_id: None,
+            tunnel_type: TunnelType::Remote,
+            listen_host: "0.0.0.0".into(),
+            listen_port: 0, // server-assigned port allowed for -R
+            dest_host: "127.0.0.1".into(),
+            dest_port: 3000,
+            dest_server_id: String::new(),
+            auto_reconnect: false,
+            enabled: false,
+            notes: String::new(),
+        };
+        let saved_remote = db.save_tunnel(&remote_in).unwrap();
+        assert_eq!(saved_remote.listen_port, 0);
+        assert_eq!(saved_remote.dest_port, 3000);
+
+        assert_eq!(db.list_tunnels().unwrap().len(), 3);
+        assert!(db.delete_tunnel(&saved_local.id).unwrap());
+        assert_eq!(db.list_tunnels().unwrap().len(), 2);
+    }
 }

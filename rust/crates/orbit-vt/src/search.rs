@@ -5,6 +5,7 @@ use regex::{Regex, RegexBuilder};
 use std::sync::atomic::Ordering;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::collections::HashMap;
+use std::sync::Arc;
 use alacritty_terminal::index::Column;
 
 const SEARCH_PAGE_ROWS: usize = 64;
@@ -22,6 +23,8 @@ struct CellSpan {
     byte_end: usize,
     col: usize,
     width: usize,
+    // Consecutive wide glyphs of equal byte/cell width form one span.
+    stride: usize,
 }
 
 impl SearchLine {
@@ -54,10 +57,12 @@ impl SearchLine {
             return byte;
         }
         let span = &self.special[i - 1];
+        let glyph = (byte.min(span.byte_end) - span.byte_start) / span.stride;
+        let col = span.col + glyph * span.width;
         if byte < span.byte_end {
-            if end { span.col + span.width - 1 } else { span.col }
+            if end { col + span.width - 1 } else { col }
         } else {
-            span.col + span.width + (byte - span.byte_end)
+            col + (byte - span.byte_end)
         }
     }
 
@@ -83,6 +88,7 @@ fn append_row(row: &Row<Cell>, text: &mut String, spans: &mut Vec<CellSpan>) -> 
             || cell.zerowidth().is_some_and(|marks| !marks.is_empty())
     }).map_or(0, |last| last + 1);
     let base = text.len();
+    let mut run_start = None;
     for (col, cell) in cells[..used].iter().enumerate() {
         if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
             continue;
@@ -94,12 +100,20 @@ fn append_row(row: &Row<Cell>, text: &mut String, spans: &mut Vec<CellSpan>) -> 
         }
         let width = if cell.flags.contains(CellFlags::WIDE_CHAR) { 2 } else { 1 };
         if text.len() - start != 1 || width != 1 {
-            spans.push(CellSpan {
-                byte_start: start - base,
-                byte_end: text.len() - base,
-                col,
-                width,
-            });
+            let stride = text.len() - start;
+            let byte_start = start - base;
+            let byte_end = text.len() - base;
+            if let Some((next_col, prev_stride, prev_width)) = run_start {
+                if (next_col, prev_stride, prev_width) == (col, stride, width) {
+                    spans.last_mut().unwrap().byte_end = byte_end;
+                    run_start = Some((col + width, stride, width));
+                    continue;
+                }
+            }
+            spans.push(CellSpan { byte_start, byte_end, col, width, stride });
+            run_start = Some((col + width, stride, width));
+        } else {
+            run_start = None;
         }
     }
     cells.len() - used
@@ -124,10 +138,12 @@ struct CapturedRow {
     text_end: usize,
     spans_end: usize,
     padding: usize,
+    wrapped: bool,
+    has_leading_spacer: bool,
 }
 
-struct SearchImage {
-    revision: u64,
+pub(super) struct SearchImage {
+    pub(super) revision: u64,
     layout: u64,
     first: i32,
     text: String,
@@ -136,28 +152,65 @@ struct SearchImage {
 }
 
 impl SearchImage {
-    fn capture(state: &InnerState) -> Self {
+    fn new(state: &InnerState) -> Self {
         let term = &state.term;
-        let first = term.topmost_line().0;
-        let mut image = Self {
+        Self {
             revision: state.content_revision,
             layout: state.layout_revision,
-            first,
-            text: String::new(),
+            first: term.topmost_line().0,
+            text: String::with_capacity((term.total_lines() * term.columns()).min(2 * 1024 * 1024)),
             spans: Vec::new(),
             rows: Vec::with_capacity(term.total_lines()),
-        };
-        for line in first..=term.bottommost_line().0 {
+        }
+    }
+
+    fn append(&mut self, state: &InnerState, count: usize) {
+        let term = &state.term;
+        let first = self.first + self.rows.len() as i32;
+        for line in first..first + count as i32 {
             let row = &term.grid()[Line(line)];
-            let padding = append_row(row, &mut image.text, &mut image.spans);
-            image.rows.push(CapturedRow {
+            let padding = append_row(row, &mut self.text, &mut self.spans);
+            let last = row[Column(term.columns() - 1)].flags;
+            self.rows.push(CapturedRow {
                 key: row_key(row),
-                text_end: image.text.len(),
-                spans_end: image.spans.len(),
+                text_end: self.text.len(),
+                spans_end: self.spans.len(),
                 padding,
+                wrapped: last.contains(CellFlags::WRAPLINE),
+                has_leading_spacer: last.contains(CellFlags::LEADING_WIDE_CHAR_SPACER),
             });
         }
+    }
+
+    fn capture(state: &InnerState) -> Self {
+        let mut image = Self::new(state);
+        image.append(state, state.term.total_lines());
         image
+    }
+
+    fn cacheable(&self) -> bool {
+        self.text.capacity() + self.rows.capacity() * std::mem::size_of::<CapturedRow>()
+            + self.spans.capacity() * std::mem::size_of::<CellSpan>() <= 8 * 1024 * 1024
+    }
+
+    // The compact image can also serve full-line copies without touching the grid.
+    pub(super) fn copy_lines(&self, start: i32, end: i32) -> Option<String> {
+        let mut out = String::with_capacity(self.text.len().min(256 * 1024));
+        for line in start..=end {
+            let i = usize::try_from(line - self.first).ok()?;
+            let row = self.rows.get(i)?;
+            if row.has_leading_spacer { return None; }
+            let from = if i == 0 { 0 } else { self.rows[i-1].text_end };
+            let text = &self.text[from..row.text_end];
+            if line < end && row.wrapped {
+                out.push_str(text);
+                out.extend(std::iter::repeat_n(' ', row.padding));
+            } else {
+                out.push_str(text.trim_end());
+                if line < end { out.push('\n'); }
+            }
+        }
+        Some(out)
     }
 
     fn scan(&self, regex: &Regex, matches: &mut Vec<SearchMatch>, current: impl Fn() -> bool) -> bool {
@@ -185,7 +238,29 @@ impl SearchImage {
 }
 
 impl InnerState {
+    fn damage_highlights(&mut self, active_only: bool) {
+        if self.search_matches.is_empty() || self.damage_base == 0 { return; }
+        let offset = self.term.grid().display_offset() as i32;
+        self.search_damage.resize(self.term.screen_lines(), false);
+        for row in 0..self.term.screen_lines() {
+            let line = row as i32 - offset;
+            let source = match &self.search_rows {
+                Some(origins) => origins.get(&self.term.grid()[Line(line)]),
+                None => Some(line),
+            };
+            let Some(source) = source else { continue; };
+            let hit = if active_only {
+                self.active_search.is_some_and(|i| self.search_matches[i].line == source)
+            } else {
+                self.search_matches.binary_search_by_key(&source, |m| m.line).is_ok()
+            };
+            if hit { self.search_damage[row] = true; }
+        }
+    }
+
     pub(super) fn invalidate_search(&mut self) {
+        self.damage_base = 0;
+        self.history = None;
         self.content_revision = self.content_revision.wrapping_add(1);
         self.cached_query = None;
         self.layout_revision = self.layout_revision.wrapping_add(1);
@@ -261,45 +336,30 @@ impl HeadlessTerminal {
         }
         state.search_request = request;
         if state.cached_query.as_ref() == Some(query) {
+            state.damage_highlights(true);
             let result = state.select_match(step);
-            state.damage_base = 0;
+            state.damage_highlights(true);
             self.generation.fetch_add(1, Ordering::AcqRel);
             return Some(result);
         }
-        let revision = state.content_revision;
-        let mut first = state.term.topmost_line().0;
-        let bottom = state.term.bottommost_line().0;
         drop(state);
 
-        let mut matches = Vec::new();
+        let matches = Vec::new();
         if let Some(regex) = compile(query) {
-            // Only one history image per terminal, including when Flutter supersedes a search.
-            // Never acquire this gate while holding the VT mutex.
+            // Serialize image construction, but let new requests cancel stale work
+            // before they wait for the worker. Do not wait for it under the VT lock.
             let _worker = self.search_worker.lock();
-            let mut page: Vec<SearchLine> = (0..SEARCH_PAGE_ROWS).map(|_| SearchLine::default()).collect();
-            loop {
+            let image = {
                 let state = self.inner.lock();
-                if state.search_request != request {
-                    return None;
-                }
-                if state.content_revision != revision {
-                    let image = SearchImage::capture(&state);
-                    drop(state);
-                    return self.search_captured(image, &regex, query, request, step, matches);
-                }
-                if first > bottom {
-                    return Some(self.finish_search(state, query, matches, step));
-                }
-                let count = page.len().min((bottom - first + 1) as usize);
-                for (i, row) in page[..count].iter_mut().enumerate() {
-                    row.read(&state.term.grid()[Line(first + i as i32)]);
-                }
+                if state.search_request != request { return None; }
+                let cached = state.history.as_ref().filter(|h| h.revision == state.content_revision).cloned();
                 drop(state);
-                for (i, row) in page[..count].iter().enumerate() {
-                    row.collect(&regex, first + i as i32, &mut matches);
+                match cached {
+                    Some(image) => image,
+                    None => self.capture_paged(request)?,
                 }
-                first += count as i32;
-            }
+            };
+            return self.search_captured(image, &regex, query, request, step, matches);
         }
         let state = self.inner.lock();
         if state.search_request != request {
@@ -308,9 +368,25 @@ impl HeadlessTerminal {
         Some(self.finish_search(state, query, matches, step))
     }
 
+    fn capture_paged(&self, request: u64) -> Option<Arc<SearchImage>> {
+        let mut image = SearchImage::new(&self.inner.lock());
+        loop {
+            let state = self.inner.lock();
+            if state.search_request != request { return None; }
+            // A streaming writer changed the grid between pages. Take one
+            // consistent image rather than mix revisions or retry forever.
+            if image.revision != state.content_revision {
+                return Some(Arc::new(SearchImage::capture(&state)));
+            }
+            let remaining = state.term.total_lines() - image.rows.len();
+            image.append(&state, remaining.min(SEARCH_PAGE_ROWS));
+            if remaining <= SEARCH_PAGE_ROWS { return Some(Arc::new(image)); }
+        }
+    }
+
     fn search_captured(
         &self,
-        mut image: SearchImage,
+        mut image: Arc<SearchImage>,
         regex: &Regex,
         query: &SearchQuery,
         request: u64,
@@ -319,39 +395,55 @@ impl HeadlessTerminal {
     ) -> Option<SearchResult> {
         loop {
             matches.clear();
-            if !image.scan(regex, &mut matches, || self.inner.lock().search_request == request) {
+            // Omitted padding is all ASCII spaces. For exact literals without
+            // spaces, a miss on the concatenated image proves a miss on every row.
+            let absent = !query.regex && query.case_sensitive && !query.pattern.contains(' ')
+                && memchr::memmem::find(image.text.as_bytes(), query.pattern.as_bytes()).is_none();
+            if !absent && !image.scan(regex, &mut matches, || self.inner.lock().search_request == request) {
                 return None;
             }
-            let origins = image.origins();
             let mut state = self.inner.lock();
             if state.search_request != request {
                 return None;
             }
             if state.layout_revision != image.layout {
-                image = SearchImage::capture(&state);
+                drop(state);
+                image = self.capture_paged(request)?;
                 continue;
             }
             if state.content_revision == image.revision {
+                if image.cacheable() { state.history = Some(image); }
                 return Some(self.finish_search(state, query, matches, step));
             }
+            drop(state);
+            let origins = image.origins();
+            let mut state = self.inner.lock();
+            if state.search_request != request { return None; }
+            if state.layout_revision != image.layout {
+                drop(state);
+                image = self.capture_paged(request)?;
+                continue;
+            }
+            state.damage_highlights(false);
             // The count is from one coherent image. Only a verified live row may receive focus.
             let result = state.select_from_image(&image, &origins, &matches, step);
             state.search_matches = matches;
             state.active_search = usize::try_from(result.active_index).ok();
             state.search_rows = Some(origins);
             state.cached_query = None;
-            state.damage_base = 0;
+            state.damage_highlights(false);
             self.generation.fetch_add(1, Ordering::AcqRel);
             return Some(result);
         }
     }
 
     fn finish_search(&self, mut state: parking_lot::MutexGuard<'_, InnerState>, query: &SearchQuery, matches: Vec<SearchMatch>, step: i32) -> SearchResult {
+        state.damage_highlights(false);
         state.search_rows = None;
         state.cached_query = Some(query.clone());
         state.search_matches = matches;
         let result = state.select_match(step);
-        state.damage_base = 0;
+        state.damage_highlights(false);
         self.generation.fetch_add(1, Ordering::AcqRel);
         result
     }
@@ -386,10 +478,38 @@ mod tests {
         u16::from_le_bytes(frame[pos..pos+2].try_into().unwrap())
     }
 
-    fn capture_request(vt: &HeadlessTerminal) -> (u64, SearchImage) {
+    #[test]
+    fn paged_copy_matches_cached_text_and_invalidates_after_output() {
+        for data in ["ASCII  spaces \r\n", "中文漢字e\u{301}   \r\n", "abc   xyz  abc     界\r\n", "wrapped line        more\r\n"] {
+            let vt = terminal();
+            vt.advance(data.repeat(150).as_bytes());
+            vt.select_all();
+            let cold = vt.extract_selection_text();
+            vt.search(&literal("missing"), 0);
+            assert!(vt.inner.lock().history.is_some());
+            assert_eq!(vt.extract_selection_text(), cold);
+            vt.advance(b"latest");
+            assert!(vt.inner.lock().history.is_none());
+            vt.select_all();
+            assert!(vt.extract_selection_text().contains("latest"));
+            vt.clear();
+            assert!(vt.inner.lock().history.is_none());
+        }
+    }
+
+    #[test]
+    fn adjacent_wide_runs_keep_byte_to_cell_mapping() {
+        let vt = terminal();
+        vt.advance("漢字界xyz日本語".as_bytes());
+        assert_eq!(vt.search(&literal("字界xyz日"), 0).total, 1);
+        let m = vt.inner.lock().search_matches[0];
+        assert_eq!((m.start_col, m.end_col), (2, 10));
+    }
+
+    fn capture_request(vt: &HeadlessTerminal) -> (u64, Arc<SearchImage>) {
         let mut state = vt.inner.lock();
         state.search_request += 1;
-        (state.search_request, SearchImage::capture(&state))
+        (state.search_request, Arc::new(SearchImage::capture(&state)))
     }
 
     #[test]

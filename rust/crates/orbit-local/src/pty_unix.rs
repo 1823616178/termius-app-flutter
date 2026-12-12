@@ -224,8 +224,6 @@ impl NativePty {
 
     pub fn close(&self) {
         self.master_fd.lock().take();
-        // Dropping writer File closes master_fd.
-        self.master_write.lock().take();
 
         if self.child_pid > 0 {
             unsafe {
@@ -236,6 +234,8 @@ impl NativePty {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Terminate the child before waiting for a blocked write.
+        self.master_write.lock().take();
     }
 }
 

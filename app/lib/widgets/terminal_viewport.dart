@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show Float32List, Int32List, Uint16List;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -141,6 +142,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   bool _linkModifierPressed = false;
   List<TerminalLinkMatch> _visibleLinks = const [];
   Timer? _visibleLinksTimer;
+  late bool _sniffLinks;
 
   // Touch vertical scrollback accumulator (mobile touch).
   bool _touchScrolling = false;
@@ -182,6 +184,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   @override
   void initState() {
     super.initState();
+    _sniffLinks = widget.controller.preferences.terminalLinkSniffing;
     PaintingBinding.instance.systemFonts.addListener(_onFontsChanged);
     _configureRendering(_resolveDevicePixelRatio());
     widget.pane.frameTick.addListener(_onFrameTick);
@@ -246,8 +249,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     } else if (!oldWidget.resizeActive && widget.resizeActive && _lastLayoutSize != null) {
       _scheduleResize(_lastLayoutSize!);
     }
-    if (!widget.controller.preferences.terminalLinkSniffing &&
-        (_hoveredLink != null || _visibleLinks.isNotEmpty)) {
+    final sniffLinks = widget.controller.preferences.terminalLinkSniffing;
+    if (sniffLinks && !_sniffLinks && isMobilePlatform) _scheduleVisibleLinksScan();
+    _sniffLinks = sniffLinks;
+    if (!sniffLinks && (_hoveredLink != null || _visibleLinks.isNotEmpty)) {
       _clearHoverLinkState();
       _visibleLinks = const [];
       _overlayTick.value++;
@@ -318,6 +323,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   void _pullSnapshot() {
     if (_snapshotSessionId != widget.pane.sessionId) {
       _rowPictures.clear();
+      _visibleLinksTimer?.cancel();
+      _visibleLinks = const [];
+      _clearHoverLinkState();
+      _lastPointerHoverCell = null;
       _snapshotSessionId = widget.pane.sessionId;
       _paintTick.value++;
       _overlayTick.value++;
@@ -353,19 +362,23 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _scrollbackOffset.value = snap.displayOffset;
       _syncImeCaretRect();
       if (!mounted) return;
+      final rowsChanged = snap.damageBase == 0 ||
+          snap.damageBase != previousGeneration ||
+          snap.firstChangedRow != snap.endChangedRow;
       final mouseReportChanged = prevMouseReport != snap.mouseReport;
       if (mouseReportChanged && snap.mouseReport && !_shiftModifierPressed && _hoveredLink != null) {
         _clearHoverLinkState();
-      } else if (_hoveredCell != null && _hoveredLink != null) {
+      } else if (_hoveredCell != null && _hoveredLink != null &&
+          (rowsChanged || mouseReportChanged || hasExplicitHyperlinkAt(snap, _hoveredCell!.$1, _hoveredCell!.$2))) {
         _refreshHoverLink(_hoveredCell!.$1, _hoveredCell!.$2);
       } else if (mouseReportChanged && !snap.mouseReport && _lastPointerHoverCell != null) {
         _refreshHoverLink(_lastPointerHoverCell!.$1, _lastPointerHoverCell!.$2);
       }
-      if (isMobilePlatform && widget.controller.preferences.terminalLinkSniffing) {
+      if (rowsChanged && isMobilePlatform && widget.controller.preferences.terminalLinkSniffing) {
         _scheduleVisibleLinksScan();
       }
       _overlayTick.value++;
-      if (snap.damageBase == 0 || snap.damageBase != previousGeneration || snap.firstChangedRow != snap.endChangedRow) {
+      if (rowsChanged) {
         _paintTick.value++;
       } else {
         _rowPictures.advanceCursor(previousGeneration, snap.generation);
@@ -942,14 +955,13 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   void _scheduleVisibleLinksScan() {
-    _visibleLinksTimer?.cancel();
+    if (_visibleLinksTimer?.isActive ?? false) return;
     _visibleLinksTimer = Timer(const Duration(milliseconds: 140), () {
       if (!mounted || !widget.controller.preferences.terminalLinkSniffing) return;
       final snap = _snapshot;
       if (snap == null) return;
       final next = detectVisibleLinks(snap);
-      if (next.length != _visibleLinks.length ||
-          (next.isNotEmpty && next.first != _visibleLinks.first)) {
+      if (!listEquals(next, _visibleLinks)) {
         _visibleLinks = next;
         _overlayTick.value++;
       }

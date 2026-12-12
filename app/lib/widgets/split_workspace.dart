@@ -9,6 +9,7 @@ import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
 import 'sftp_drawer.dart';
 import 'terminal_pane.dart';
+import 'tunnel_drawer.dart';
 import 'welcome_view.dart';
 import 'workspace_drag.dart';
 
@@ -331,12 +332,17 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compactDrawer = constraints.maxWidth < 760;
-        final drawerOpen = controller.sftpDrawerOpen;
+        final showSftpDrawer = controller.sftpDrawerOpen;
+        final showTunnelDrawer = !showSftpDrawer && controller.tunnelDrawerOpen;
+        final drawerOpen = showSftpDrawer || showTunnelDrawer;
         if (compactDrawer || !drawerOpen) _resizingDrawer = false;
         final drawerDuration = OrbitMotion.durationOf(context, OrbitMotion.modal);
         final drawerLayout = OrbitMotion.switcherLayoutOf(context);
+        final configuredWidth = showTunnelDrawer
+            ? controller.tunnelDrawerWidth
+            : controller.sftpDrawerWidth;
         final drawerTargetWidth = math.min(
-          controller.sftpDrawerWidth,
+          configuredWidth,
           constraints.maxWidth * 0.65,
         );
         const handleWidth = 4.0;
@@ -344,6 +350,17 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         final targetExtent = (!compactDrawer && drawerOpen) ? drawerExtent : 0.0;
         final baseResizeActive =
             !widget.resizePaused && controller.page == OrbitPage.workspace;
+        final Widget drawerBody = showTunnelDrawer
+            ? TunnelDrawer(controller: controller)
+            : SftpDrawer(controller: controller);
+
+        void closeActiveDrawer() {
+          if (showTunnelDrawer) {
+            controller.toggleTunnelDrawer();
+          } else if (showSftpDrawer) {
+            controller.toggleSftpDrawer();
+          }
+        }
 
         return Stack(
           fit: StackFit.expand,
@@ -396,10 +413,14 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                       }
                     },
                     onDelta: (dx) {
-                      controller.setSftpDrawerWidth(controller.sftpDrawerWidth - dx);
+                      if (showTunnelDrawer) {
+                        controller.setTunnelDrawerWidth(controller.tunnelDrawerWidth - dx);
+                      } else {
+                        controller.setSftpDrawerWidth(controller.sftpDrawerWidth - dx);
+                      }
                     },
                   ),
-                  Expanded(child: SftpDrawer(controller: controller)),
+                  Expanded(child: drawerBody),
                 ],
               ),
             ),
@@ -414,8 +435,8 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                     transitionBuilder: OrbitMotion.fadeTransitionOf(context),
                     child: drawerOpen
                         ? GestureDetector(
-                            key: const ValueKey('sftp-scrim'),
-                            onTap: () => controller.toggleSftpDrawer(),
+                            key: ValueKey(showTunnelDrawer ? 'tunnel-scrim' : 'sftp-scrim'),
+                            onTap: closeActiveDrawer,
                             child: const ColoredBox(color: Colors.black54),
                           )
                         : const SizedBox.shrink(),
@@ -451,14 +472,18 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                       },
                       child: drawerOpen
                           ? DecoratedBox(
-                              key: const ValueKey('sftp-drawer-compact'),
+                              key: ValueKey(
+                                showTunnelDrawer
+                                    ? 'tunnel-drawer-compact'
+                                    : 'sftp-drawer-compact',
+                              ),
                               decoration: BoxDecoration(
                                 border: Border(left: BorderSide(color: c.border)),
                                 boxShadow: const [
                                   BoxShadow(color: Colors.black54, blurRadius: 16),
                                 ],
                               ),
-                              child: SftpDrawer(controller: controller),
+                              child: drawerBody,
                             )
                           : const SizedBox.shrink(),
                     ),

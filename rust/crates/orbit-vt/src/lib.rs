@@ -1,4 +1,5 @@
 mod search;
+pub mod stream;
 pub mod themes;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -83,10 +84,14 @@ impl SelectionSpan {
         }
     }
 
-    fn contains(&self, line: i32, col: usize) -> bool {
+    fn columns_on_line(self, line: i32, cols: usize) -> Option<(usize, usize)> {
         let (a, b) = self.ordered();
-        (line, col) >= (a.line, a.col) && (line, col) <= (b.line, b.col)
+        (a.line <= line && line <= b.line).then(|| (
+            if line == a.line { a.col } else { 0 },
+            if line == b.line { b.col } else { cols - 1 },
+        ))
     }
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +205,25 @@ enum Osc7ScanState {
 
 impl Osc7Tracker {
     fn advance(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Only OSC introducers can start a directory report. Preserve a trailing
+        // ESC so a report split between reads is still recognized.
+        let mut bytes = bytes;
+        while !bytes.is_empty() {
+            if self.state == Osc7ScanState::Idle && bytes.len() >= 16 {
+                let Some(i) = memchr::memmem::find(bytes, b"\x1b]7;") else {
+                    self.state = if bytes.ends_with(b"\x1b]7") { Osc7ScanState::OscSemi }
+                        else if bytes.ends_with(b"\x1b]") { Osc7ScanState::OscCode0 }
+                        else if bytes.ends_with(b"\x1b") { Osc7ScanState::Esc }
+                        else { Osc7ScanState::Idle };
+                    return;
+                };
+                self.buf.clear();
+                self.state = Osc7ScanState::Body;
+                bytes = &bytes[i + 4..];
+                continue;
+            }
+            let b = bytes[0];
+            bytes = &bytes[1..];
             self.state = match self.state {
                 Osc7ScanState::Idle => {
                     if b == 0x1B {
@@ -352,11 +375,14 @@ struct InnerState {
     palette: TerminalPalette,
     min_contrast: f32,
     selection: Option<SelectionSpan>,
+    history: Option<Arc<search::SearchImage>>,
     content_revision: u64,
     layout_revision: u64,
     search_rows: Option<search::RowOrigins>,
     damage_base: u64,
     damaged_rows: Vec<usize>,
+    displayed_selection: Option<SelectionSpan>,
+    search_damage: Vec<bool>,
     search_request: u64,
     cached_query: Option<SearchQuery>,
     search_matches: Vec<SearchMatch>,
@@ -414,11 +440,14 @@ impl HeadlessTerminal {
                 palette: appearance.palette,
                 min_contrast: appearance.minimum_contrast,
                 selection: None,
+                history: None,
                 content_revision: 0,
                 layout_revision: 0,
                 search_rows: None,
                 damage_base: 0,
                 damaged_rows: Vec::new(),
+                displayed_selection: None,
+                search_damage: Vec::new(),
                 search_request: 0,
                 cached_query: None,
                 search_matches: Vec::new(),
@@ -513,6 +542,7 @@ impl HeadlessTerminal {
                 }
                 state.content_revision = state.content_revision.wrapping_add(1);
                 state.cached_query = None;
+                state.history = None;
                 any_dirty = true;
             }
             sync_deadline = deadline;
@@ -532,9 +562,18 @@ impl HeadlessTerminal {
 
     /// Flushes any active DEC `?2026` synchronized update buffer if its timeout has elapsed.
     pub fn flush_expired_sync(&self) -> Option<u64> {
+        self.flush_sync(false)
+    }
+
+    /// No more ESU bytes or timer ticks will arrive after EOF.
+    pub fn finish_stream(&self) -> u64 {
+        self.flush_sync(true).unwrap_or_else(|| self.generation())
+    }
+
+    fn flush_sync(&self, force: bool) -> Option<u64> {
         let mut state = self.inner.lock();
         let deadline = state.processor.sync_timeout().sync_timeout()?;
-        if std::time::Instant::now() < deadline {
+        if !force && std::time::Instant::now() < deadline {
             return None;
         }
         let alternate = state.term.mode().contains(TermMode::ALT_SCREEN);
@@ -549,6 +588,7 @@ impl HeadlessTerminal {
         }
         state.content_revision = state.content_revision.wrapping_add(1);
         state.cached_query = None;
+        state.history = None;
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -604,7 +644,6 @@ impl HeadlessTerminal {
         if !changed {
             return None;
         }
-        state.damage_base = 0;
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -617,6 +656,7 @@ impl HeadlessTerminal {
         } = *state;
         // ED 2 can move the visible screen into history. Erase history afterwards and
         // restore DECTCEM cursor visibility in case an interrupted TUI left it hidden.
+        processor.stop_sync(term);
         processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H\x1b[?25h");
         state.selection = None;
         state.damage_base = 0;
@@ -655,8 +695,7 @@ impl HeadlessTerminal {
         let mut state = self.inner.lock();
         let offset = state.term.grid().display_offset() as i32;
         let cols = state.term.columns().saturating_sub(1);
-        state.damage_base = 0;
-        state.selection = Some(SelectionSpan {
+        let selection = SelectionSpan {
             start: CellCoord {
                 line: start_row - offset,
                 col: start_col.min(cols),
@@ -665,14 +704,15 @@ impl HeadlessTerminal {
                 line: end_row - offset,
                 col: end_col.min(cols),
             },
-        });
+        };
+        if state.selection == Some(selection) { return self.generation(); }
+        state.selection = Some(selection);
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn clear_selection(&self) -> Option<u64> {
         let mut state = self.inner.lock();
         state.selection.take()?;
-        state.damage_base = 0;
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -708,7 +748,6 @@ impl HeadlessTerminal {
         let top = state.term.topmost_line().0;
         let bottom = state.term.bottommost_line().0;
         let last_col = state.term.columns().saturating_sub(1);
-        state.damage_base = 0;
         state.selection = Some(SelectionSpan {
             start: CellCoord { line: top, col: 0 },
             end: CellCoord {
@@ -744,7 +783,6 @@ impl HeadlessTerminal {
 
         // If double-clicking inside an explicit OSC 8 link or detected URL, select the full link.
         if let Some((_, start, end)) = find_link_coords_locked(&state, line_idx, col) {
-            state.damage_base = 0;
             state.selection = Some(SelectionSpan { start, end });
             return Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1);
         }
@@ -768,7 +806,6 @@ impl HeadlessTerminal {
 
         let first = logical.chars[start_idx];
         let last = logical.chars[end_idx];
-        state.damage_base = 0;
         state.selection = Some(SelectionSpan {
             start: CellCoord {
                 line: first.line,
@@ -792,7 +829,6 @@ impl HeadlessTerminal {
         let line_idx = (viewport_row - offset).clamp(top, bottom);
         let (first_line, last_line) = logical_line_range(&state, line_idx);
         let last_col = cols.saturating_sub(1);
-        state.damage_base = 0;
         state.selection = Some(SelectionSpan {
             start: CellCoord {
                 line: first_line,
@@ -857,55 +893,65 @@ impl HeadlessTerminal {
     }
 
     pub fn extract_selection_text(&self) -> String {
-        let state = self.inner.lock();
-        let Some(span) = state.selection else {
-            return String::new();
-        };
+        let mut state = self.inner.lock();
+        let Some(span) = state.selection else { return String::new(); };
         let (start, end) = span.ordered();
-        let grid = state.term.grid();
         let cols = state.term.columns();
-        let top = state.term.topmost_line().0;
-        let bottom = state.term.bottommost_line().0;
-        let mut out = String::new();
-
-        for line_idx in start.line.max(top)..=end.line.min(bottom) {
-            let row = &grid[Line(line_idx)];
-            let c_start = if line_idx == start.line { start.col } else { 0 };
-            let c_end = if line_idx == end.line {
-                end.col.min(cols.saturating_sub(1))
-            } else {
-                cols.saturating_sub(1)
-            };
-            let mut line_str = String::new();
-            for col in c_start..=c_end {
-                let cell = &row[Column(col)];
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
-                    || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
-                }
-                line_str.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    for &ch in zw {
-                        line_str.push(ch);
-                    }
-                }
-            }
-            let wrapped = row[Column(cols.saturating_sub(1))]
-                .flags
-                .contains(CellFlags::WRAPLINE);
-            if line_idx < end.line.min(bottom) {
-                if wrapped {
-                    out.push_str(&line_str);
-                } else {
-                    out.push_str(line_str.trim_end());
-                    out.push('\n');
-                }
-            } else {
-                out.push_str(line_str.trim_end());
+        let top = start.line.max(state.term.topmost_line().0);
+        let bottom = end.line.min(state.term.bottommost_line().0);
+        let revision = state.content_revision;
+        if top > bottom { return String::new(); }
+        if start.col == 0 && end.col + 1 == cols && bottom - top >= 64 {
+            if let Some(image) = state.history.as_ref().filter(|h| h.revision == revision).cloned() {
+                drop(state);
+                if let Some(text) = image.copy_lines(top, bottom) { return text; }
+                state = self.inner.lock();
             }
         }
-        out
+        let mut out = String::with_capacity(((bottom - top + 1) as usize * cols).min(4 * 1024 * 1024));
+        let mut line = top;
+        loop {
+            if state.content_revision != revision {
+                // Never splice together text from two different terminal images.
+                out.clear();
+                if let Some(current) = state.selection {
+                    let (a, b) = current.ordered();
+                    Self::copy_rows(&state, a, b, a.line.max(state.term.topmost_line().0),
+                        b.line.min(state.term.bottommost_line().0), &mut out);
+                }
+                return out;
+            }
+            let last = (line + 63).min(bottom);
+            Self::copy_rows(&state, start, end, line, last, &mut out);
+            if last == bottom { return out; }
+            drop(state);
+            line = last + 1;
+            state = self.inner.lock();
+        }
+    }
+
+    fn copy_rows(state: &InnerState, start: CellCoord, end: CellCoord, first: i32, last: i32, out: &mut String) {
+        let grid = state.term.grid();
+        let cols = state.term.columns();
+        let bottom = end.line.min(state.term.bottommost_line().0);
+        for line in first..=last {
+            let row = &grid[Line(line)];
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line { end.col.min(cols - 1) } else { cols - 1 };
+            let base = out.len();
+            for col in from..=to {
+                let cell = &row[Column(col)];
+                if cell.flags.intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                out.push(cell.c);
+                if let Some(zw) = cell.zerowidth() { out.extend(zw.iter().copied()); }
+            }
+            if line == bottom || !row[Column(cols - 1)].flags.contains(CellFlags::WRAPLINE) {
+                out.truncate(base + out[base..].trim_end().len());
+                if line < bottom { out.push('\n'); }
+            }
+        }
     }
 
     pub fn snapshot_byte_len(&self) -> usize {
@@ -983,8 +1029,7 @@ impl HeadlessTerminal {
             && previous[..8] == last_generation.to_le_bytes()
             && previous[8..10] == (state.term.columns() as u16).to_le_bytes()
             && previous[10..12] == (rows as u16).to_le_bytes()
-            && state.search_matches.is_empty()
-            && state.term.grid().display_offset() == 0;
+            && previous[12..16] == (state.term.grid().display_offset() as u32).to_le_bytes();
         let partial = match state.term.damage() {
             TermDamage::Partial(lines) if can_patch => {
                 let mut damaged_cells = 0;
@@ -1000,6 +1045,23 @@ impl HeadlessTerminal {
         let mut end = 0;
         out[cells_end..trailer].fill(0);
         if partial {
+            // Alacritty reports viewport-relative damage, including scrollback.
+            // Our selection and search overlays are independent of its grid.
+            if state.displayed_selection != state.selection {
+                let cols = state.term.columns();
+                let offset = state.term.grid().display_offset() as i32;
+                for row in 0..rows {
+                    let line = row as i32 - offset;
+                    let before = state.displayed_selection.and_then(|s| s.columns_on_line(line, cols));
+                    let after = state.selection.and_then(|s| s.columns_on_line(line, cols));
+                    if before != after { dirty.push(row); }
+                }
+            }
+            dirty.extend(state.search_damage.iter().take(rows).enumerate().filter_map(|(i, &hit)| hit.then_some(i)));
+            if dirty.len() > 1 {
+                dirty.sort_unstable();
+                dirty.dedup();
+            }
             // Bring this inactive slot up to the previous generation before applying damage.
             if previous[trailer..trailer + 8] == out[..8] && out[..8] != [0; 8] {
                 for row in 0..rows {
@@ -1011,8 +1073,11 @@ impl HeadlessTerminal {
             } else {
                 out[SNAPSHOT_HEADER_BYTES..cells_end].copy_from_slice(&previous[SNAPSHOT_HEADER_BYTES..cells_end]);
             }
-            for &row in &dirty {
-                Self::encode_rows(&state, row..row + 1, out);
+            let mut runs = dirty.iter().copied().peekable();
+            while let Some(start) = runs.next() {
+                let mut stop = start + 1;
+                while runs.next_if_eq(&stop).is_some() { stop += 1; }
+                Self::encode_rows(&state, start..stop, out);
             }
         } else {
             Self::encode_rows(&state, 0..rows, out);
@@ -1043,6 +1108,8 @@ impl HeadlessTerminal {
         out[trailer..trailer + 8].copy_from_slice(&base.to_le_bytes());
         out[trailer + 8..trailer + 10].copy_from_slice(&(first as u16).to_le_bytes());
         out[trailer + 10..needed].copy_from_slice(&(end as u16).to_le_bytes());
+        state.displayed_selection = state.selection;
+        state.search_damage.clear();
         state.damaged_rows = dirty;
         state.damage_base = generation;
         state.term.reset_damage();
@@ -1174,55 +1241,58 @@ impl HeadlessTerminal {
                 (0, 0)
             };
 
+            let selection = state.selection.and_then(|s| s.columns_on_line(line_idx, cols));
             let mut next_match = row_match_start;
             for col in 0..cols {
                 let cell = &row[Column(col)];
                 let mut fg = resolve_color(cell.fg, palette, true);
                 let mut bg = resolve_color(cell.bg, palette, false);
 
-                if cell.flags.contains(CellFlags::DIM) {
-                    fg = dim_argb(fg);
-                }
-                if cell.flags.contains(CellFlags::INVERSE) {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.flags.contains(CellFlags::HIDDEN) {
-                    fg = bg;
-                }
-
                 let mut flags: u16 = 0;
-                if cell.flags.contains(CellFlags::BOLD) {
-                    flags |= FLAG_BOLD;
-                }
-                if cell.flags.contains(CellFlags::ITALIC) {
-                    flags |= FLAG_ITALIC;
-                }
-                if cell.flags.intersects(CellFlags::ALL_UNDERLINES) {
-                    flags |= FLAG_UNDERLINE;
-                }
-                if cell.flags.contains(CellFlags::STRIKEOUT) {
-                    flags |= FLAG_STRIKEOUT;
-                }
-                if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                    flags |= FLAG_WIDE;
-                }
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                    flags |= FLAG_WIDE_SPACER;
-                }
-                if cell.flags.contains(CellFlags::INVERSE) {
-                    flags |= FLAG_INVERSE;
-                }
-                if cell.flags.contains(CellFlags::DIM) {
-                    flags |= FLAG_DIM;
-                }
-                if cell.flags.contains(CellFlags::WRAPLINE) {
-                    flags |= FLAG_WRAPLINE;
-                }
-                if cell.hyperlink().is_some() {
-                    flags |= FLAG_HYPERLINK;
+                if !cell.flags.is_empty() || cell.extra.is_some() {
+                    if cell.flags.contains(CellFlags::DIM) {
+                        fg = dim_argb(fg);
+                    }
+                    if cell.flags.contains(CellFlags::INVERSE) {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if cell.flags.contains(CellFlags::HIDDEN) {
+                        fg = bg;
+                    }
+
+                    if cell.flags.contains(CellFlags::BOLD) {
+                        flags |= FLAG_BOLD;
+                    }
+                    if cell.flags.contains(CellFlags::ITALIC) {
+                        flags |= FLAG_ITALIC;
+                    }
+                    if cell.flags.intersects(CellFlags::ALL_UNDERLINES) {
+                        flags |= FLAG_UNDERLINE;
+                    }
+                    if cell.flags.contains(CellFlags::STRIKEOUT) {
+                        flags |= FLAG_STRIKEOUT;
+                    }
+                    if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                        flags |= FLAG_WIDE;
+                    }
+                    if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                        flags |= FLAG_WIDE_SPACER;
+                    }
+                    if cell.flags.contains(CellFlags::INVERSE) {
+                        flags |= FLAG_INVERSE;
+                    }
+                    if cell.flags.contains(CellFlags::DIM) {
+                        flags |= FLAG_DIM;
+                    }
+                    if cell.flags.contains(CellFlags::WRAPLINE) {
+                        flags |= FLAG_WRAPLINE;
+                    }
+                    if cell.hyperlink().is_some() {
+                        flags |= FLAG_HYPERLINK;
+                    }
                 }
 
-                if state.selection.is_some_and(|s| s.contains(line_idx, col)) {
+                if selection.is_some_and(|(first, last)| first <= col && col <= last) {
                     flags |= FLAG_SELECTED;
                     bg = palette.selection_bg;
                 }
@@ -1245,15 +1315,15 @@ impl HeadlessTerminal {
                 }
 
                 if !preserves_exact_glyph_colors(cell.c) {
-                    fg = contrast.adjust(fg, bg);
+                    let indexed = !matches!(cell.fg, Color::Spec(_)) && !matches!(cell.bg, Color::Spec(_));
+                    fg = contrast.adjust(fg, bg, indexed);
                 }
 
                 let cell_out = &mut out[offset..offset + SNAPSHOT_CELL_BYTES];
                 cell_out[0..4].copy_from_slice(&(cell.c as u32).to_le_bytes());
                 cell_out[4..8].copy_from_slice(&fg.to_le_bytes());
                 cell_out[8..12].copy_from_slice(&bg.to_le_bytes());
-                cell_out[12..14].copy_from_slice(&flags.to_le_bytes());
-                cell_out[14..16].copy_from_slice(&0u16.to_le_bytes());
+                cell_out[12..16].copy_from_slice(&u32::from(flags).to_le_bytes());
                 offset += SNAPSHOT_CELL_BYTES;
             }
         }
@@ -1779,7 +1849,9 @@ mod tests {
         vt.advance(b"\x1b[8;4H\x1b[K");
         assert_eq!(pull(false), (7, 8));
         vt.set_viewport_selection(0, 0, 2, 4);
-        assert_eq!(pull(false), (0, 12));
+        assert_eq!(pull(false), (0, 3));
+        vt.set_viewport_selection(0, 0, 2, 7);
+        assert_eq!(pull(false), (2, 3));
         vt.clear_selection();
         pull(false);
         vt.search(&SearchQuery { pattern: "ab".into(), case_sensitive: true, regex: false, whole_word: false }, 1);
@@ -1788,8 +1860,25 @@ mod tests {
         pull(false);
         vt.scroll(5);
         pull(false);
+        vt.advance(b"\x1b[3;1Hnew");
+        assert_eq!(pull(false), (7, 8));
+        vt.advance(b"\x1b[11;1Hoffscreen");
+        assert_eq!(pull(false), (0, 0));
+        vt.set_viewport_selection(5, 8, 4, 2);
+        assert_eq!(pull(false), (4, 6));
+        vt.clear_selection();
+        assert_eq!(pull(false), (4, 6));
         vt.scroll_to_bottom();
         pull(false);
+        vt.advance(b"\x1b[2J\x1b[2;1Hmatch\x1b[9;1Hmatch");
+        pull(false);
+        let query = SearchQuery { pattern: "match".into(), case_sensitive: true, regex: false, whole_word: false };
+        vt.search(&query, 0);
+        assert_eq!(pull(false), (1, 9));
+        vt.search(&query, 1);
+        assert_eq!(pull(false), (1, 9));
+        vt.search(&SearchQuery { pattern: String::new(), ..query }, 0);
+        assert_eq!(pull(false), (1, 9));
         vt.advance(b"\x1b[?1049h\x1b[Halt");
         pull(false);
         vt.advance(b"\x1b[?1049l");
@@ -1910,6 +1999,28 @@ mod tests {
             elapsed,
             elapsed.as_secs_f64() * 1e6 / 300.0
         );
+    }
+
+    #[test]
+    fn eof_commits_unterminated_sync_exactly_once() {
+        let vt = HeadlessTerminal::new(80, 24, TerminalAppearance::from_theme("orbit-vivid"), None);
+        let before = vt.generation();
+        assert!(!vt.advance_stream(b"\x1b[?2026hFINAL_MARKER").dirty);
+        assert_eq!(vt.finish_stream(), before + 1);
+        assert!(vt.viewport_text_debug().contains("FINAL_MARKER"));
+        assert_eq!(vt.finish_stream(), before + 1);
+        assert_eq!(vt.flush_expired_sync(), None);
+    }
+
+    #[test]
+    fn osc7_handles_every_split_and_ignores_unrelated_escapes() {
+        let seq = b"text\x1b[31mcolor\x1b[0m\x1b]7;file://host/home/test\x1b\\";
+        for i in 0..=seq.len() {
+            let mut tracker = Osc7Tracker::default();
+            tracker.advance(&seq[..i]);
+            tracker.advance(&seq[i..]);
+            assert_eq!(tracker.cwd.as_deref(), Some("/home/test"), "split {i}");
+        }
     }
 
     #[test]

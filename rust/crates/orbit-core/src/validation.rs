@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::models::{AppPreferences, HostInput, SftpEntryKind};
+use crate::models::{AppPreferences, HostInput, SftpEntryKind, TunnelRuleInput, TunnelType};
 
 pub const MAX_KEEPALIVE_SECS: u32 = 3600;
 pub const MAX_KEEPALIVE_COUNT: u8 = 20;
@@ -94,6 +94,67 @@ pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
                 "输入新密码时不能同时勾选移除已保存密码".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_endpoint_host(raw: &str, label: &str) -> Result<(), ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(ValidationError::Invalid(format!(
+            "{label}长度需在 1–253 个字符之间"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c == '/' || c == '\\' || c == '@' || (c as u32) < 0x20)
+    {
+        return Err(ValidationError::Invalid(format!(
+            "{label}不能包含空格、@、路径或控制字符"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_tunnel_input(
+    input: &TunnelRuleInput,
+    require_host_id: bool,
+) -> Result<(), ValidationError> {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ValidationError::Invalid("隧道名称长度需在 1–80 个字符之间".into()));
+    }
+    if require_host_id && input.host_id.trim().is_empty() {
+        return Err(ValidationError::Invalid("请选择关联的 SSH 主机".into()));
+    }
+    let listen_host = input.listen_host.trim();
+    if !listen_host.is_empty() {
+        validate_endpoint_host(listen_host, "监听地址")?;
+    }
+    match input.tunnel_type {
+        TunnelType::Local => {
+            if input.listen_port == 0 {
+                return Err(ValidationError::Invalid("本地监听端口需为 1–65535 的整数".into()));
+            }
+            validate_endpoint_host(&input.dest_host, "目标地址")?;
+            if input.dest_port == 0 {
+                return Err(ValidationError::Invalid("目标端口需为 1–65535 的整数".into()));
+            }
+        }
+        TunnelType::Remote => {
+            validate_endpoint_host(&input.dest_host, "本地目标地址")?;
+            if input.dest_port == 0 {
+                return Err(ValidationError::Invalid("本地目标端口需为 1–65535 的整数".into()));
+            }
+        }
+        TunnelType::Dynamic => {
+            if input.listen_port == 0 {
+                return Err(ValidationError::Invalid("SOCKS5 监听端口需为 1–65535 的整数".into()));
+            }
+        }
+    }
+    if input.notes.chars().count() > 500 {
+        return Err(ValidationError::Invalid("备注最多 500 个字符".into()));
     }
     Ok(())
 }

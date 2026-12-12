@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphite_orbit/bridge/orbit_bridge.dart';
@@ -7,6 +8,54 @@ import 'package:graphite_orbit/models/orbit_models.dart';
 import 'package:graphite_orbit/models/typography_preferences.dart';
 
 void main() {
+  test('Tunnel events preserve the type and stop cancels a pending SSH handshake', () async {
+    final dir = await Directory.systemTemp.createTemp('orbit_tunnel_events_');
+    final bridge = OrbitBridge.open();
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = Completer<Socket>();
+    final subscription = server.listen(accepted.complete);
+    try {
+      await bridge.initialize(dir.path);
+      final host = await bridge.invoke('saveHost', {
+        'name': 'Loopback',
+        'address': '127.0.0.1',
+        'port': server.port,
+        'username': 'test',
+        'auth': 'password',
+      }) as Map<String, dynamic>;
+      final saved = await bridge.invoke('saveTunnel', {
+        'name': 'Pending',
+        'hostId': host['id'],
+        'type': 'D',
+        'listenHost': '127.0.0.1',
+        'listenPort': 1080,
+        'autoReconnect': true,
+      }) as Map<String, dynamic>;
+      final events = bridge.events
+          .where((event) => event['type'] == 'tunnelStatus')
+          .map((event) => TunnelStatusModel.fromJson(event['status'] as Map<String, dynamic>))
+          .take(3)
+          .toList();
+      final start = bridge.invoke('startTunnel', {'tunnelId': saved['id'], 'password': 'test'});
+      final cancelled = expectLater(start, throwsA(isA<Exception>()));
+      await accepted.future.timeout(const Duration(seconds: 5));
+      final stop = await bridge.invoke('stopTunnel', {'tunnelId': saved['id']})
+          .timeout(const Duration(seconds: 3)) as Map<String, dynamic>;
+      await cancelled;
+      final result = await events.timeout(const Duration(seconds: 3));
+      expect(result.map((s) => s.state), ['starting', 'stopping', 'stopped']);
+      expect(result.every((s) => s.type == 'D' && s.runId == stop['runId']), isTrue);
+      expect(result.last.revision, greaterThan(result.first.revision));
+      expect(result.last.runId, greaterThan(0));
+    } finally {
+      await bridge.shutdown();
+      await subscription.cancel();
+      if (accepted.isCompleted) (await accepted.future).destroy();
+      await server.close();
+      await dir.delete(recursive: true);
+    }
+  });
+
   test('Shutdown cancels an active native request and allows the core to reopen', () async {
     final dir = await Directory.systemTemp.createTemp('orbit_shutdown_test_');
     final bridge = OrbitBridge.open();
@@ -157,6 +206,49 @@ void main() {
       expect(bootAfter.preferences.sftpDualPane, isTrue);
       expect(bootAfter.preferences.sftpBookmarks['prod-node'], ['/etc/nginx', '/var/log']);
 
+      // SSH Tunnel CRUD roundtrip & validation via real Rust SQLite + FFI
+      final savedTunnelRaw = await bridge.invoke('saveTunnel', {
+        'name': 'FFI DB Forward',
+        'hostId': host.id,
+        'type': 'L',
+        'listenHost': '127.0.0.1',
+        'listenPort': 15432,
+        'destHost': '127.0.0.1',
+        'destPort': 5432,
+        'autoReconnect': true,
+        'enabled': false,
+        'notes': 'FFI tunnel roundtrip',
+      }) as Map<String, dynamic>;
+      final savedTunnel = TunnelRuleModel.fromJson(savedTunnelRaw);
+      expect(savedTunnel.name, 'FFI DB Forward');
+      expect(savedTunnel.hostId, host.id);
+      expect(savedTunnel.type, 'L');
+      expect(savedTunnel.listenPort, 15432);
+      expect(savedTunnel.destPort, 5432);
+
+      final tunnelsRaw = await bridge.invoke('listTunnels', const {}) as List<dynamic>;
+      expect(tunnelsRaw, hasLength(1));
+      final statusesRaw = await bridge.invoke('listTunnelStatuses', const {}) as List<dynamic>;
+      expect(statusesRaw, isEmpty);
+
+      // Invalid local tunnel (listenPort 0) must be rejected cleanly by Rust validation
+      await expectLater(
+        bridge.invoke('saveTunnel', {
+          'name': 'Bad Local Port',
+          'hostId': host.id,
+          'type': 'L',
+          'listenHost': '127.0.0.1',
+          'listenPort': 0,
+          'destHost': '127.0.0.1',
+          'destPort': 80,
+        }),
+        throwsA(isA<Exception>()),
+      );
+
+      final delTunnel = await bridge.invoke('deleteTunnel', {'id': savedTunnel.id}) as Map<String, dynamic>;
+      expect(delTunnel['deleted'], isTrue);
+      expect(await bridge.invoke('listTunnels', const {}) as List<dynamic>, isEmpty);
+
       // Delete host cleanly
       final del = await bridge.invoke('deleteHost', {'id': host.id}) as Map<String, dynamic>;
       expect(del['deleted'], isTrue);
@@ -264,6 +356,13 @@ void main() {
         'data': 'echo FFI_LOCAL_PTY_ROUNDTRIP_OK\r\n',
       });
 
+      expect(bridge.supportsBinaryInput, isTrue);
+      await bridge.sendTerminalBytes(
+        localSid,
+        Uint8List.fromList('echo BINARY_INPUT_OK\r\n'.codeUnits),
+        clearSelection: true,
+      );
+
       final deadline = DateTime.now().add(const Duration(seconds: 5));
       var foundToken = false;
       while (DateTime.now().isBefore(deadline)) {
@@ -271,7 +370,7 @@ void main() {
         final sel = await bridge.invoke('extractSelection', {'sessionId': localSid})
             as Map<String, dynamic>;
         final text = sel['text'] as String? ?? '';
-        if (text.contains('FFI_LOCAL_PTY_ROUNDTRIP_OK')) {
+        if (text.contains('FFI_LOCAL_PTY_ROUNDTRIP_OK') && text.contains('BINARY_INPUT_OK')) {
           foundToken = true;
           break;
         }

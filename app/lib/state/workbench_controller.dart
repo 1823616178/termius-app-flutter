@@ -18,7 +18,7 @@ import '../utils/app_update_service.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
 
-enum OrbitPage { workspace, hosts, sftp, handbook, clipboard, identities, sync, settings }
+enum OrbitPage { workspace, hosts, sftp, tunnels, handbook, clipboard, identities, sync, settings }
 
 enum WorkspaceSplitSide {
   left,
@@ -211,6 +211,8 @@ class PasswordPromptRequest {
     this.sftpPageTab = false,
     this.retrySftpTabId,
     this.initialPath,
+    this.tunnelId,
+    this.tunnelSshSessionId,
   });
 
   final String title;
@@ -224,6 +226,8 @@ class PasswordPromptRequest {
   final bool sftpPageTab;
   final String? retrySftpTabId;
   final String? initialPath;
+  final String? tunnelId;
+  final String? tunnelSshSessionId;
 }
 
 class WorkbenchController extends ChangeNotifier {
@@ -294,6 +298,22 @@ class WorkbenchController extends ChangeNotifier {
   List<HostGroupModel> groups = [];
   List<KnownHostModel> knownHosts = [];
   List<LocalShellProfileModel> localShells = [];
+  List<TunnelRuleModel> tunnels = [];
+  final Map<String, TunnelStatusModel> _tunnelStatuses = {};
+  late final Map<String, TunnelStatusModel> tunnelStatuses = UnmodifiableMapView(_tunnelStatuses);
+  final _activeTunnelCount = ValueNotifier<int>(0);
+  final _tunnelStats = <String, ValueNotifier<int>>{};
+  final _tunnelTotals = ValueNotifier<int>(0);
+  final _retiredTunnelRuns = <String, int>{};
+  int _tunnelRefresh = 0;
+
+  ValueListenable<int> get tunnelTotals => _tunnelTotals;
+  ValueListenable<int> tunnelStats(String id) =>
+      _tunnelStats.putIfAbsent(id, () => ValueNotifier<int>(0));
+  ValueListenable<int> get activeTunnelCountListenable => _activeTunnelCount;
+  int get activeTunnelCount => _activeTunnelCount.value;
+  bool tunnelDrawerOpen = false;
+  double tunnelDrawerWidth = 420;
   bool localShellsLoading = false;
   String hostPlatform = Platform.operatingSystem;
   AppPreferencesModel preferences = const AppPreferencesModel();
@@ -657,6 +677,11 @@ class WorkbenchController extends ChangeNotifier {
       groups = boot.groups;
       knownHosts = boot.knownHosts;
       localShells = boot.localShells;
+      tunnels = boot.tunnels;
+      _tunnelStatuses
+        ..clear()
+        ..addEntries(boot.tunnelStatuses.map((s) => MapEntry(s.tunnelId, s)));
+      _recomputeActiveTunnelCount();
       preferences = boot.preferences;
       encryptionAvailable = boot.encryptionAvailable;
       encryptionBackend = boot.encryptionBackend;
@@ -1058,7 +1083,7 @@ class WorkbenchController extends ChangeNotifier {
 
   void _handleFrameDirty(String sid, int gen) {
     final pane = _findPaneBySessionId(sid);
-    if (pane != null) {
+    if (pane != null && gen > pane.frameTick.value) {
       pane.frameTick.value = gen;
     }
   }
@@ -1222,6 +1247,44 @@ class WorkbenchController extends ChangeNotifier {
         _conflictQueue.add(prompt);
         notifyListeners();
         break;
+      case 'tunnelStatus':
+        final raw = event['status'];
+        final status = TunnelStatusModel.fromJson(raw is Map<String, dynamic> ? raw : event);
+        final previous = _tunnelStatuses[status.tunnelId];
+        if (_applyTunnelStatus(status)) {
+          if (previous != null &&
+              status.runId == previous.runId &&
+              status.state == 'running' && previous.isRunning &&
+              status.boundPort == previous.boundPort) {
+            // Traffic updates only rebuild this row and the traffic summary.
+            final stats = _tunnelStats[status.tunnelId];
+            if (stats != null) stats.value++;
+            _tunnelTotals.value++;
+            break;
+          }
+          _recomputeActiveTunnelCount();
+          if (status.state == 'error' &&
+              status.reason == 'auth-failed' &&
+              !status.isMultiplexed) {
+            final rule = tunnels.where((t) => t.id == status.tunnelId).firstOrNull;
+            final host = hostById(rule?.hostId ?? status.hostId);
+            if (rule != null && host != null) {
+              pendingPassword = PasswordPromptRequest(
+                title: '隧道 · ${rule.name}',
+                subtitle: (status.message?.isNotEmpty ?? false)
+                    ? status.message!
+                    : '${host.username}@${host.address}:${host.port}',
+                hostId: host.id,
+                address: host.address,
+                port: host.port,
+                username: host.username,
+                tunnelId: rule.id,
+              );
+            }
+          }
+          notifyListeners();
+        }
+        break;
       case 'syncStatus':
         final rawStatus = event['status'] as Map<String, dynamic>?;
         if (rawStatus != null) {
@@ -1232,14 +1295,19 @@ class WorkbenchController extends ChangeNotifier {
       case 'syncDataChanged':
         unawaited(refreshInventory());
         unawaited(refreshKnownHosts());
+        unawaited(refreshTunnels());
         break;
     }
   }
 
+  final _panesBySession = <String, TerminalPaneState>{};
+
   TerminalPaneState? _findPaneBySessionId(String sessionId) {
+    final cached = _panesBySession[sessionId];
+    if (cached != null && cached.sessionId == sessionId) return cached;
     for (final tab in tabs) {
       for (final p in tab.panes) {
-        if (p.sessionId == sessionId) return p;
+        if (p.sessionId == sessionId) return _panesBySession[sessionId] = p;
       }
     }
     return null;
@@ -1295,6 +1363,7 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> deleteHost(String id) async {
     await bridge.invoke('deleteHost', {'id': id});
     await refreshInventory();
+    await refreshTunnels();
     showNotice('主机已删除');
   }
 
@@ -1441,6 +1510,17 @@ class WorkbenchController extends ChangeNotifier {
     pendingPassword = null;
     notifyListeners();
 
+    if (req.tunnelId != null) {
+      final rule = tunnels.where((t) => t.id == req.tunnelId).firstOrNull;
+      if (rule != null) {
+        await startTunnel(
+          rule,
+          sshSessionId: req.tunnelSshSessionId,
+          passwordOverride: password,
+        );
+      }
+      return;
+    }
     if (req.retrySftpTabId != null) {
       await reconnectSftpTab(req.retrySftpTabId!, passwordOverride: password);
       return;
@@ -1777,6 +1857,7 @@ class WorkbenchController extends ChangeNotifier {
     pane.searchStep = 0;
     pane.searchTotal = 0;
     pane.searchActiveIndex = -1;
+    _panesBySession.remove(oldSid);
     pane.sessionId = _nextId(pane.isLocal ? 'local' : 'ssh');
     pane.frameTick.value = 0;
     await _connectPane(pane, passwordOverride: passwordOverride);
@@ -1991,6 +2072,7 @@ class WorkbenchController extends ChangeNotifier {
     _pendingDragSelections.remove(sid);
     _drainingDragSelections.remove(sid);
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
+    _panesBySession.remove(pane.sessionId);
     pane.frameTick.dispose();
     _removeTrust(sid);
     final drawerCleared = _endTerminalSftp(sid);
@@ -2024,6 +2106,7 @@ class WorkbenchController extends ChangeNotifier {
       _selectionChains.remove(p.sessionId);
       _pendingDragSelections.remove(p.sessionId);
       _drainingDragSelections.remove(p.sessionId);
+      _panesBySession.remove(p.sessionId);
       p.frameTick.dispose();
       _removeTrust(p.sessionId);
       drawerCleared = _endTerminalSftp(p.sessionId) || drawerCleared;
@@ -2045,30 +2128,30 @@ class WorkbenchController extends ChangeNotifier {
     bool scrollToBottom = true,
   }) {
     if (data.isEmpty) return Future.value();
-    return _enqueueTerminalInput(sessionId, utf8.encode(data).length, {
-      'sessionId': sessionId,
-      'data': data,
-      if (clearSelection) 'clearSelection': true,
-      'scrollToBottom': scrollToBottom,
-    });
+    return _enqueueTerminalInput(
+      sessionId,
+      utf8.encode(data),
+      originalText: bridge.supportsBinaryInput ? null : data,
+      clearSelection: clearSelection,
+      scrollToBottom: scrollToBottom,
+    );
   }
 
   Future<void> sendInputBytes(String sessionId, List<int> data) {
-    if (data.isEmpty || data.any((byte) => byte < 0 || byte > 255)) {
+    if (data.isEmpty || (data is! Uint8List && data.any((byte) => byte < 0 || byte > 255))) {
       return Future.value();
     }
-    return _enqueueTerminalInput(sessionId, data.length, {
-      'sessionId': sessionId,
-      'dataBytes': List<int>.from(data),
-      'scrollToBottom': false,
-    });
+    return _enqueueTerminalInput(sessionId, Uint8List.fromList(data), scrollToBottom: false);
   }
 
   Future<void> _enqueueTerminalInput(
     String sessionId,
-    int byteCount,
-    Map<String, dynamic> payload,
-  ) {
+    Uint8List bytes, {
+    String? originalText,
+    bool clearSelection = false,
+    required bool scrollToBottom,
+  }) {
+    final byteCount = bytes.length;
     final pane = _findPaneBySessionId(sessionId);
     if (pane == null || pane.state != 'running' || pane._registeredSessionId != sessionId) {
       return Future.value();
@@ -2081,7 +2164,13 @@ class WorkbenchController extends ChangeNotifier {
     return pane._inputTail = pane._inputTail.then((_) async {
       try {
         if (_disposed || _findPaneBySessionId(sessionId) != pane || pane.state != 'running') return;
-        await bridge.invoke('sendTerminalInput', payload);
+        await bridge.sendTerminalBytes(
+          sessionId,
+          bytes,
+          originalText: originalText,
+          clearSelection: clearSelection,
+          scrollToBottom: scrollToBottom,
+        );
       } catch (error) {
         if (!_disposed && _findPaneBySessionId(sessionId) == pane && pane.state == 'running') {
           pane.state = 'error';
@@ -2351,6 +2440,9 @@ class WorkbenchController extends ChangeNotifier {
     // clicking a different pane switches the drawer to that pane.
     final showsThisPane = pane != null && sftpDrawerOpen && activeSftpSshSessionId == pane.sessionId;
     sftpDrawerOpen = pane == null ? !sftpDrawerOpen : !showsThisPane;
+    if (sftpDrawerOpen) {
+      tunnelDrawerOpen = false;
+    }
     if (pane != null && sftpDrawerOpen) {
       final prevPage = page;
       final prevTabId = activeTabId;
@@ -3997,6 +4089,318 @@ class WorkbenchController extends ChangeNotifier {
     await revealTransferLocalFolder(path);
   }
 
+  // ---- SSH Tunnels & Port Forwarding ----
+
+  void _retireTunnel(String id, int runId) {
+    _tunnelStatuses.remove(id);
+    _tunnelStats.remove(id)?.dispose();
+    if (runId > 0) {
+      _retiredTunnelRuns[id] = runId;
+      if (_retiredTunnelRuns.length > 1024) {
+        _retiredTunnelRuns.remove(_retiredTunnelRuns.keys.first);
+      }
+    }
+  }
+
+  bool _applyTunnelStatus(TunnelStatusModel status) {
+    final id = status.tunnelId;
+    if (id.isEmpty) return false;
+    final current = _tunnelStatuses[id];
+    if (status.runId > 0 && status.runId <= (_retiredTunnelRuns[id] ?? 0)) return false;
+    if (current != null &&
+        (status.runId < current.runId ||
+            (status.runId == current.runId && status.revision < current.revision))) {
+      return false;
+    }
+    if (status.ephemeral && (status.state == 'stopped' || status.state == 'error')) {
+      _retireTunnel(id, status.runId);
+    } else {
+      _tunnelStatuses[id] = status;
+    }
+    return true;
+  }
+
+  void _recomputeActiveTunnelCount() {
+    var count = 0;
+    for (final s in _tunnelStatuses.values) {
+      if (s.isActive) count++;
+    }
+    if (_activeTunnelCount.value != count) {
+      _activeTunnelCount.value = count;
+    }
+  }
+
+  HostModel? hostById(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final h in hosts) {
+      if (h.id == id) return h;
+    }
+    return null;
+  }
+
+  TunnelStatusModel? tunnelStatusFor(String tunnelId) => _tunnelStatuses[tunnelId];
+
+  List<TunnelStatusModel> get ephemeralTunnelStatuses => _tunnelStatuses.values
+      .where((s) => s.ephemeral && s.state != 'stopped')
+      .toList(growable: false);
+
+  List<TunnelStatusModel> activeTunnelsForSession(String sshSessionId) => _tunnelStatuses.values
+      .where((s) => s.sshSessionId == sshSessionId && s.isActive)
+      .toList(growable: false);
+
+  int activeTunnelCountForPane(TerminalPaneState pane) {
+    if (pane.isLocal) return 0;
+    var count = 0;
+    for (final s in _tunnelStatuses.values) {
+      if (!s.isActive) continue;
+      if (s.sshSessionId == pane.sessionId ||
+          (!s.ephemeral && pane.hostId != null && pane.hostId!.isNotEmpty && s.hostId == pane.hostId)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  TerminalPaneState? runningSshPaneForHost(String hostId) {
+    if (hostId.isEmpty) return null;
+    final active = activeTab;
+    for (final tab in [?active, ...tabs.where((t) => t != active)]) {
+      for (final p in tab.panes) {
+        if (!p.isLocal && p.hostId == hostId && p.state == 'running') {
+          return p;
+        }
+      }
+    }
+    return null;
+  }
+
+  int get aggregateTunnelConnections {
+    var total = 0;
+    for (final s in _tunnelStatuses.values) {
+      if (s.isActive) total += s.activeConnections;
+    }
+    return total;
+  }
+
+  int get aggregateTunnelBytesUp {
+    var total = 0;
+    for (final s in _tunnelStatuses.values) {
+      if (s.isActive) total += s.bytesUp;
+    }
+    return total;
+  }
+
+  int get aggregateTunnelBytesDown {
+    var total = 0;
+    for (final s in _tunnelStatuses.values) {
+      if (s.isActive) total += s.bytesDown;
+    }
+    return total;
+  }
+
+  void toggleTunnelDrawer({TerminalPaneState? pane}) {
+    final showsThisPane =
+        pane != null && tunnelDrawerOpen && focusedPane?.paneId == pane.paneId;
+    tunnelDrawerOpen = pane == null ? !tunnelDrawerOpen : !showsThisPane;
+    if (tunnelDrawerOpen) {
+      sftpDrawerOpen = false;
+    }
+    if (pane != null && tunnelDrawerOpen) {
+      final prevPage = page;
+      final prevTabId = activeTabId;
+      page = OrbitPage.workspace;
+      for (final tab in tabs) {
+        if (tab.panes.any((p) => p.paneId == pane.paneId)) {
+          activeTabId = tab.tabId;
+          tab.focusedPaneId = pane.paneId;
+          break;
+        }
+      }
+      if (page != prevPage || activeTabId != prevTabId) _syncVisibilities();
+    }
+    notifyListeners();
+  }
+
+  void setTunnelDrawerWidth(double width) {
+    tunnelDrawerWidth = width.clamp(320.0, 680.0);
+    notifyListeners();
+  }
+
+  Future<void> refreshTunnels() async {
+    try {
+      final refresh = ++_tunnelRefresh;
+      final before = Map.of(_tunnelStatuses);
+      final rawRules = await bridge.invoke('listTunnels', const {}) as List<dynamic>;
+      final rawStatuses = await bridge.invoke('listTunnelStatuses', const {}) as List<dynamic>;
+      if (_disposed || refresh != _tunnelRefresh) return;
+      tunnels = rawRules
+          .whereType<Map<String, dynamic>>()
+          .map(TunnelRuleModel.fromJson)
+          .toList();
+      final seen = <String>{};
+      for (final raw in rawStatuses.whereType<Map<String, dynamic>>()) {
+        final status = TunnelStatusModel.fromJson(raw);
+        seen.add(status.tunnelId);
+        _applyTunnelStatus(status);
+      }
+      for (final entry in before.entries) {
+        if (!seen.contains(entry.key) && identical(entry.value, _tunnelStatuses[entry.key])) {
+          _retireTunnel(entry.key, entry.value.runId);
+        }
+      }
+      final validIds = tunnels.map((t) => t.id).toSet();
+      for (final id in _tunnelStats.keys.where((id) =>
+          !validIds.contains(id) && !_tunnelStatuses.containsKey(id)).toList()) {
+        _tunnelStats.remove(id)?.dispose();
+      }
+      _recomputeActiveTunnelCount();
+      notifyListeners();
+    } catch (_) {
+      // Non-fatal refresh error.
+    }
+  }
+
+  Future<TunnelRuleModel> saveTunnel(Map<String, dynamic> input) async {
+    final raw = await bridge.invoke('saveTunnel', input) as Map<String, dynamic>;
+    final saved = TunnelRuleModel.fromJson(raw);
+    await refreshTunnels();
+    showNotice(strings.t('tunnels.savedNotice'));
+    return saved;
+  }
+
+  Future<void> deleteTunnel(String id) async {
+    await bridge.invoke('deleteTunnel', {'id': id});
+    _retireTunnel(id, _tunnelStatuses[id]?.runId ?? 0);
+    _recomputeActiveTunnelCount();
+    await refreshTunnels();
+    showNotice(strings.t('tunnels.deletedNotice'));
+  }
+
+  Future<bool> startTunnel(
+    TunnelRuleModel rule, {
+    String? sshSessionId,
+    String? passwordOverride,
+    bool shareConnection = false,
+  }) async {
+    final sid = sshSessionId?.trim();
+    final useMultiplex = sid != null && sid.isNotEmpty;
+    if (useMultiplex && _findPaneBySessionId(sid)?.hostId != rule.hostId) {
+      showNotice(strings.t('tunnels.hostMismatch'));
+      return false;
+    }
+    if (!useMultiplex) {
+      final host = hostById(rule.hostId);
+      if (host == null) {
+        showNotice(strings.t('tunnels.missingHost'));
+        return false;
+      }
+      if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+        pendingPassword = PasswordPromptRequest(
+          title: '隧道 · ${rule.name}',
+          subtitle: '${host.username}@${host.address}:${host.port}',
+          hostId: host.id,
+          address: host.address,
+          port: host.port,
+          username: host.username,
+          tunnelId: rule.id,
+        );
+        notifyListeners();
+        return false;
+      }
+    }
+
+    try {
+      final raw = await bridge.invoke('startTunnel', {
+        'tunnelId': rule.id,
+        if (useMultiplex) 'sshSessionId': sid,
+        if (!useMultiplex && shareConnection) 'shareConnection': true,
+        if (passwordOverride != null && passwordOverride.isNotEmpty) 'password': passwordOverride,
+      }) as Map<String, dynamic>;
+      if (_disposed) return false;
+      final status = TunnelStatusModel.fromJson(raw);
+      if (!_applyTunnelStatus(status)) return false;
+      _recomputeActiveTunnelCount();
+      notifyListeners();
+      if (!status.isRunning) {
+        if (status.state == 'reconnecting') {
+          showNotice(status.message ?? strings.t('tunnels.status.reconnecting'));
+        }
+        return false;
+      }
+      showNotice('${strings.t('tunnels.startedNotice')}：${rule.name} (${status.listenEndpoint})');
+      return true;
+    } catch (e) {
+      if (!_disposed) {
+        final msg = e.toString().replaceFirst('Exception: ', '');
+        if (!msg.contains('已取消')) {
+          showNotice(msg);
+        }
+      }
+      return false;
+    }
+  }
+
+  Future<bool> startEphemeralTunnel({
+    required String sshSessionId,
+    required Map<String, dynamic> ruleInput,
+  }) async {
+    final hostId = (ruleInput['hostId'] as String?)?.trim();
+    if (hostId != null && hostId.isNotEmpty && _findPaneBySessionId(sshSessionId)?.hostId != hostId) {
+      showNotice(strings.t('tunnels.hostMismatch'));
+      return false;
+    }
+    try {
+      final raw = await bridge.invoke('startTunnel', {
+        'sshSessionId': sshSessionId,
+        'rule': ruleInput,
+      }) as Map<String, dynamic>;
+      if (_disposed) return false;
+      final status = TunnelStatusModel.fromJson(raw);
+      if (!_applyTunnelStatus(status)) return false;
+      _recomputeActiveTunnelCount();
+      notifyListeners();
+      showNotice('${strings.t('tunnels.startedNotice')}：${status.name} (${status.listenEndpoint})');
+      return true;
+    } catch (e) {
+      if (!_disposed) {
+        showNotice(e.toString().replaceFirst('Exception: ', ''));
+      }
+      return false;
+    }
+  }
+
+  Future<void> stopTunnel(String tunnelId) async {
+    try {
+      final raw = await bridge.invoke('stopTunnel', {'tunnelId': tunnelId}) as Map<String, dynamic>;
+      if (_disposed) return;
+      final status = TunnelStatusModel.fromJson(raw);
+      if (!_applyTunnelStatus(status)) return;
+      _recomputeActiveTunnelCount();
+      notifyListeners();
+      showNotice(status.message ?? strings.t('tunnels.stoppedNotice'));
+    } catch (e) {
+      if (!_disposed) {
+        showNotice(e.toString().replaceFirst('Exception: ', ''));
+      }
+    }
+  }
+
+  Future<void> stopAllTunnels({String? sshSessionId}) async {
+    try {
+      await bridge.invoke('stopAllTunnels', {
+        if (sshSessionId != null && sshSessionId.isNotEmpty) 'sshSessionId': sshSessionId,
+      });
+      await refreshTunnels();
+      if (!_disposed) {
+        showNotice(strings.t('tunnels.stoppedAllNotice'));
+      }
+    } catch (e) {
+      if (!_disposed) {
+        showNotice(e.toString().replaceFirst('Exception: ', ''));
+      }
+    }
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
@@ -4018,8 +4422,15 @@ class WorkbenchController extends ChangeNotifier {
     _transferNotifyTimer?.cancel();
     _transferUpdates.dispose();
     _activeTransferCount.dispose();
+    _activeTunnelCount.dispose();
+    _tunnelTotals.dispose();
+    for (final stats in _tunnelStats.values) {
+      stats.dispose();
+    }
+    _tunnelStats.clear();
     for (final tab in tabs) {
       for (final p in tab.panes) {
+        _panesBySession.remove(p.sessionId);
         p.frameTick.dispose();
       }
     }

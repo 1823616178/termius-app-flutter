@@ -110,20 +110,32 @@ pub fn dim_argb(argb: u32) -> u32 {
 pub(crate) struct ContrastCache {
     min_ratio: f32,
     pair: Option<(u32, u32, u32)>,
+    palette: [(u32, u32, u32); 32],
     background: Option<(u32, f32)>,
 }
 
 impl ContrastCache {
     pub(crate) fn new(min_ratio: f32) -> Self {
-        Self { min_ratio, pair: None, background: None }
+        Self { min_ratio, pair: None, palette: [(0, 0, 0); 32], background: None }
     }
 
-    pub(crate) fn adjust(&mut self, fg: u32, bg: u32) -> u32 {
+    #[inline]
+    pub(crate) fn adjust(&mut self, fg: u32, bg: u32, indexed: bool) -> u32 {
         if self.min_ratio <= 1.0 || fg == bg {
             return fg;
         }
         if let Some((previous_fg, previous_bg, adjusted)) = self.pair {
             if previous_fg == fg && previous_bg == bg {
+                return adjusted;
+            }
+        }
+        // Gradients rarely repeat exact color pairs. Only index palette
+        // colors, retaining the previous-pair shortcut for all color modes.
+        let index = ((fg ^ bg.rotate_left(11)).wrapping_mul(0x9e3779b9) >> 27) as usize;
+        if indexed {
+            let (old_fg, old_bg, adjusted) = self.palette[index];
+            if old_fg == fg && old_bg == bg {
+                self.pair = Some((fg, bg, adjusted));
                 return adjusted;
             }
         }
@@ -136,6 +148,7 @@ impl ContrastCache {
             }
         };
         let adjusted = adjust_foreground(fg, bg_lum, self.min_ratio);
+        if indexed { self.palette[index] = (fg, bg, adjusted); }
         self.pair = Some((fg, bg, adjusted));
         adjusted
     }
@@ -218,7 +231,7 @@ mod tests {
                 let fg = 0xff000000 | r << 16 | g << 8 | b;
                 assert_eq!(relative_luminance(fg), 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b));
                 for bg in [0xffeeeeee, 0xffeeeeee, fg, 0xff101010] {
-                    assert_eq!(cache.adjust(fg, bg), ensure_min_contrast(fg, bg, ratio));
+                    assert_eq!(cache.adjust(fg, bg, i % 2 == 0), ensure_min_contrast(fg, bg, ratio));
                 }
             }
         }

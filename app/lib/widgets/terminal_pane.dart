@@ -169,12 +169,18 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           icon: LucideIcons.textSelect,
           label: s.t('terminal.selectAll'),
         ),
-        if (!widget.pane.isLocal)
+        if (!widget.pane.isLocal) ...[
           OrbitPopupMenuItem(
             value: 'sftp',
             icon: LucideIcons.folderOpen,
             label: s.t('terminal.sftp'),
           ),
+          OrbitPopupMenuItem(
+            value: 'tunnels',
+            icon: LucideIcons.waypoints,
+            label: s.t('terminal.tunnels'),
+          ),
+        ],
         const OrbitPopupMenuDivider(),
         OrbitPopupMenuItem(
           value: 'clear',
@@ -231,6 +237,9 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
       case 'sftp':
         await widget.controller.toggleSftpDrawer(pane: widget.pane);
         return;
+      case 'tunnels':
+        widget.controller.toggleTunnelDrawer(pane: widget.pane);
+        return;
       case 'reconnect':
         await widget.controller.reconnectPane(widget.pane);
         break;
@@ -245,6 +254,10 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
     final pane = widget.pane;
     final drawerShowsPane = widget.controller.sftpDrawerOpen &&
         widget.controller.activeSftpSshSessionId == pane.sessionId;
+    final tunnelDrawerShowsPane = widget.controller.tunnelDrawerOpen &&
+        widget.controller.focusedPane?.paneId == pane.paneId;
+    final paneActiveTunnels =
+        pane.isLocal ? 0 : widget.controller.activeTunnelCountForPane(pane);
     final pendingSftpConflict = !drawerShowsPane && widget.controller.hasTerminalSftpConflict(pane.sessionId);
     final reduced = OrbitMotion.reduced(context);
     final overlayDuration = OrbitMotion.durationOf(context, OrbitMotion.normal);
@@ -391,7 +404,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         ),
                       ),
                     ),
-                    if (!pane.isLocal)
+                    if (!pane.isLocal) ...[
                       _HeaderBtn(
                         icon: LucideIcons.folderOpen,
                         tooltip: pendingSftpConflict
@@ -401,6 +414,17 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         badge: pendingSftpConflict,
                         onTap: () => widget.controller.toggleSftpDrawer(pane: pane),
                       ),
+                      _HeaderBtn(
+                        icon: LucideIcons.waypoints,
+                        tooltip: paneActiveTunnels > 0
+                            ? '${s.t('terminal.tunnels')}（$paneActiveTunnels 条运行中）'
+                            : s.t('terminal.tunnels'),
+                        active: tunnelDrawerShowsPane,
+                        badge: paneActiveTunnels > 0,
+                        badgeColor: c.accentSecondary,
+                        onTap: () => widget.controller.toggleTunnelDrawer(pane: pane),
+                      ),
+                    ],
                     _HeaderBtn(
                       icon: LucideIcons.search,
                       tooltip: s.t('terminal.search'),
@@ -1023,6 +1047,7 @@ class _HeaderBtn extends StatelessWidget {
     this.active = false,
     this.danger = false,
     this.badge = false,
+    this.badgeColor,
   });
 
   final IconData icon;
@@ -1031,6 +1056,7 @@ class _HeaderBtn extends StatelessWidget {
   final bool active;
   final bool danger;
   final bool badge;
+  final Color? badgeColor;
 
   @override
   Widget build(BuildContext context) {
@@ -1056,7 +1082,7 @@ class _HeaderBtn extends StatelessWidget {
               width: 6,
               height: 6,
               decoration: BoxDecoration(
-                color: c.warning,
+                color: badgeColor ?? c.warning,
                 shape: BoxShape.circle,
                 border: Border.all(color: c.surfaceChrome, width: 1),
               ),

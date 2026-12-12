@@ -1052,9 +1052,16 @@ void main() {
     expect(inputs.single.$2['clearSelection'], true);
     expect(inputs.single.$2['data'], 'a');
     expect(sizes.map((call) => (call.$2['cols'], call.$2['rows'])), [(160, 45), (200, 60)]);
+    final raw = [27, 91, 77, 128, 255];
+    final mouse = ctrl.sendInputBytes(pane.sessionId, raw);
+    raw.last = 0;
+    await ctrl.sendInputBytes(pane.sessionId, [256]);
     writing.complete();
-    await Future.wait([a, b, c]);
-    expect(inputs.map((call) => call.$2['data']), ['a', '中', '\\r']);
+    await Future.wait([a, b, c, mouse]);
+    expect(inputs.last.$2['dataBytes'], [27, 91, 77, 128, 255]);
+    expect(inputs.last.$2['scrollToBottom'], false);
+    expect(inputs.length, 4);
+    expect(inputs.take(3).map((call) => call.$2['data']), ['a', '中', '\\r']);
   });
 
   test('Slow SSH connections and rapid window changes apply the latest visibility', () async {

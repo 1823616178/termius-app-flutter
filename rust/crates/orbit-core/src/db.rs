@@ -11,8 +11,11 @@ use uuid::Uuid;
 use crate::models::{
     AppPreferences, AuthKind, Host, HostGroup, HostGroupInput, HostInput, HostSyncExtrasRow,
     KnownHostEntry, LegacyImportResult, SyncAccountPatch, SyncAccountRow, SyncCommitPayload,
+    TunnelRule, TunnelRuleInput, TunnelType,
 };
-use crate::validation::{normalize_ssh_host, validate_host_input, ValidationError};
+use crate::validation::{
+    normalize_ssh_host, validate_host_input, validate_tunnel_input, ValidationError,
+};
 use crate::vault::{SecretVault, VaultError};
 
 #[derive(Debug, Error)]
@@ -135,8 +138,31 @@ impl OrbitDb {
                 group_id TEXT PRIMARY KEY,
                 unknown_extra_json TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS tunnels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                group_id TEXT,
+                tunnel_type TEXT NOT NULL CHECK (tunnel_type IN ('L', 'R', 'D')),
+                listen_host TEXT NOT NULL DEFAULT '127.0.0.1',
+                listen_port INTEGER NOT NULL DEFAULT 0,
+                dest_host TEXT NOT NULL DEFAULT '',
+                dest_port INTEGER NOT NULL DEFAULT 0,
+                dest_server_id TEXT NOT NULL DEFAULT '',
+                auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tunnel_sync_extras (
+                tunnel_id TEXT PRIMARY KEY,
+                unknown_extra_json TEXT
+            );
             "#,
         )?;
+        migrate_preserved_tunnels_once(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             vault,
@@ -337,6 +363,130 @@ impl OrbitDb {
         let conn = self.conn.lock();
         let count = conn.execute("DELETE FROM host_groups WHERE id = ?1", params![id])?;
         Ok(count > 0)
+    }
+
+    pub fn list_tunnels(&self) -> Result<Vec<TunnelRule>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, host_id, group_id, tunnel_type, listen_host, listen_port,
+                    dest_host, dest_port, dest_server_id, auto_reconnect, enabled, notes, updated_at
+             FROM tunnels
+             ORDER BY name COLLATE NOCASE ASC, listen_port ASC",
+        )?;
+        let rows = stmt.query_map([], map_tunnel_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    pub fn get_tunnel(&self, id: &str) -> Result<TunnelRule, DbError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, name, host_id, group_id, tunnel_type, listen_host, listen_port,
+                    dest_host, dest_port, dest_server_id, auto_reconnect, enabled, notes, updated_at
+             FROM tunnels WHERE id = ?1",
+            params![id],
+            map_tunnel_row,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("隧道 {id}")))
+    }
+
+    pub fn save_tunnel(&self, input: &TunnelRuleInput) -> Result<TunnelRule, DbError> {
+        validate_tunnel_input(input, true)?;
+        let now = Utc::now().to_rfc3339();
+        let id = input
+            .id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let name = input.name.trim().to_string();
+        let host_id = input.host_id.trim().to_string();
+        let group_id = input
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let listen_host_raw = input.listen_host.trim();
+        let listen_host = if listen_host_raw.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            normalize_ssh_host(listen_host_raw)
+        };
+        let (dest_host, dest_port) = match input.tunnel_type {
+            TunnelType::Dynamic => (String::new(), 0u16),
+            TunnelType::Local | TunnelType::Remote => {
+                (normalize_ssh_host(&input.dest_host), input.dest_port)
+            }
+        };
+        let dest_server_id = input.dest_server_id.trim().to_string();
+        let notes = input.notes.trim().to_string();
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO tunnels (
+                id, name, host_id, group_id, tunnel_type, listen_host, listen_port,
+                dest_host, dest_port, dest_server_id, auto_reconnect, enabled, notes, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                host_id = excluded.host_id,
+                group_id = excluded.group_id,
+                tunnel_type = excluded.tunnel_type,
+                listen_host = excluded.listen_host,
+                listen_port = excluded.listen_port,
+                dest_host = excluded.dest_host,
+                dest_port = excluded.dest_port,
+                dest_server_id = excluded.dest_server_id,
+                auto_reconnect = excluded.auto_reconnect,
+                enabled = excluded.enabled,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                name,
+                host_id,
+                group_id,
+                input.tunnel_type.as_str(),
+                listen_host,
+                i64::from(input.listen_port),
+                dest_host,
+                i64::from(dest_port),
+                dest_server_id,
+                i64::from(input.auto_reconnect),
+                i64::from(input.enabled),
+                notes,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_tunnel(&id)
+    }
+
+    pub fn delete_tunnel(&self, id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM tunnel_sync_extras WHERE tunnel_id = ?1", params![id])?;
+        let count = conn.execute("DELETE FROM tunnels WHERE id = ?1", params![id])?;
+        Ok(count > 0)
+    }
+
+    pub fn list_tunnel_sync_extras(&self) -> Result<HashMap<String, String>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT tunnel_id, unknown_extra_json FROM tunnel_sync_extras")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id, extra) = row?;
+            if let Some(json) = extra {
+                map.insert(id, json);
+            }
+        }
+        Ok(map)
     }
 
     pub fn list_db_known_hosts(&self) -> Result<Vec<KnownHostEntry>, DbError> {
@@ -1003,6 +1153,66 @@ impl OrbitDb {
             }
         }
 
+        for del_id in &commit.deleted_tunnel_ids {
+            tx.execute("DELETE FROM tunnels WHERE id = ?1", params![del_id])?;
+            tx.execute(
+                "DELETE FROM tunnel_sync_extras WHERE tunnel_id = ?1",
+                params![del_id],
+            )?;
+        }
+        for row in &commit.tunnels {
+            let t = &row.tunnel;
+            tx.execute(
+                "INSERT INTO tunnels (
+                    id, name, host_id, group_id, tunnel_type, listen_host, listen_port,
+                    dest_host, dest_port, dest_server_id, auto_reconnect, enabled, notes, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    host_id = excluded.host_id,
+                    group_id = excluded.group_id,
+                    tunnel_type = excluded.tunnel_type,
+                    listen_host = excluded.listen_host,
+                    listen_port = excluded.listen_port,
+                    dest_host = excluded.dest_host,
+                    dest_port = excluded.dest_port,
+                    dest_server_id = excluded.dest_server_id,
+                    auto_reconnect = excluded.auto_reconnect,
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at",
+                params![
+                    t.id,
+                    t.name,
+                    t.host_id,
+                    t.group_id,
+                    t.tunnel_type.as_str(),
+                    t.listen_host,
+                    i64::from(t.listen_port),
+                    t.dest_host,
+                    i64::from(t.dest_port),
+                    t.dest_server_id,
+                    i64::from(t.auto_reconnect),
+                    i64::from(t.enabled),
+                    t.notes,
+                    t.updated_at,
+                ],
+            )?;
+            if let Some(extra) = &row.unknown_extra_json {
+                tx.execute(
+                    "INSERT INTO tunnel_sync_extras (tunnel_id, unknown_extra_json)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(tunnel_id) DO UPDATE SET
+                        unknown_extra_json = excluded.unknown_extra_json",
+                    params![t.id, extra],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM tunnel_sync_extras WHERE tunnel_id = ?1",
+                    params![t.id],
+                )?;
+            }
+        }
+
         for fp in &commit.fingerprints {
             tx.execute(
                 "INSERT OR IGNORE INTO known_hosts (host_key, algorithm, fingerprint, updated_at)
@@ -1102,6 +1312,142 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool, rusqlite::Error>
         )
         .optional()?;
     Ok(exists.is_some())
+}
+
+fn migrate_preserved_tunnels_once(conn: &Connection) -> Result<(), DbError> {
+    let migrated: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_preferences WHERE key = 'tunnels_migrated_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if migrated.is_some() {
+        return Ok(());
+    }
+    let existing_count: i64 = conn.query_row("SELECT COUNT(*) FROM tunnels", [], |row| row.get(0))?;
+    if existing_count == 0 {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT preserved_tunnels_json FROM sync_account WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(json_str) = raw.filter(|s| !s.trim().is_empty()) {
+            if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&json_str) {
+                let now = Utc::now().to_rfc3339();
+                for item in items {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = obj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未命名隧道")
+                        .trim();
+                    let host_id = obj
+                        .get("serverId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let group_id = obj
+                        .get("groupId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let tunnel_type = TunnelType::from_db(
+                        obj.get("type").and_then(|v| v.as_str()).unwrap_or("L"),
+                    );
+                    let listen_host = obj
+                        .get("listenHost")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("127.0.0.1");
+                    let listen_port = obj
+                        .get("listenPort")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        .clamp(0, 65535);
+                    let dest_host = obj
+                        .get("destHost")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("127.0.0.1");
+                    let dest_port = obj
+                        .get("destPort")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        .clamp(0, 65535);
+                    let dest_server_id = obj
+                        .get("destServerId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let auto_reconnect = obj
+                        .get("autoReconnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let enabled = obj
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO tunnels (
+                            id, name, host_id, group_id, tunnel_type, listen_host, listen_port,
+                            dest_host, dest_port, dest_server_id, auto_reconnect, enabled, notes, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '', ?13)",
+                        params![
+                            id,
+                            name,
+                            host_id,
+                            group_id,
+                            tunnel_type.as_str(),
+                            listen_host,
+                            listen_port,
+                            dest_host,
+                            dest_port,
+                            dest_server_id,
+                            i64::from(auto_reconnect),
+                            i64::from(enabled),
+                            now,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO app_preferences (key, value_json) VALUES ('tunnels_migrated_v1', 'true')",
+        [],
+    )?;
+    Ok(())
+}
+
+fn map_tunnel_row(row: &rusqlite::Row<'_>) -> Result<TunnelRule, rusqlite::Error> {
+    let type_raw: String = row.get(4)?;
+    let listen_port_raw: i64 = row.get(6)?;
+    let dest_port_raw: i64 = row.get(8)?;
+    let auto_reconnect_raw: i64 = row.get(10)?;
+    let enabled_raw: i64 = row.get(11)?;
+    Ok(TunnelRule {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        host_id: row.get(2)?,
+        group_id: row.get(3)?,
+        tunnel_type: TunnelType::from_db(&type_raw),
+        listen_host: row.get(5)?,
+        listen_port: u16::try_from(listen_port_raw).unwrap_or(0),
+        dest_host: row.get(7)?,
+        dest_port: u16::try_from(dest_port_raw).unwrap_or(0),
+        dest_server_id: row.get(9)?,
+        auto_reconnect: auto_reconnect_raw != 0,
+        enabled: enabled_raw != 0,
+        notes: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
 }
 
 fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {

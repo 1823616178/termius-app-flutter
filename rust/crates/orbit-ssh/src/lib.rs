@@ -1,3 +1,5 @@
+pub mod tunnel;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -18,17 +20,20 @@ use orbit_core::validation::{
     normalize_ssh_host, resolve_effective_keepalive_secs, MAX_KEEPALIVE_COUNT,
     MAX_KEEPALIVE_DURATION_MINUTES, MAX_KEEPALIVE_SECS,
 };
-use orbit_vt::{ClipboardStoreCallback, HeadlessTerminal, PtyReplyCallback};
+use orbit_vt::stream::{frame_interval_ns, next_command, InputBudget, StreamPacer};
+use orbit_vt::{ClipboardStoreCallback, HeadlessTerminal};
 use parking_lot::Mutex;
-use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, ChannelOpenHandle, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
-use russh::{ChannelMsg, ChannelStream, SshId};
+use russh::{Channel, ChannelMsg, ChannelStream, SshId};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub use crate::tunnel::{RemoteForwardRouter, RemoteForwardTarget, TunnelManager, TunnelSpec};
 
 #[derive(Debug, Error)]
 pub enum SshError {
@@ -106,6 +111,8 @@ pub struct OrbitSshHandler {
     port: u16,
     db: Arc<OrbitDb>,
     policy: HostKeyPolicy,
+    remote_forwards: Arc<RemoteForwardRouter>,
+    disconnected_token: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
@@ -270,10 +277,37 @@ impl client::Handler for OrbitSshHandler {
             }
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.remote_forwards
+            .handle_incoming_channel(channel, connected_address, connected_port, reply)
+            .await;
+        Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.disconnected_token.cancel();
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(e) => Err(e),
+        }
+    }
 }
 
 /// Effective runtime SSH keepalive settings for a single connected session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SshKeepalivePolicy {
     /// Heartbeat interval in milliseconds (`0` disables keepalive).
     pub interval_ms: u64,
@@ -330,6 +364,8 @@ pub struct LiveSshSession {
     handle: Arc<client::Handle<OrbitSshHandler>>,
     cmd_tx: Option<mpsc::Sender<ShellCmd>>,
     cancel: CancellationToken,
+    disconnected_token: CancellationToken,
+    remote_forwards: Arc<RemoteForwardRouter>,
     frame_interval_ns: Arc<AtomicU64>,
     host_keepalive_secs: AtomicU32,
     keepalive_tx: watch::Sender<SshKeepalivePolicy>,
@@ -340,10 +376,6 @@ pub struct LiveSshSession {
 
 fn elapsed_ms_since(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn frame_interval_ns(fps: u16) -> u64 {
-    1_000_000_000u64.div_ceil(u64::from(fps.clamp(30, 240)))
 }
 
 impl LiveSshSession {
@@ -471,8 +503,126 @@ impl LiveSshSession {
         Ok(channel.into_stream())
     }
 
+    /// Returns a token cancelled when this SSH session closes or disconnects.
+    pub fn closed_token(&self) -> CancellationToken {
+        self.disconnected_token.clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self.disconnected_token.is_cancelled()
+            || self.handle.is_closed()
+    }
+
+    /// Opens a `direct-tcpip` forwarding channel over this SSH connection (`-L` / `-D`).
+    pub async fn open_direct_tcpip(
+        &self,
+        dest_host: &str,
+        dest_port: u16,
+        originator_address: &str,
+        originator_port: u16,
+    ) -> Result<ChannelStream<client::Msg>, SshError> {
+        self.record_user_activity();
+        let fut = self.handle.channel_open_direct_tcpip(
+            dest_host,
+            u32::from(dest_port),
+            originator_address,
+            u32::from(originator_port),
+        );
+        let channel = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = self.disconnected_token.cancelled() => {
+                return Err(SshError::Channel("SSH 连接已断开".into()));
+            }
+            res = tokio::time::timeout(SFTP_OPEN_BUDGET, fut) => {
+                match res {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(e)) => {
+                        return Err(SshError::Channel(format!(
+                            "无法通过 SSH 转发连接到 {dest_host}:{dest_port}: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(SshError::Channel(format!(
+                            "转发连接 {dest_host}:{dest_port} 超时（15 秒）"
+                        )));
+                    }
+                }
+            }
+        };
+        Ok(channel.into_stream())
+    }
+
+    /// Requests the remote SSH server to bind `bind_addr:bind_port` for reverse forwarding (`-R`).
+    pub async fn request_remote_forward(
+        &self,
+        bind_addr: &str,
+        bind_port: u16,
+        target: Arc<RemoteForwardTarget>,
+    ) -> Result<u16, SshError> {
+        self.record_user_activity();
+        self.remote_forwards.register(Arc::clone(&target));
+        let fut = self.handle.tcpip_forward(bind_addr, u32::from(bind_port));
+        let assigned = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                self.remote_forwards.unregister(&target);
+                return Err(SshError::Cancelled);
+            }
+            _ = self.disconnected_token.cancelled() => {
+                self.remote_forwards.unregister(&target);
+                return Err(SshError::Channel("SSH 连接已断开".into()));
+            }
+            res = tokio::time::timeout(SFTP_OPEN_BUDGET, fut) => {
+                match res {
+                    Ok(Ok(port)) => port,
+                    Ok(Err(e)) => {
+                        self.remote_forwards.unregister(&target);
+                        return Err(SshError::Channel(format!(
+                            "远端服务器拒绝在 {bind_addr}:{bind_port} 开启反向转发（端口可能被占用或 sshd 未启用 AllowTcpForwarding）: {e}"
+                        )));
+                    }
+                    Err(_) => {
+                        self.remote_forwards.unregister(&target);
+                        return Err(SshError::Channel(format!(
+                            "请求远端反向转发 {bind_addr}:{bind_port} 超时（15 秒）"
+                        )));
+                    }
+                }
+            }
+        };
+        let effective_port = if assigned == 0 { bind_port } else { u16::try_from(assigned).unwrap_or(0) };
+        if effective_port == 0 {
+            self.remote_forwards.unregister(&target);
+            return Err(SshError::Channel("远端未返回有效的监听端口".into()));
+        }
+        target.bound_port.store(effective_port, Ordering::Release);
+        Ok(effective_port)
+    }
+
+    /// Cancels an active reverse forwarding binding (`-R`) on the remote SSH server.
+    pub async fn cancel_remote_forward(
+        &self,
+        target: &Arc<RemoteForwardTarget>,
+        bind_addr: &str,
+        effective_port: u16,
+    ) -> bool {
+        self.remote_forwards.unregister(target);
+        if self.is_closed() {
+            return true;
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.handle.cancel_tcpip_forward(bind_addr, u32::from(effective_port)),
+        ).await;
+        matches!(result, Ok(Ok(()))) || self.is_closed()
+    }
+
     pub async fn close(&self) {
         self.cancel.cancel();
+        self.disconnected_token.cancel();
+        self.remote_forwards.clear();
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
             let _ = self
                 .handle
@@ -745,6 +895,8 @@ pub async fn probe_ssh_node(
     config.inactivity_timeout = None;
 
     let observed = Arc::new(Mutex::new(None::<ProbeHostKeyStatus>));
+    let probe_remote_forwards = Arc::new(RemoteForwardRouter::new());
+    let probe_disconnected = params.cancel.child_token();
     let handler = OrbitSshHandler {
         address: address.clone(),
         port,
@@ -753,6 +905,8 @@ pub async fn probe_ssh_node(
             trust_fingerprint: params.trust_fingerprint.clone(),
             observed: Arc::clone(&observed),
         },
+        remote_forwards: Arc::clone(&probe_remote_forwards),
+        disconnected_token: probe_disconnected.clone(),
     };
 
     let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
@@ -888,6 +1042,8 @@ pub async fn probe_ssh_node(
                 handle: Arc::new(handle),
                 cmd_tx: None,
                 cancel: params.cancel,
+                disconnected_token: probe_disconnected,
+                remote_forwards: probe_remote_forwards,
                 frame_interval_ns: Arc::new(AtomicU64::new(frame_interval_ns(60))),
                 host_keepalive_secs: AtomicU32::new(0),
                 keepalive_tx,
@@ -1016,6 +1172,8 @@ pub async fn connect_ssh_session(
     config.inactivity_timeout = None;
 
     let (handshake_deadline, deadlines) = watch::channel(tokio::time::Instant::now() + HANDSHAKE_BUDGET);
+    let remote_forwards = Arc::new(RemoteForwardRouter::new());
+    let disconnected_token = cancel.child_token();
     let handler = OrbitSshHandler {
         address: address.clone(),
         port,
@@ -1026,6 +1184,8 @@ pub async fn connect_ssh_session(
             events: Arc::clone(&events),
             handshake_deadline,
         },
+        remote_forwards: Arc::clone(&remote_forwards),
+        disconnected_token: disconnected_token.clone(),
     };
 
     let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
@@ -1042,6 +1202,11 @@ pub async fn connect_ssh_session(
                     trust_broker.cancel(&session_id);
                     if cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
+                    }
+                    if matches!(e, russh::Error::UnknownKey | russh::Error::WrongServerSig | russh::Error::KeyChanged { .. }) {
+                        let detail = e.to_string();
+                        emit_state(&events, &session_id, SessionState::Error, Some(detail.clone()), None, None);
+                        return Err(SshError::HostKeyRejected(detail));
                     }
                     let detail = e.to_string();
                     let msg = format!("SSH 连接失败: {detail}");
@@ -1155,7 +1320,7 @@ pub async fn connect_ssh_session(
     let activity_notify = Arc::new(Notify::new());
     let (keepalive_tx, keepalive_rx) = watch::channel(initial_keepalive);
 
-    if params.mode == "sftp" {
+    if params.mode == "sftp" || params.mode == "tunnel" {
         if cancel.is_cancelled() {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "cancelled", "en")
@@ -1177,20 +1342,24 @@ pub async fn connect_ssh_session(
             Arc::clone(&events),
             Arc::clone(&diagnostics),
         );
-        emit_state(
-            &events,
-            &session_id,
-            SessionState::Running,
-            Some("SFTP 独立会话已就绪".into()),
-            None,
-            None,
-        );
+        if params.mode == "sftp" {
+            emit_state(
+                &events,
+                &session_id,
+                SessionState::Running,
+                Some("SFTP 独立会话已就绪".into()),
+                None,
+                None,
+            );
+        }
         return Ok(Arc::new(LiveSshSession {
             info,
             vt: None,
             handle: shared_handle,
             cmd_tx: None,
             cancel,
+            disconnected_token,
+            remote_forwards,
             frame_interval_ns,
             host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
             keepalive_tx,
@@ -1241,10 +1410,7 @@ pub async fn connect_ssh_session(
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ShellCmd>(256);
-    let reply_tx = cmd_tx.clone();
-    let pty_reply: PtyReplyCallback = Arc::new(move |reply: String| {
-        let _ = reply_tx.try_send(ShellCmd::Input(reply.into_bytes(), None));
-    });
+    let (mut pacer, pty_reply, mut reply_rx) = StreamPacer::new(Arc::clone(&frame_interval_ns));
     let events_clipboard = Arc::clone(&events);
     let sid_clipboard = session_id.clone();
     let clipboard_store: ClipboardStoreCallback = Arc::new(move |text: String| {
@@ -1273,158 +1439,79 @@ pub async fn connect_ssh_session(
     let cancel_writer = cancel.clone();
     emit_state(&events, &session_id, SessionState::Running, None, None, None);
     tokio::spawn(async move {
-        let mut window_start = Instant::now();
-        let mut window_bytes = 0usize;
-        loop {
-            tokio::select! {
-                _ = cancel_writer.cancelled() => break,
-                cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    match cmd {
-                        ShellCmd::Input(bytes, done) => {
-                            let mut write_failed = false;
-                            for chunk in bytes.chunks(16 * 1024) {
-                                let window = Duration::from_secs(1);
-                                if window_bytes + chunk.len() > MAX_INPUT_BYTES_PER_SEC {
-                                    tokio::select! {
-                                        _ = cancel_writer.cancelled() => return,
-                                        _ = tokio::time::sleep(window.saturating_sub(window_start.elapsed())) => {}
-                                    }
-                                }
-                                if window_start.elapsed() >= window {
-                                    window_start = Instant::now();
-                                    window_bytes = 0;
-                                }
-                                window_bytes += chunk.len();
-                                if cancel_writer.is_cancelled() {
-                                    write_failed = true;
-                                    break;
-                                }
-                                let write = tokio::select! {
-                                    _ = cancel_writer.cancelled() => return,
-                                    write = write_half.data(chunk) => write,
-                                };
-                                if write.is_err() {
-                                    write_failed = true;
-                                    break;
-                                }
-                                if bytes.len() > 16 * 1024 {
-                                    tokio::task::yield_now().await;
-                                }
-                            }
-                            if write_failed {
-                                break;
-                            }
-                            if let Some(done) = done {
-                                let _ = done.send(());
-                            }
+        let mut budget = InputBudget::new(MAX_INPUT_BYTES_PER_SEC);
+        while let Some(cmd) = next_command(
+            &cancel_writer, &mut cmd_rx, &mut reply_rx, |bytes| ShellCmd::Input(bytes, None),
+        ).await {
+            match cmd {
+                ShellCmd::Input(bytes, done) => {
+                    for chunk in bytes.chunks(16 * 1024) {
+                        if !budget.acquire(chunk.len(), &cancel_writer).await {
+                            return;
                         }
-                        ShellCmd::KeepaliveNul => {
-                            let nul = [0x00u8];
-                            let write = tokio::select! {
-                                _ = cancel_writer.cancelled() => return,
-                                write = write_half.data(&nul[..]) => write,
-                            };
-                            if write.is_err() {
-                                break;
-                            }
+                        tokio::select! {
+                            _ = cancel_writer.cancelled() => return,
+                            write = write_half.data(chunk) => if write.is_err() { return; }
                         }
-                        ShellCmd::Resize(c, r) => {
-                            tokio::select! {
-                                _ = cancel_writer.cancelled() => break,
-                                _ = write_half.window_change(u32::from(c), u32::from(r), 0, 0) => {}
-                            }
+                        if bytes.len() > 16 * 1024 {
+                            tokio::task::yield_now().await;
                         }
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+                ShellCmd::KeepaliveNul => {
+                    let nul = [0x00u8];
+                    let write = tokio::select! {
+                        _ = cancel_writer.cancelled() => return,
+                        write = write_half.data(&nul[..]) => write,
+                    };
+                    if write.is_err() {
+                        break;
+                    }
+                }
+                ShellCmd::Resize(c, r) => {
+                    tokio::select! {
+                        _ = cancel_writer.cancelled() => break,
+                        _ = write_half.window_change(u32::from(c), u32::from(r), 0, 0) => {}
                     }
                 }
             }
         }
     });
 
-    // Reader task: continuously advances the headless VT state machine even when
-    // the window is minimized to tray — zero backlog, zero wake flood!
+    // Hidden sessions continue parsing under the shared background budget.
     let vt_reader = Arc::clone(&vt);
     let cancel_reader = cancel.clone();
     let events_reader = Arc::clone(&events);
     let sid_reader = session_id.clone();
-    let frame_interval_reader = Arc::clone(&frame_interval_ns);
     let server_rx_reader = Arc::clone(&last_server_rx_ms);
     tokio::spawn(async move {
-        let mut next_frame = tokio::time::Instant::now();
-        let mut pending_frame = false;
-        let mut sync_deadline: Option<tokio::time::Instant> = None;
-        let mut bg_window_start = Instant::now();
-        let mut bg_window_bytes = 0usize;
         let mut exit_code: Option<i32> = None;
-
         loop {
+            if let Some(generation) = pacer.tick(&vt_reader, &cancel_reader).await {
+                (events_reader)(CoreEvent::FrameDirty {
+                    session_id: sid_reader.clone(),
+                    generation,
+                });
+            }
             tokio::select! {
                 biased;
                 _ = cancel_reader.cancelled() => break,
-                _ = async {
-                    match sync_deadline {
-                        Some(dl) => tokio::time::sleep_until(dl).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                }, if sync_deadline.is_some() => {
-                    sync_deadline = None;
-                    if let Some(gen) = vt_reader.flush_expired_sync() {
-                        if vt_reader.is_visible() {
-                            (events_reader)(CoreEvent::FrameDirty {
-                                session_id: sid_reader.clone(),
-                                generation: gen,
-                            });
-                            next_frame = tokio::time::Instant::now() + Duration::from_nanos(
-                                frame_interval_reader.load(std::sync::atomic::Ordering::Relaxed)
-                            );
-                        }
-                    }
-                }
-                _ = tokio::time::sleep_until(next_frame), if pending_frame => {
-                    pending_frame = false;
-                    if vt_reader.is_visible() {
-                        (events_reader)(CoreEvent::FrameDirty {
-                            session_id: sid_reader.clone(),
-                            generation: vt_reader.generation(),
-                        });
-                        let interval = Duration::from_nanos(frame_interval_reader.load(std::sync::atomic::Ordering::Relaxed));
-                        let now = tokio::time::Instant::now();
-                        next_frame += interval;
-                        if next_frame <= now {
-                            next_frame = now + interval;
-                        }
-                    }
-                }
+                _ = pacer.wait() => {}
                 msg = read_half.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                             server_rx_reader.store(elapsed_ms_since(session_epoch), Ordering::Release);
-                            let outcome = vt_reader.advance_stream(&data);
-                            sync_deadline = outcome.sync_deadline.map(tokio::time::Instant::from_std);
-                            if outcome.dirty && vt_reader.is_visible() {
-                                pending_frame = true;
-                            }
-                            if !vt_reader.is_visible() {
-                                // Cap CPU on adversarial background floods (>4 MiB/s) while keeping
-                                // normal builds & AI agents running unthrottled.
-                                if bg_window_start.elapsed() >= Duration::from_secs(1) {
-                                    bg_window_start = Instant::now();
-                                    bg_window_bytes = 0;
-                                }
-                                bg_window_bytes += data.len();
-                                if bg_window_bytes > 4 * 1024 * 1024 {
-                                    tokio::time::sleep(Duration::from_millis(8)).await;
-                                }
-                            }
-                            tokio::task::yield_now().await;
+                            pacer.advance(&vt_reader, &data);
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
                             exit_code = Some(exit_status as i32);
                         }
                         Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
                             if !cancel_reader.is_cancelled() {
-                                let _ = vt_reader.flush_expired_sync();
-                                let gen = vt_reader.generation();
+                                let gen = vt_reader.finish_stream();
                                 if vt_reader.is_visible() {
                                     (events_reader)(CoreEvent::FrameDirty {
                                         session_id: sid_reader.clone(),
@@ -1447,6 +1534,7 @@ pub async fn connect_ssh_session(
                 }
             }
         }
+        vt_reader.finish_stream();
     });
 
     let shared_handle = Arc::new(handle);
@@ -1476,6 +1564,8 @@ pub async fn connect_ssh_session(
         handle: shared_handle,
         cmd_tx: Some(cmd_tx),
         cancel,
+        disconnected_token,
+        remote_forwards,
         frame_interval_ns,
         host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
         keepalive_tx,

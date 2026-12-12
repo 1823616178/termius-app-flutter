@@ -33,6 +33,7 @@ import 'widgets/split_workspace.dart';
 import 'widgets/ssh_connecting_3d.dart';
 import 'widgets/sync_page.dart';
 import 'widgets/title_bar.dart';
+import 'widgets/tunnels_page.dart';
 import 'widgets/workspace_drag.dart';
 import 'widgets/workspace_tabs.dart';
 
@@ -102,7 +103,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   bool _resizingSidebar = false;
   bool _windowMaximized = false;
   bool _windowFullScreen = false;
-  (int, int)? _trayMenuCounts;
+  (int, int, int)? _trayMenuCounts;
   String? _panelSelection;
   DisplayCornerInsets _displayCornerInsets = DisplayCornerInsets.zero;
 
@@ -122,6 +123,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         (text) => Clipboard.setData(ClipboardData(text: text));
     widget.controller.addListener(_onControllerChanged);
     widget.controller.activeTransferCountListenable.addListener(_onTransferCountChanged);
+    widget.controller.activeTunnelCountListenable.addListener(_onTransferCountChanged);
     unawaited(_initApp());
   }
 
@@ -214,8 +216,11 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     }
   }
 
-  (int, int) get _activityCounts =>
-      (widget.controller.activeSessionCount, widget.controller.activeTransferCount);
+  (int, int, int) get _activityCounts => (
+        widget.controller.activeSessionCount,
+        widget.controller.activeTransferCount,
+        widget.controller.activeTunnelCount,
+      );
 
   Future<void> _refreshTrayMenu() async {
     if (!_trayReady || _updatingTrayMenu || _quitting) return;
@@ -233,8 +238,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     }
   }
 
-  Future<void> _writeTrayMenu((int, int) counts) async {
-    final (sessions, transfers) = counts;
+  Future<void> _writeTrayMenu((int, int, int) counts) async {
+    final (sessions, transfers, tunnels) = counts;
     await trayManager.setContextMenu(
       Menu(
         items: [
@@ -242,12 +247,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
           MenuItem.separator(),
           MenuItem(
             key: 'status',
-            label: '活动会话: $sessions · SFTP 传输: $transfers',
+            label: '活动会话: $sessions · 隧道: $tunnels · SFTP: $transfers',
             disabled: true,
           ),
           MenuItem.separator(),
           MenuItem(key: 'hosts', label: '主机管理'),
           MenuItem(key: 'sftp', label: 'SFTP 文件中心'),
+          MenuItem(key: 'tunnels', label: 'SSH 隧道转发'),
           MenuItem(key: 'sync', label: '云同步与密码库'),
           MenuItem(key: 'settings', label: '设置'),
           MenuItem.separator(),
@@ -288,6 +294,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     }
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.activeTransferCountListenable.removeListener(_onTransferCountChanged);
+    widget.controller.activeTunnelCountListenable.removeListener(_onTransferCountChanged);
     widget.controller.dispose();
     super.dispose();
   }
@@ -323,14 +330,17 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     }
     final activeSessions = widget.controller.activeSessionCount;
     final activeTransfers = widget.controller.activeTransferCount;
-    if (activeSessions > 0 || activeTransfers > 0) {
+    final activeTunnels = widget.controller.activeTunnelCount;
+    if (activeSessions > 0 || activeTransfers > 0 || activeTunnels > 0) {
       final decision = await showDialog<String>(
         context: dialogCtx,
         animationStyle: OrbitMotion.animationStyleOf(dialogCtx),
         builder: (ctx) => AlertDialog(
-          title: const Text('结束活动会话与传输？'),
+          title: const Text('结束活动会话与转发？'),
           content: Text(
-            '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
+            activeTunnels > 0
+                ? '当前仍有 $activeSessions 个 SSH 会话、$activeTunnels 条隧道转发和 $activeTransfers 个 SFTP 传输任务正在运行。'
+                : '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
           ),
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop('cancel'), child: const Text('取消')),
@@ -483,6 +493,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         widget.controller.setPage(OrbitPage.sftp);
         unawaited(_restoreFromTray());
         break;
+      case 'tunnels':
+        widget.controller.setPage(OrbitPage.tunnels);
+        unawaited(_restoreFromTray());
+        break;
       case 'sync':
         widget.controller.setPage(OrbitPage.sync);
         unawaited(_restoreFromTray());
@@ -541,6 +555,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       await ctrl.toggleSftpDrawer();
       return;
     }
+    if (ctrl.tunnelDrawerOpen) {
+      ctrl.toggleTunnelDrawer();
+      return;
+    }
     if (ctrl.pendingPassword != null) {
       ctrl.dismissPasswordPrompt();
       return;
@@ -559,14 +577,17 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     }
     final activeSessions = ctrl.activeSessionCount;
     final activeTransfers = ctrl.activeTransferCount;
-    if (activeSessions > 0 || activeTransfers > 0) {
+    final activeTunnels = ctrl.activeTunnelCount;
+    if (activeSessions > 0 || activeTransfers > 0 || activeTunnels > 0) {
       final quit = await showDialog<bool>(
         context: ctx,
         animationStyle: OrbitMotion.animationStyleOf(ctx),
         builder: (dialogCtx) => AlertDialog(
           title: const Text('退出 剑来？'),
           content: Text(
-            '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
+            activeTunnels > 0
+                ? '当前仍有 $activeSessions 个 SSH 会话、$activeTunnels 条隧道转发和 $activeTransfers 个 SFTP 传输任务正在运行。'
+                : '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
           ),
           actions: [
             TextButton(
@@ -610,6 +631,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
             controller: ctrl,
             onNewHost: () => _openHostEditor(shellCtx),
             onEditHost: (h) => _openHostEditor(shellCtx, host: h),
+          ),
+        ),
+      OrbitPage.tunnels => KeyedSubtree(
+          key: const ValueKey(OrbitPage.tunnels),
+          child: TunnelsPage(
+            controller: ctrl,
+            onNewHost: () => _openHostEditor(shellCtx),
           ),
         ),
       OrbitPage.handbook => CommandHandbookPage(
@@ -843,6 +871,25 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                       }
                     },
                   ),
+                ),
+                ListTile(
+                  dense: true,
+                  leading: const Icon(LucideIcons.waypoints, size: 18),
+                  title: Text(ctrl.strings.t('nav.tunnels')),
+                  trailing: ctrl.activeTunnelCount > 0
+                      ? Text(
+                          '${ctrl.activeTunnelCount}',
+                          style: TextStyle(
+                            color: c.accentSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        )
+                      : null,
+                  onTap: () {
+                    _mobileScaffoldKey.currentState?.closeDrawer();
+                    ctrl.setPage(OrbitPage.tunnels);
+                  },
                 ),
                 ListTile(
                   dense: true,
@@ -1162,6 +1209,31 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                     ),
                                   ),
                                   const Spacer(),
+                                  if (ctrl.activeTunnelCount > 0) ...[
+                                    InkWell(
+                                      onTap: () => ctrl.setPage(OrbitPage.tunnels),
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            LucideIcons.waypoints,
+                                            size: 11,
+                                            color: c.accentSecondary,
+                                          ),
+                                          const SizedBox(width: 5),
+                                          Text(
+                                            '隧道 ${ctrl.activeTunnelCount} 运行中',
+                                            style: TextStyle(
+                                              color: c.accentSecondary,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 14),
+                                  ],
                                   ListenableBuilder(
                                     listenable: ctrl.transferUpdates,
                                     builder: (context, child) {
@@ -1262,6 +1334,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               const SingleActivator(LogicalKeyboardKey.keyE, control: true, shift: true): () {
                 unawaited(ctrl.toggleSftpDrawer());
               },
+              const SingleActivator(LogicalKeyboardKey.keyU, control: true, shift: true): () {
+                ctrl.toggleTunnelDrawer();
+              },
               const SingleActivator(LogicalKeyboardKey.tab, control: true): ctrl.cycleTab,
               const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
                   ctrl.cyclePreviousTab,
@@ -1329,6 +1404,7 @@ class _MobileTopBar extends StatelessWidget {
       OrbitPage.workspace => s.t('app.name'),
       OrbitPage.hosts => s.t('nav.hosts'),
       OrbitPage.sftp => s.t('nav.sftp'),
+      OrbitPage.tunnels => s.t('nav.tunnels'),
       OrbitPage.handbook => s.t('nav.handbook'),
       OrbitPage.clipboard => s.t('nav.clipboard'),
       OrbitPage.identities => s.t('nav.identities'),

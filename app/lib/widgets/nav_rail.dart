@@ -22,69 +22,87 @@ class OrbitNavRail extends StatelessWidget {
       ),
       child: Column(
         children: [
-          const SizedBox(height: 8),
-          _NavItem(
-            icon: LucideIcons.terminal,
-            label: s.t('nav.workspace'),
-            active: controller.page == OrbitPage.workspace,
-            onTap: () => controller.setPage(OrbitPage.workspace),
-          ),
-          _NavItem(
-            icon: LucideIcons.server,
-            label: s.t('nav.hosts'),
-            active: controller.page == OrbitPage.hosts,
-            onTap: () => controller.setPage(OrbitPage.hosts),
-          ),
-          ValueListenableBuilder<int>(
-            valueListenable: controller.activeTransferCountListenable,
-            builder: (context, transfers, child) => _NavItem(
-              icon: LucideIcons.folderOpen,
-              label: s.t('nav.sftp'),
-              active: controller.page == OrbitPage.sftp,
-              badge: transfers > 0 ? '$transfers' : null,
-              onTap: () => controller.setPage(OrbitPage.sftp),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(top: 6, bottom: 4),
+              child: Column(
+                children: [
+                  _NavItem(
+                    icon: LucideIcons.terminal,
+                    label: s.t('nav.workspace'),
+                    active: controller.page == OrbitPage.workspace,
+                    onTap: () => controller.setPage(OrbitPage.workspace),
+                  ),
+                  _NavItem(
+                    icon: LucideIcons.server,
+                    label: s.t('nav.hosts'),
+                    active: controller.page == OrbitPage.hosts,
+                    onTap: () => controller.setPage(OrbitPage.hosts),
+                  ),
+                  ValueListenableBuilder<int>(
+                    valueListenable: controller.activeTransferCountListenable,
+                    builder: (context, transfers, child) => _NavItem(
+                      icon: LucideIcons.folderOpen,
+                      label: s.t('nav.sftp'),
+                      active: controller.page == OrbitPage.sftp,
+                      badge: transfers > 0 ? '$transfers' : null,
+                      onTap: () => controller.setPage(OrbitPage.sftp),
+                    ),
+                  ),
+                  ValueListenableBuilder<int>(
+                    valueListenable: controller.activeTunnelCountListenable,
+                    builder: (context, activeTunnels, child) => _NavItem(
+                      icon: LucideIcons.waypoints,
+                      label: s.t('nav.tunnels'),
+                      active: controller.page == OrbitPage.tunnels,
+                      badge: activeTunnels > 0 ? '$activeTunnels' : null,
+                      onTap: () => controller.setPage(OrbitPage.tunnels),
+                    ),
+                  ),
+                  _NavItem(
+                    icon: LucideIcons.bookOpen,
+                    label: s.t('nav.handbook'),
+                    active: controller.page == OrbitPage.handbook,
+                    onTap: () => controller.setPage(OrbitPage.handbook),
+                  ),
+                  _NavItem(
+                    icon: LucideIcons.clipboardList,
+                    label: s.t('nav.clipboard'),
+                    active: controller.page == OrbitPage.clipboard,
+                    onTap: () => controller.setPage(OrbitPage.clipboard),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    child: Divider(height: 1, color: c.borderSubtle),
+                  ),
+                  _NavItem(
+                    icon: LucideIcons.keyRound,
+                    label: s.t('nav.identities'),
+                    active: controller.page == OrbitPage.identities,
+                    onTap: () => controller.setPage(OrbitPage.identities),
+                  ),
+                  _NavItem(
+                    icon: LucideIcons.cloud,
+                    label: s.t('nav.sync'),
+                    active: controller.page == OrbitPage.sync,
+                    badge: controller.syncStatus.conflicts.isNotEmpty
+                        ? '!'
+                        : (controller.syncStatus.phase == 'synced' &&
+                                controller.syncStatus.syncPasswords
+                            ? '🔐'
+                            : null),
+                    statusColor: _syncDotColor(c, controller.syncStatus.phase),
+                    onTap: () {
+                      controller.setPage(OrbitPage.sync);
+                      if (controller.syncStatus.signedIn) {
+                        controller.loadSyncManageData();
+                      }
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
-          _NavItem(
-            icon: LucideIcons.bookOpen,
-            label: s.t('nav.handbook'),
-            active: controller.page == OrbitPage.handbook,
-            onTap: () => controller.setPage(OrbitPage.handbook),
-          ),
-          _NavItem(
-            icon: LucideIcons.clipboardList,
-            label: s.t('nav.clipboard'),
-            active: controller.page == OrbitPage.clipboard,
-            onTap: () => controller.setPage(OrbitPage.clipboard),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Divider(height: 1, color: c.borderSubtle),
-          ),
-          _NavItem(
-            icon: LucideIcons.keyRound,
-            label: s.t('nav.identities'),
-            active: controller.page == OrbitPage.identities,
-            onTap: () => controller.setPage(OrbitPage.identities),
-          ),
-          _NavItem(
-            icon: LucideIcons.cloud,
-            label: s.t('nav.sync'),
-            active: controller.page == OrbitPage.sync,
-            badge: controller.syncStatus.conflicts.isNotEmpty
-                ? '!'
-                : (controller.syncStatus.phase == 'synced' && controller.syncStatus.syncPasswords
-                    ? '🔐'
-                    : null),
-            statusColor: _syncDotColor(c, controller.syncStatus.phase),
-            onTap: () {
-              controller.setPage(OrbitPage.sync);
-              if (controller.syncStatus.signedIn) {
-                controller.loadSyncManageData();
-              }
-            },
-          ),
-          const Spacer(),
           _NavItem(
             icon: controller.sidebarOpen ? LucideIcons.panelLeftClose : LucideIcons.panelLeftOpen,
             label: controller.sidebarOpen ? '收起主机侧栏' : '展开主机侧栏',
@@ -98,7 +116,7 @@ class OrbitNavRail extends StatelessWidget {
             statusColor: controller.hasUnignoredUpdate ? c.accentPrimary : null,
             onTap: () => controller.setPage(OrbitPage.settings),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
         ],
       ),
     );
@@ -136,7 +154,7 @@ class _NavItem extends StatelessWidget {
           final lit = hovered || press > 0.12;
           return SizedBox(
             width: 52,
-            height: 44,
+            height: 40,
             child: Stack(
               alignment: Alignment.center,
               children: [
@@ -147,7 +165,7 @@ class _NavItem extends StatelessWidget {
                     duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
                     curve: OrbitMotion.out,
                     width: 2.5,
-                    height: active ? 22 : (lit ? 11 : 0),
+                    height: active ? 20 : (lit ? 10 : 0),
                     decoration: BoxDecoration(
                       color: active ? c.accentPrimary : c.borderControl,
                       borderRadius:
@@ -161,8 +179,8 @@ class _NavItem extends StatelessWidget {
                 AnimatedContainer(
                   duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
                   curve: OrbitMotion.out,
-                  width: 38,
-                  height: 38,
+                  width: 36,
+                  height: 36,
                   decoration: BoxDecoration(
                     color: active
                         ? c.accentPrimarySoft

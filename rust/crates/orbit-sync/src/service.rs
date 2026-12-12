@@ -10,7 +10,8 @@ use orbit_core::diagnostics::DiagnosticLog;
 use orbit_core::known_hosts::format_host_for_known_hosts;
 use orbit_core::models::{
     CoreEvent, HostSyncExtrasRow, SyncAccountPatch, SyncAccountRow, SyncCommitFingerprint,
-    SyncCommitGroupRow, SyncCommitHostRow, SyncCommitPayload,
+    SyncCommitGroupRow, SyncCommitHostRow, SyncCommitPayload, SyncCommitTunnelRow, TunnelRule,
+    TunnelType,
 };
 use parking_lot::Mutex as SyncMutex;
 use reqwest::{header, Client, Method};
@@ -1609,11 +1610,32 @@ impl SyncService {
             }
         }
 
-        let preserved_tunnels: Vec<WireTunnel> = acc
-            .preserved_tunnels_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        let local_tunnels = self.db.list_tunnels().map_err(map_db_err)?;
+        let raw_tunnel_extras = self.db.list_tunnel_sync_extras().map_err(map_db_err)?;
+        let mut tunnel_extras: HashMap<String, Map<String, Value>> = HashMap::new();
+        for (id, raw) in raw_tunnel_extras {
+            if let Ok(m) = serde_json::from_str::<Map<String, Value>>(&raw) {
+                tunnel_extras.insert(id, m);
+            }
+        }
+        let preserved_tunnels: Vec<WireTunnel> = local_tunnels
+            .into_iter()
+            .map(|t| WireTunnel {
+                id: t.id.clone(),
+                name: t.name,
+                server_id: t.host_id,
+                group_id: t.group_id,
+                tunnel_type: t.tunnel_type.as_str().to_string(),
+                listen_host: t.listen_host,
+                listen_port: i64::from(t.listen_port),
+                dest_host: t.dest_host,
+                dest_port: i64::from(t.dest_port),
+                dest_server_id: t.dest_server_id,
+                auto_reconnect: t.auto_reconnect,
+                enabled: t.enabled,
+                extra: tunnel_extras.remove(&t.id).unwrap_or_default(),
+            })
+            .collect();
         let doc_extra: Map<String, Value> = acc
             .doc_extra_json
             .as_deref()
@@ -1703,11 +1725,42 @@ impl SyncService {
             serde_json::to_string(&merged.preserved_tunnels).ok()
         };
 
+        let now_iso = Utc::now().to_rfc3339();
+        let tunnels = merged
+            .preserved_tunnels
+            .iter()
+            .map(|t| SyncCommitTunnelRow {
+                tunnel: TunnelRule {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    host_id: t.server_id.clone(),
+                    group_id: t.group_id.clone(),
+                    tunnel_type: TunnelType::from_db(&t.tunnel_type),
+                    listen_host: t.listen_host.clone(),
+                    listen_port: u16::try_from(t.listen_port.clamp(0, 65535)).unwrap_or(0),
+                    dest_host: t.dest_host.clone(),
+                    dest_port: u16::try_from(t.dest_port.clamp(0, 65535)).unwrap_or(0),
+                    dest_server_id: t.dest_server_id.clone(),
+                    auto_reconnect: t.auto_reconnect,
+                    enabled: t.enabled,
+                    notes: String::new(),
+                    updated_at: now_iso.clone(),
+                },
+                unknown_extra_json: if t.extra.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&t.extra).ok()
+                },
+            })
+            .collect();
+
         self.db
             .apply_sync_commit(&SyncCommitPayload {
                 hosts,
                 deleted_host_ids: merged.deleted_host_ids.clone(),
                 groups,
+                tunnels,
+                deleted_tunnel_ids: merged.deleted_tunnel_ids.clone(),
                 fingerprints,
                 sync_passwords: merged.next_sync_passwords,
                 sync_private_keys: merged.next_sync_private_keys,
