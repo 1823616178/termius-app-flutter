@@ -50,6 +50,18 @@ class HostModel {
       );
 }
 
+String _shellQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
+
+String buildHostSshCommand(HostModel host, {String? password}) {
+  final rawTarget = '${host.username}@${host.address}';
+  final target = RegExp(r'^[A-Za-z0-9._:@%+-]+$').hasMatch(rawTarget)
+      ? rawTarget
+      : _shellQuote(rawTarget);
+  final command = 'ssh -p ${host.port} $target';
+  if (password == null || password.isEmpty) return command;
+  return 'sshpass -p ${_shellQuote(password)} $command';
+}
+
 class HostGroupModel {
   const HostGroupModel({
     required this.id,

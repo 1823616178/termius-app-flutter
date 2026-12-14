@@ -881,6 +881,10 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             Ok(serde_json::to_value(shells)?)
         }
         "listHosts" => Ok(serde_json::to_value(core.db.list_hosts()?)?),
+        "getHostPassword" => {
+            let id = req_str(&payload, "id")?;
+            Ok(serde_json::to_value(core.db.get_host_password(&id)?)?)
+        }
         "saveHost" => {
             let input: HostInput = serde_json::from_value(payload)?;
             let saved = core.db.save_host(&input)?;

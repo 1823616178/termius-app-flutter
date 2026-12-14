@@ -152,6 +152,10 @@ void main() {
       expect(host.name, 'ffi-test-server');
       expect(host.port, 2222);
       expect(host.hasPassword, boot.encryptionAvailable);
+      expect(
+        await bridge.invoke('getHostPassword', {'id': host.id}),
+        boot.encryptionAvailable ? 'FfiSecretPassword!99' : null,
+      );
 
       final hostsRaw = await bridge.invoke('listHosts', const {}) as List<dynamic>;
       expect(hostsRaw, hasLength(1));

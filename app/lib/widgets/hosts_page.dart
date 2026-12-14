@@ -280,6 +280,11 @@ class _HostActions extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 4),
+            OrbitIconAction(
+              icon: LucideIcons.copy,
+              tooltip: s.t('hosts.copySshCommand'),
+              onTap: () => controller.copyHostSshCommand(host),
+            ),
             OrbitIconAction(icon: LucideIcons.pencil, tooltip: '编辑主机', onTap: onEdit),
             OrbitIconAction(
               icon: LucideIcons.trash2,

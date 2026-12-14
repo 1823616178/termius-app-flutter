@@ -166,6 +166,71 @@ void main() {
   // Asset futures must belong to the current widget test's fake async zone.
   setUp(() => rootBundle.clear());
 
+  test('Host SSH command omits sshpass without a password and quotes secrets', () {
+    final host = HostModel.fromJson({
+      'id': 'cmd-host',
+      'name': 'Cmd host',
+      'address': 'example.test',
+      'port': 2222,
+      'username': 'deploy',
+    });
+    expect(buildHostSshCommand(host), 'ssh -p 2222 deploy@example.test');
+    expect(buildHostSshCommand(host, password: ''), 'ssh -p 2222 deploy@example.test');
+    expect(
+      buildHostSshCommand(host, password: "p@ss word'\$"),
+      r"sshpass -p 'p@ss word'\''$' ssh -p 2222 deploy@example.test",
+    );
+    final oddHost = HostModel.fromJson({
+      'id': 'odd-host',
+      'name': 'Odd host',
+      'address': 'example.test',
+      'port': 22,
+      'username': 'dep loy',
+    });
+    expect(buildHostSshCommand(oddHost), "ssh -p 22 'dep loy@example.test'");
+  });
+
+  test('copyHostSshCommand reads stored password for password auth hosts', () async {
+    final bridge = _FakeOrbitBridge()
+      ..handler = (method, payload) async {
+        if (method == 'getHostPassword') return 'secret-pass';
+        return const <String, dynamic>{};
+      };
+    final controller = WorkbenchController(bridge);
+    addTearDown(controller.dispose);
+    String? copied;
+    controller.clipboardWriter = (text) async {
+      copied = text;
+    };
+    final host = HostModel.fromJson({
+      'id': 'pw-host',
+      'name': 'Password host',
+      'address': '10.0.0.2',
+      'port': 2222,
+      'username': 'deploy',
+      'hasPassword': true,
+    });
+    await controller.copyHostSshCommand(host);
+    expect(bridge.calls.where((call) => call.$1 == 'getHostPassword').single.$2, {'id': 'pw-host'});
+    expect(copied, "sshpass -p 'secret-pass' ssh -p 2222 deploy@10.0.0.2");
+    expect(controller.clipboardHistory, isEmpty);
+
+    copied = null;
+    final agentHost = HostModel.fromJson({
+      'id': 'agent-host',
+      'name': 'Agent host',
+      'address': '10.0.0.3',
+      'port': 22,
+      'username': 'deploy',
+      'auth': 'agent',
+      'hasPassword': true,
+    });
+    await controller.copyHostSshCommand(agentHost);
+    expect(copied, 'ssh -p 22 deploy@10.0.0.3');
+    expect(controller.clipboardHistory.map((e) => e.text), ['ssh -p 22 deploy@10.0.0.3']);
+    expect(bridge.calls.where((call) => call.$1 == 'getHostPassword'), hasLength(1));
+  });
+
   testWidgets('Command handbook opens bundled manuals and returns to the active terminal', (tester) async {
     _mockSupportDirectory();
     await tester.binding.setSurfaceSize(const Size(1340, 500));

@@ -768,6 +768,25 @@ class WorkbenchController extends ChangeNotifier {
     }
   }
 
+  Future<void> copyHostSshCommand(HostModel host) async {
+    String? password;
+    if (host.auth == 'password' && host.hasPassword) {
+      try {
+        final raw = await bridge.invoke('getHostPassword', {'id': host.id});
+        if (raw is String && raw.isNotEmpty) password = raw;
+      } catch (_) {
+        // Fall back to a plain ssh command if the stored secret cannot be read.
+      }
+    }
+    final command = buildHostSshCommand(host, password: password);
+    // Never persist a command that embeds the password into clipboard history.
+    await copyText(
+      command,
+      notice: strings.t('hosts.sshCommandCopied'),
+      recordHistory: password == null,
+    );
+  }
+
   Future<void> copyClipboardEntry(ClipboardEntryModel entry) async {
     await copyText(
       entry.text,

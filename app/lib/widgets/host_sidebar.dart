@@ -250,6 +250,12 @@ class _HostSidebarState extends State<HostSidebar> {
                                   widget.onHostAction?.call();
                                   unawaited(controller.openSftpHostTab(host));
                                 },
+                                copySshTooltip: s.t('hosts.copySshCommand'),
+                                onCopySshCommand: () {
+                                  _resetTapTracker();
+                                  widget.onHostAction?.call();
+                                  unawaited(controller.copyHostSshCommand(host));
+                                },
                                 onEdit: () {
                                   _resetTapTracker();
                                   widget.onEditHost(host);
@@ -334,6 +340,8 @@ class _HostRow extends StatelessWidget {
     required this.onTapRow,
     required this.onOpenNewSsh,
     required this.onConnectSftp,
+    required this.onCopySshCommand,
+    required this.copySshTooltip,
     required this.onEdit,
     this.isFocused = false,
     this.onlineStatus,
@@ -344,6 +352,8 @@ class _HostRow extends StatelessWidget {
   final VoidCallback onTapRow;
   final VoidCallback onOpenNewSsh;
   final VoidCallback onConnectSftp;
+  final VoidCallback onCopySshCommand;
+  final String copySshTooltip;
   final VoidCallback onEdit;
   final bool isFocused;
   final String? onlineStatus;
@@ -494,6 +504,13 @@ class _HostRow extends StatelessWidget {
                               size: 13.5,
                               padding: 4,
                               onTap: onConnectSftp,
+                            ),
+                            OrbitIconAction(
+                              icon: LucideIcons.copy,
+                              tooltip: copySshTooltip,
+                              size: 13.5,
+                              padding: 4,
+                              onTap: onCopySshCommand,
                             ),
                             OrbitIconAction(
                               icon: LucideIcons.pencil,
