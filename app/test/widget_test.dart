@@ -599,6 +599,62 @@ void main() {
     expect(controller.activeTab, same(tabs.last));
   });
 
+  testWidgets('Tab strip shows right-edge fade when overflowing and tracks scroll bounds', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(1200, 860));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    double fadeOpacity(String key) {
+      final finder = find.descendant(
+        of: find.byKey(ValueKey(key)),
+        matching: find.byType(AnimatedOpacity),
+      );
+      return tester.widget<AnimatedOpacity>(finder).opacity;
+    }
+
+    await _openTerminal(controller, 'alpha');
+    await _openTerminal(controller, 'beta');
+    await tester.pumpAndSettle();
+
+    expect(fadeOpacity('workspace-tab-fade-left'), 0.0);
+    expect(fadeOpacity('workspace-tab-fade-right'), 0.0);
+
+    for (var i = 0; i < 14; i++) {
+      await _openTerminal(controller, 'server-$i');
+    }
+    await tester.pumpAndSettle();
+
+    expect(fadeOpacity('workspace-tab-fade-left'), 0.0);
+    expect(fadeOpacity('workspace-tab-fade-right'), 1.0);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('workspace-tab-fade-right')),
+        matching: find.byType(IgnorePointer),
+      ),
+      findsOneWidget,
+    );
+
+    final list = find.descendant(
+      of: find.byType(WorkspaceTabStrip),
+      matching: find.byType(ListView),
+    );
+    final scroll = tester.widget<ListView>(list).controller!;
+    expect(scroll.position.maxScrollExtent, greaterThan(0));
+
+    scroll.jumpTo(scroll.position.maxScrollExtent / 2);
+    await tester.pumpAndSettle();
+    expect(fadeOpacity('workspace-tab-fade-left'), 1.0);
+    expect(fadeOpacity('workspace-tab-fade-right'), 1.0);
+
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(fadeOpacity('workspace-tab-fade-left'), 1.0);
+    expect(fadeOpacity('workspace-tab-fade-right'), 0.0);
+  });
+
   testWidgets('A busy terminal viewport retries on vsync and stops when hidden or unchanged', (tester) async {
     final bridge = _FakeOrbitBridge();
     final ctrl = WorkbenchController(bridge);

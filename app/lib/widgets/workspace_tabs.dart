@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -41,12 +43,17 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
   Duration _lastScrollTick = Duration.zero;
   Offset? _dragPosition;
   _TabDropSpot? _dropSpot;
+  bool _hasLeftOverflow = false;
+  bool _hasRightOverflow = false;
+  bool _fadeSyncScheduled = false;
 
   @override
   void initState() {
     super.initState();
     _scrollTicker = createTicker(_tickScroll);
     _indicator = AnimationController.unbounded(vsync: this);
+    _scrollController.addListener(_scheduleSyncFade);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncScrollFade());
   }
 
   @override
@@ -59,6 +66,43 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
   void didUpdateWidget(covariant WorkspaceTabStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncIndicator();
+    _scheduleSyncFade();
+  }
+
+  void _syncScrollFade() {
+    if (!mounted) return;
+    var left = false;
+    var right = false;
+    if (_scrollController.hasClients) {
+      final pos = _scrollController.position;
+      if (pos.hasContentDimensions && pos.maxScrollExtent > 0.5) {
+        left = pos.pixels > pos.minScrollExtent + 0.5;
+        right = pos.pixels < pos.maxScrollExtent - 0.5;
+      }
+    }
+    if (left != _hasLeftOverflow || right != _hasRightOverflow) {
+      setState(() {
+        _hasLeftOverflow = left;
+        _hasRightOverflow = right;
+      });
+    }
+  }
+
+  void _scheduleSyncFade() {
+    if (!mounted) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.transientCallbacks ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      _syncScrollFade();
+      return;
+    }
+    if (_fadeSyncScheduled) return;
+    _fadeSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _fadeSyncScheduled = false;
+      _syncScrollFade();
+    });
   }
 
   void _syncIndicator() {
@@ -82,6 +126,7 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
 
   @override
   void dispose() {
+    _scrollController.removeListener(_scheduleSyncFade);
     _indicator.dispose();
     _scrollTicker.dispose();
     _scrollController.dispose();
@@ -276,113 +321,157 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
           final detachReady = data != null && controller.canDetachPane(data);
           final minBlankWidth = widget.compact ? 36.0 : 112.0;
           return LayoutBuilder(
-            builder: (context, constraints) => Row(
-              children: [
-                if (tabs.isNotEmpty)
-                  ConstrainedBox(
-                    key: _listKey,
-                    constraints: BoxConstraints(
-                      maxWidth: (constraints.maxWidth - minBlankWidth).clamp(
-                        0.0,
-                        double.infinity,
-                      ),
-                    ),
-                    child: Listener(
-                      onPointerSignal: (event) {
-                        if (event is PointerScrollEvent &&
-                            event.scrollDelta.dx == 0 &&
-                            _scrollController.hasClients) {
-                          GestureBinding.instance.pointerSignalResolver
-                              .register(event, (_) {
-                                _scrollBy(event.scrollDelta.dy);
-                              });
-                        }
-                      },
-                      child: ListView.builder(
-                        controller: _scrollController,
-                        scrollDirection: Axis.horizontal,
-                        shrinkWrap: true,
-                        padding: EdgeInsets.symmetric(
-                          vertical: widget.compact ? 6 : 0,
-                        ),
-                        itemCount: tabs.length,
-                        findChildIndexCallback: (key) {
-                          final index = tabs.indexWhere(
-                            (tab) => _tabKeys[tab] == key,
-                          );
-                          return index < 0 ? null : index;
+            builder: (context, constraints) {
+              final maxListWidth = (constraints.maxWidth - minBlankWidth).clamp(
+                0.0,
+                double.infinity,
+              );
+              final rightFadeWidth = math.min(
+                widget.compact ? 32.0 : 48.0,
+                maxListWidth * 0.4,
+              );
+              final leftFadeWidth = math.min(
+                widget.compact ? 20.0 : 28.0,
+                maxListWidth * 0.25,
+              );
+              return Row(
+                children: [
+                  if (tabs.isNotEmpty)
+                    ConstrainedBox(
+                      key: _listKey,
+                      constraints: BoxConstraints(maxWidth: maxListWidth),
+                      child: Listener(
+                        onPointerSignal: (event) {
+                          if (event is PointerScrollEvent &&
+                              event.scrollDelta.dx == 0 &&
+                              _scrollController.hasClients) {
+                            GestureBinding.instance.pointerSignalResolver
+                                .register(event, (_) {
+                                  _scrollBy(event.scrollDelta.dy);
+                                });
+                          }
                         },
-                        itemBuilder: (context, index) {
-                          final tab = tabs[index];
-                          return Stack(
-                            key: _tabKeys.putIfAbsent(tab, GlobalKey.new),
+                        child: NotificationListener<ScrollMetricsNotification>(
+                          onNotification: (_) {
+                            _scheduleSyncFade();
+                            return false;
+                          },
+                          child: Stack(
                             fit: StackFit.passthrough,
                             children: [
-                              _TabChip(
-                                tab: tab,
-                                controller: controller,
-                                drag: widget.drag,
-                                compact: widget.compact,
-                              ),
-                              if (_selectedIndex >= 0)
-                                PositionedDirectional(
-                                  start: widget.compact ? 4 : 0,
-                                  end: widget.compact ? 10 : 0,
-                                  top: widget.compact ? null : 0,
-                                  bottom: widget.compact ? 0 : null,
-                                  height: 2,
-                                  child: IgnorePointer(
-                                    child: ClipRect(
-                                      child: AnimatedBuilder(
-                                        animation: _indicator,
-                                        child: ColoredBox(color: c.accentPrimary),
-                                        builder: (context, child) => FractionalTranslation(
-                                          translation: Offset(
-                                            (_indicator.value - index) *
-                                                (Directionality.of(context) == TextDirection.rtl ? -1 : 1),
-                                            0,
-                                          ),
-                                          child: child,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
+                              ListView.builder(
+                                controller: _scrollController,
+                                scrollDirection: Axis.horizontal,
+                                shrinkWrap: true,
+                                padding: EdgeInsets.symmetric(
+                                  vertical: widget.compact ? 6 : 0,
                                 ),
-                              if (spot != null && spot.tab == tab)
-                                Positioned(
-                                  left: movingPane || !spot.after ? 0 : null,
-                                  right: movingPane || spot.after ? 0 : null,
+                                itemCount: tabs.length,
+                                findChildIndexCallback: (key) {
+                                  final index = tabs.indexWhere(
+                                    (tab) => _tabKeys[tab] == key,
+                                  );
+                                  return index < 0 ? null : index;
+                                },
+                                itemBuilder: (context, index) {
+                                  final tab = tabs[index];
+                                  return Stack(
+                                    key: _tabKeys.putIfAbsent(tab, GlobalKey.new),
+                                    fit: StackFit.passthrough,
+                                    children: [
+                                      _TabChip(
+                                        tab: tab,
+                                        controller: controller,
+                                        drag: widget.drag,
+                                        compact: widget.compact,
+                                      ),
+                                      if (_selectedIndex >= 0)
+                                        PositionedDirectional(
+                                          start: widget.compact ? 4 : 0,
+                                          end: widget.compact ? 10 : 0,
+                                          top: widget.compact ? null : 0,
+                                          bottom: widget.compact ? 0 : null,
+                                          height: 2,
+                                          child: IgnorePointer(
+                                            child: ClipRect(
+                                              child: AnimatedBuilder(
+                                                animation: _indicator,
+                                                child: ColoredBox(color: c.accentPrimary),
+                                                builder: (context, child) => FractionalTranslation(
+                                                  translation: Offset(
+                                                    (_indicator.value - index) *
+                                                        (Directionality.of(context) == TextDirection.rtl ? -1 : 1),
+                                                    0,
+                                                  ),
+                                                  child: child,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      if (spot != null && spot.tab == tab)
+                                        Positioned(
+                                          left: movingPane || !spot.after ? 0 : null,
+                                          right: movingPane || spot.after ? 0 : null,
+                                          top: 0,
+                                          bottom: 0,
+                                          width: movingPane ? null : 2,
+                                          child: IgnorePointer(
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                color: movingPane
+                                                    ? c.accentPrimarySoft
+                                                    : c.accentPrimary,
+                                                border: movingPane
+                                                    ? Border.all(color: c.accentPrimary)
+                                                    : null,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                },
+                              ),
+                              if (leftFadeWidth > 0)
+                                PositionedDirectional(
+                                  start: 0,
                                   top: 0,
                                   bottom: 0,
-                                  width: movingPane ? null : 2,
-                                  child: IgnorePointer(
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: movingPane
-                                            ? c.accentPrimarySoft
-                                            : c.accentPrimary,
-                                        border: movingPane
-                                            ? Border.all(color: c.accentPrimary)
-                                            : null,
-                                      ),
-                                    ),
+                                  width: leftFadeWidth,
+                                  child: _TabEdgeFade(
+                                    key: const ValueKey('workspace-tab-fade-left'),
+                                    visible: _hasLeftOverflow,
+                                    trailing: false,
+                                  ),
+                                ),
+                              if (rightFadeWidth > 0)
+                                PositionedDirectional(
+                                  end: 0,
+                                  top: 0,
+                                  bottom: 0,
+                                  width: rightFadeWidth,
+                                  child: _TabEdgeFade(
+                                    key: const ValueKey('workspace-tab-fade-right'),
+                                    visible: _hasRightOverflow,
+                                    trailing: true,
                                   ),
                                 ),
                             ],
-                          );
-                        },
+                          ),
+                        ),
                       ),
                     ),
+                  Expanded(
+                    child: _blankArea(
+                      context,
+                      highlighted: spot != null && spot.tab == null,
+                      detachable: detachReady,
+                    ),
                   ),
-                Expanded(
-                  child: _blankArea(
-                    context,
-                    highlighted: spot != null && spot.tab == null,
-                    detachable: detachReady,
-                  ),
-                ),
-              ],
-            ),
+                ],
+              );
+            },
           );
         },
       ),
@@ -592,6 +681,49 @@ class _TabChipState extends State<_TabChip> {
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TabEdgeFade extends StatelessWidget {
+  const _TabEdgeFade({
+    super.key,
+    required this.visible,
+    required this.trailing,
+  });
+
+  final bool visible;
+  final bool trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final chrome = context.orbit.surfaceChrome;
+    return IgnorePointer(
+      child: AnimatedOpacity(
+        opacity: visible ? 1.0 : 0.0,
+        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+        curve: OrbitMotion.out,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: trailing
+                  ? AlignmentDirectional.centerStart
+                  : AlignmentDirectional.centerEnd,
+              end: trailing
+                  ? AlignmentDirectional.centerEnd
+                  : AlignmentDirectional.centerStart,
+              stops: const [0.0, 0.28, 0.60, 0.85, 1.0],
+              colors: [
+                chrome.withValues(alpha: 0.0),
+                chrome.withValues(alpha: 0.24),
+                chrome.withValues(alpha: 0.68),
+                chrome.withValues(alpha: 0.94),
+                chrome,
               ],
             ),
           ),
