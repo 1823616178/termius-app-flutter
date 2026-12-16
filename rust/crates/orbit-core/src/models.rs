@@ -38,6 +38,8 @@ pub struct Host {
     pub username: String,
     pub auth: AuthKind,
     pub keepalive: u32,
+    #[serde(default)]
+    pub group_id: Option<String>,
     pub group: String,
     pub notes: String,
     pub favorite: bool,
@@ -59,6 +61,8 @@ pub struct HostInput {
     pub auth: AuthKind,
     #[serde(default = "default_keepalive")]
     pub keepalive: u32,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub group: String,
     #[serde(default)]
@@ -749,9 +753,17 @@ pub struct SyncCommitGroupRow {
     pub unknown_extra_json: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TunnelSyncExtrasRow {
+    pub tunnel_id: String,
+    pub raw_tunnel_type: Option<String>,
+    pub unknown_extra_json: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncCommitTunnelRow {
     pub tunnel: TunnelRule,
+    pub raw_tunnel_type: Option<String>,
     pub unknown_extra_json: Option<String>,
 }
 

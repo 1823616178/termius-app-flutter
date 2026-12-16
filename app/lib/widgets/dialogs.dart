@@ -718,6 +718,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
 
   late String _auth;
   late bool _favorite;
+  String? _selectedGroupId;
   bool _obscurePassword = true;
   bool _savePassword = true;
   bool _clearPassword = false;
@@ -747,6 +748,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
       text: '${h?.keepalive ?? widget.defaultKeepalive.clamp(0, 3600)}',
     );
     _group = TextEditingController(text: h?.group ?? '');
+    _selectedGroupId = h?.groupId;
     _notes = TextEditingController(text: h?.notes ?? '');
     _auth = h?.auth ?? 'password';
     _favorite = h?.favorite ?? false;
@@ -1014,6 +1016,24 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
       _error = null;
     });
     try {
+      final trimmedGroup = _group.text.trim();
+      String? resolvedGroupId;
+      if (trimmedGroup.isNotEmpty) {
+        for (final g in widget.groups) {
+          if (g.id == _selectedGroupId && g.name.trim() == trimmedGroup) {
+            resolvedGroupId = g.id;
+            break;
+          }
+        }
+        if (resolvedGroupId == null) {
+          for (final g in widget.groups) {
+            if (g.name.trim() == trimmedGroup) {
+              resolvedGroupId = g.id;
+              break;
+            }
+          }
+        }
+      }
       await widget.onSave({
         if (widget.initial != null) 'id': widget.initial!.id,
         'name': _name.text.trim(),
@@ -1022,7 +1042,8 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         'username': _username.text.trim().isEmpty ? 'root' : _username.text.trim(),
         'auth': _auth,
         'keepalive': keepalive,
-        'group': _group.text.trim(),
+        'groupId': ?resolvedGroupId,
+        'group': trimmedGroup,
         'notes': _notes.text,
         'favorite': _favorite,
         if (_password.text.isNotEmpty) 'password': _password.text,
@@ -1043,11 +1064,14 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     final media = MediaQuery.sizeOf(context);
     final isEdit = widget.initial != null;
     final isNarrowScreen = media.width < 720;
-    final groupSuggestions = widget.groups
-        .map((g) => g.name.trim())
-        .where((name) => name.isNotEmpty)
-        .toSet()
-        .toList();
+    final seenGroupNames = <String>{};
+    final groupSuggestions = <HostGroupModel>[];
+    for (final g in widget.groups) {
+      final trimmed = g.name.trim();
+      if (trimmed.isNotEmpty && seenGroupNames.add(trimmed)) {
+        groupSuggestions.add(g);
+      }
+    }
 
     return CallbackShortcuts(
       bindings: {
@@ -1303,9 +1327,12 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                               children: [
                                                 for (final g in groupSuggestions.take(8))
                                                   _QuickPickChip(
-                                                    label: g,
-                                                    selected: cur == g,
-                                                    onTap: () => _group.text = g,
+                                                    label: g.name.trim(),
+                                                    selected: cur == g.name.trim(),
+                                                    onTap: () {
+                                                      _selectedGroupId = g.id;
+                                                      _group.text = g.name.trim();
+                                                    },
                                                   ),
                                               ],
                                             );

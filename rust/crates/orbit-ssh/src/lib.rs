@@ -1750,6 +1750,7 @@ mod tests {
                     username: "root".into(),
                     auth: AuthKind::Password,
                     keepalive: 30,
+                    group_id: None,
                     group: String::new(),
                     notes: String::new(),
                     favorite: false,

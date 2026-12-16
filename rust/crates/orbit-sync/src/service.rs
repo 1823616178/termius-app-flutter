@@ -23,19 +23,23 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{
     create_vault_material, decrypt_sync_document, encrypt_sync_document, recover_vault_with_key,
-    rotate_vault_key_materials, unlock_vault_with_password,
+    rewrap_vault_key_with_password, rotate_vault_key_materials, unlock_vault_with_password,
 };
 use crate::merge::{
-    build_local_wire_document, normalize_remote_document, three_way_merge, HostSyncExtras,
-    LocalSyncSource, MergeResult,
+    build_local_wire_document, documents_logically_equal, normalize_remote_document,
+    normalize_wire_tunnel_type, three_way_merge, HostSyncExtras, LocalSyncSource, MergeResult,
 };
 use crate::models::{
-    validate_sync_server_url, SyncCapabilities, SyncConflict, SyncConflictResolutionItem,
-    SyncDevice, SyncDocumentEnvelope, SyncDocumentV1, SyncError, SyncFormDefaults, SyncLoginInput,
-    SyncPreferencesResult, SyncPreferencesUpdate, SyncRegisterInput, SyncRevisionInfo,
-    SyncStatusSnapshot, SyncVaultCreateInput, SyncVaultCreateResult, SyncVaultRecoverInput,
-    SyncVaultUnlockInput, VaultMetadataWire, WireTunnel, SYNC_AES_ALGORITHM,
-    SYNC_KEY_CAPABILITY_MESSAGE, SYNC_SCHEMA_VERSION,
+    validate_sync_server_url, SyncCapabilities, SyncChangePasswordInput, SyncChangePasswordResult,
+    SyncChangeVaultPasswordInput, SyncClearRevisionsResult, SyncConflict,
+    SyncConflictResolutionItem, SyncDeleteAccountInput, SyncDeleteVaultInput, SyncDevice,
+    SyncDocument, SyncDocumentEnvelope, SyncError, SyncFormDefaults, SyncLoginInput,
+    SyncLogoutAllResult, SyncLogoutInput, SyncPreferencesResult, SyncPreferencesUpdate,
+    SyncRegisterInput, SyncRenameDeviceInput, SyncRevisionInfo, SyncRevisionPagination,
+    SyncRevisionsPage, SyncRevisionsQuery, SyncRotateVaultInput, SyncRotateVaultResult,
+    SyncServerMeta, SyncStatusSnapshot, SyncVaultCreateInput, SyncVaultCreateResult,
+    SyncVaultRecoverInput, SyncVaultUnlockInput, VaultMetadataWire, WireTunnel,
+    SYNC_AES_ALGORITHM, SYNC_KEY_CAPABILITY_MESSAGE, SYNC_SCHEMA_VERSION,
 };
 
 const REQUEST_TIMEOUT_SECS: u64 = 12;
@@ -71,6 +75,24 @@ impl SyncRuntimeState {
                 a.auto_sync && a.write_mode != "local-only" && !a.read_only_remote_schema
             })
     }
+}
+
+#[derive(Debug, Default, Clone)]
+struct HttpResponseMeta {
+    etag: Option<String>,
+    sync_revision: Option<String>,
+    key_version: Option<u32>,
+}
+
+enum HeadDocumentProbe {
+    Present {
+        revision: String,
+        key_version: Option<u32>,
+        etag: Option<String>,
+    },
+    DocumentNotFound,
+    VaultNotFound,
+    FallbackToGet,
 }
 
 struct RemoteDocumentFetch {
@@ -550,7 +572,34 @@ impl SyncService {
         Ok(status)
     }
 
-    pub async fn logout(&self) -> Result<SyncStatusSnapshot, SyncError> {
+    pub async fn fetch_server_meta(
+        &self,
+        server_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<SyncServerMeta, SyncError> {
+        let normalized = validate_sync_server_url(server_url, allow_insecure_http)?;
+        let (data, _) = self
+            .request_json_with_meta(
+                &normalized,
+                "/api/v1/meta",
+                Method::GET,
+                None,
+                HashMap::new(),
+                false,
+                false,
+                Some(allow_insecure_http),
+            )
+            .await?;
+        let meta = serde_json::from_value::<SyncServerMeta>(data).unwrap_or(SyncServerMeta {
+            maintenance_mode: false,
+            client_announcement: String::new(),
+            registration_enabled: true,
+            invitation_required: false,
+        });
+        Ok(meta)
+    }
+
+    pub async fn logout(&self, input: SyncLogoutInput) -> Result<SyncStatusSnapshot, SyncError> {
         let _guard = self.op_lock.lock().await;
         self.cancel_auto_sync();
         let (server_url, has_token) = {
@@ -566,7 +615,7 @@ impl SyncService {
                     &url,
                     "/api/v1/auth/logout",
                     Method::POST,
-                    Some(json!({})),
+                    Some(json!({ "revokeDevice": input.revoke_device })),
                     HashMap::new(),
                     true,
                     false,
@@ -577,6 +626,140 @@ impl SyncService {
         self.clear_local_auth_state();
         {
             let mut st = self.state.lock();
+            st.last_error = None;
+            st.offline = false;
+        }
+        let status = self.build_status();
+        self.emit_status();
+        Ok(status)
+    }
+
+    pub async fn logout_all(&self) -> Result<SyncLogoutAllResult, SyncError> {
+        let _guard = self.op_lock.lock().await;
+        self.cancel_auto_sync();
+        let server_url = self.require_signed_in_server_url()?;
+        let (data, _) = self
+            .request_json_with_meta(
+                &server_url,
+                "/api/v1/auth/logout-all",
+                Method::POST,
+                Some(json!({})),
+                HashMap::new(),
+                true,
+                true,
+                None,
+            )
+            .await?;
+        let revoked_devices = data
+            .get("revokedDevices")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let revoked_refresh_tokens = data
+            .get("revokedRefreshTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.clear_local_auth_state();
+        {
+            let mut st = self.state.lock();
+            st.last_error = None;
+            st.offline = false;
+        }
+        let status = self.build_status();
+        self.emit_status();
+        Ok(SyncLogoutAllResult {
+            status,
+            revoked_devices,
+            revoked_refresh_tokens,
+        })
+    }
+
+    pub async fn change_password(
+        &self,
+        input: SyncChangePasswordInput,
+    ) -> Result<SyncChangePasswordResult, SyncError> {
+        if input.current_password.is_empty() {
+            return Err(SyncError::Validation("请输入当前账号登录密码".into()));
+        }
+        if input.new_password.len() < 10 {
+            return Err(SyncError::Validation("新登录密码至少需要 10 位".into()));
+        }
+        if input.new_password == input.current_password {
+            return Err(SyncError::Validation("新密码不能与当前密码相同".into()));
+        }
+        let _guard = self.op_lock.lock().await;
+        self.cancel_auto_sync();
+        let server_url = self.require_signed_in_server_url()?;
+        let (data, _) = self
+            .request_json_with_meta(
+                &server_url,
+                "/api/v1/auth/change-password",
+                Method::POST,
+                Some(json!({
+                    "currentPassword": input.current_password,
+                    "newPassword": input.new_password,
+                })),
+                HashMap::new(),
+                true,
+                true,
+                None,
+            )
+            .await?;
+        let reauthentication_required = data
+            .get("reauthenticationRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if reauthentication_required {
+            self.clear_local_auth_state();
+            let mut st = self.state.lock();
+            st.last_error = None;
+            st.offline = false;
+        }
+        let status = self.build_status();
+        self.emit_status();
+        Ok(SyncChangePasswordResult {
+            status,
+            reauthentication_required,
+        })
+    }
+
+    pub async fn delete_account(
+        &self,
+        input: SyncDeleteAccountInput,
+    ) -> Result<SyncStatusSnapshot, SyncError> {
+        if input.current_password.is_empty() {
+            return Err(SyncError::Validation("请输入当前账号登录密码以确认注销".into()));
+        }
+        if input.confirmation.trim() != "DELETE" {
+            return Err(SyncError::Validation(
+                "请输入大写 DELETE 确认永久注销同步账号".into(),
+            ));
+        }
+        let _guard = self.op_lock.lock().await;
+        self.cancel_auto_sync();
+        let server_url = self.require_signed_in_server_url()?;
+        self.request_json_with_meta(
+            &server_url,
+            "/api/v1/me",
+            Method::DELETE,
+            Some(json!({
+                "currentPassword": input.current_password,
+                "confirmation": "DELETE",
+            })),
+            HashMap::new(),
+            true,
+            true,
+            None,
+        )
+        .await?;
+        self.db.clear_sync_account_all().map_err(map_db_err)?;
+        {
+            let mut st = self.state.lock();
+            st.account = None;
+            st.access_token = None;
+            st.refresh_token = None;
+            st.vault_key = None;
+            st.vault_metadata = None;
+            st.pending_conflicts.clear();
             st.last_error = None;
             st.offline = false;
         }
@@ -877,6 +1060,301 @@ impl SyncService {
         Ok(status)
     }
 
+    pub async fn change_vault_master_password(
+        &self,
+        input: SyncChangeVaultPasswordInput,
+    ) -> Result<SyncStatusSnapshot, SyncError> {
+        if input.current_account_password.is_empty() {
+            return Err(SyncError::Validation(
+                "修改保管库主密码需要输入当前账号登录密码以验证身份".into(),
+            ));
+        }
+        if input.new_master_password.len() < 8 {
+            return Err(SyncError::Validation("新保管库主密码至少需要 8 位".into()));
+        }
+        let _guard = self.op_lock.lock().await;
+        let server_url = self.require_signed_in_server_url()?;
+        let (vault_key, _vault_id, _acc) = self.require_unlocked_vault()?;
+        let meta = self.ensure_vault_metadata(&server_url).await?;
+        let meta_clone = meta.clone();
+        let vk_clone = vault_key.clone();
+        let new_pw = input.new_master_password;
+        let updated_env = tokio::task::spawn_blocking(move || {
+            rewrap_vault_key_with_password(&vk_clone, &meta_clone, &new_pw)
+        })
+        .await
+        .map_err(|e| SyncError::Crypto(format!("密钥重包装线程异常: {e}")))??;
+
+        let mut body_val = serde_json::to_value(&updated_env)
+            .map_err(|e| SyncError::Crypto(e.to_string()))?;
+        if let Some(obj) = body_val.as_object_mut() {
+            obj.remove("id");
+            obj.insert(
+                "currentPassword".to_string(),
+                Value::String(input.current_account_password),
+            );
+        }
+        let (saved_val, _) = self
+            .request_json_with_meta(
+                &server_url,
+                "/api/v1/vault/key-envelope",
+                Method::PUT,
+                Some(body_val),
+                HashMap::new(),
+                true,
+                true,
+                None,
+            )
+            .await?;
+        let effective_meta = if let Ok(saved_meta) = serde_json::from_value::<VaultMetadataWire>(saved_val) {
+            VaultMetadataWire {
+                id: saved_meta.id.or(meta.id.clone()),
+                ..saved_meta
+            }
+        } else {
+            updated_env
+        };
+
+        {
+            let mut st = self.state.lock();
+            st.vault_metadata = Some(effective_meta);
+            st.last_error = None;
+        }
+        let status = self.build_status();
+        self.emit_status();
+        Ok(status)
+    }
+
+    pub async fn rotate_vault(
+        &self,
+        input: SyncRotateVaultInput,
+    ) -> Result<SyncRotateVaultResult, SyncError> {
+        let _guard = self.op_lock.lock().await;
+        self.cancel_auto_sync();
+        let acc = self
+            .state
+            .lock()
+            .account
+            .clone()
+            .ok_or_else(|| SyncError::Validation("请先登录同步账号".into()))?;
+        let recovery_key = self
+            .rotate_vault_locked(
+                &acc,
+                acc.sync_passwords,
+                input.new_master_password,
+                input.current_account_password,
+            )
+            .await?;
+        let status = self.build_status();
+        self.emit_status();
+        Ok(SyncRotateVaultResult {
+            status,
+            recovery_key,
+        })
+    }
+
+    pub async fn delete_vault(
+        &self,
+        input: SyncDeleteVaultInput,
+    ) -> Result<SyncStatusSnapshot, SyncError> {
+        if input.current_account_password.is_empty() {
+            return Err(SyncError::Validation(
+                "删除云端保管库需要输入当前账号登录密码以验证身份".into(),
+            ));
+        }
+        let _guard = self.op_lock.lock().await;
+        self.cancel_auto_sync();
+        let server_url = self.require_signed_in_server_url()?;
+        self.request_json_with_meta(
+            &server_url,
+            "/api/v1/vault",
+            Method::DELETE,
+            Some(json!({ "currentPassword": input.current_account_password })),
+            HashMap::new(),
+            true,
+            true,
+            None,
+        )
+        .await?;
+        let updated_acc = self
+            .db
+            .upsert_sync_account(&SyncAccountPatch {
+                vault_id: Some(None),
+                key_version: Some(1),
+                sync_passwords: Some(false),
+                sync_private_keys: Some(false),
+                encrypted_vault_key: Some(None),
+                reset_sync_cursor: true,
+                ..Default::default()
+            })
+            .map_err(map_db_err)?;
+        {
+            let mut st = self.state.lock();
+            st.vault_key = None;
+            st.vault_metadata = None;
+            st.pending_conflicts.clear();
+            st.last_error = None;
+            st.account = Some(updated_acc);
+        }
+        let status = self.build_status();
+        self.emit_status();
+        Ok(status)
+    }
+
+    async fn rotate_vault_locked(
+        &self,
+        acc: &SyncAccountRow,
+        next_sync_passwords: bool,
+        master_password: String,
+        current_account_password: String,
+    ) -> Result<String, SyncError> {
+        let server_url = self.require_signed_in_server_url()?;
+        if self.state.lock().vault_key.is_none() {
+            return Err(SyncError::Validation(
+                "轮换保管库密钥前，请先解锁保管库".into(),
+            ));
+        }
+        if master_password.len() < 8 {
+            return Err(SyncError::Validation(
+                "请输入保管库主密码（至少 8 位）以加密新密钥。".into(),
+            ));
+        }
+        if current_account_password.is_empty() {
+            return Err(SyncError::Validation(
+                "轮换密钥需要向服务端验证账号身份，请输入当前账号登录密码。".into(),
+            ));
+        }
+        let vault_id = acc
+            .vault_id
+            .clone()
+            .or_else(|| {
+                self.state
+                    .lock()
+                    .vault_metadata
+                    .as_ref()
+                    .and_then(|m| m.id.clone())
+            })
+            .ok_or_else(|| SyncError::Validation("缺少保管库 ID".into()))?;
+        let next_key_version = acc.key_version + 1;
+
+        let pw_clone = master_password.clone();
+        let rotated = tokio::task::spawn_blocking(move || {
+            rotate_vault_key_materials(next_key_version, &pw_clone)
+        })
+        .await
+        .map_err(|e| SyncError::Crypto(format!("密钥轮换线程异常: {e}")))??;
+
+        for _attempt in 0..MAX_CONFLICT_RACE_RETRIES {
+            let source = self.build_local_sync_source(acc, next_sync_passwords)?;
+            let now_iso = utc_now_iso();
+            let clean_doc = build_local_wire_document(&source, &now_iso)?;
+            let reencrypted_envelope = encrypt_sync_document(
+                &rotated.vault_key,
+                &vault_id,
+                next_key_version,
+                &clean_doc,
+            )?;
+            let next_base_json = serde_json::to_string(&clean_doc)
+                .map_err(|e| SyncError::Crypto(e.to_string()))?;
+
+            let current_head = self.fetch_remote_document(&server_url).await?;
+            let base_rev = current_head
+                .as_ref()
+                .map(|r| r.revision.as_str())
+                .or(acc.last_revision.as_deref())
+                .unwrap_or("0");
+
+            let mut headers = HashMap::new();
+            headers.insert("Idempotency-Key".to_string(), Uuid::new_v4().to_string());
+            headers.insert("If-Match".to_string(), format_revision_if_match(base_rev));
+
+            let body = json!({
+                "currentPassword": current_account_password,
+                "keyEnvelope": rotated.envelope,
+                "document": {
+                    "schemaVersion": reencrypted_envelope.schema_version,
+                    "keyVersion": reencrypted_envelope.key_version,
+                    "algorithm": reencrypted_envelope.algorithm,
+                    "nonce": reencrypted_envelope.nonce,
+                    "ciphertext": reencrypted_envelope.ciphertext,
+                    "ciphertextHash": reencrypted_envelope.ciphertext_hash,
+                }
+            });
+
+            match self
+                .request_json_with_meta(
+                    &server_url,
+                    "/api/v1/vault/rotate",
+                    Method::POST,
+                    Some(body),
+                    headers,
+                    true,
+                    true,
+                    None,
+                )
+                .await
+            {
+                Ok((rotate_res, _)) => {
+                    let rev_str = json_revision_to_string(rotate_res.get("revision"))
+                        .unwrap_or_else(|| base_rev.to_string());
+                    let committed_kv = rotate_res
+                        .get("keyVersion")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32)
+                        .unwrap_or(next_key_version);
+                    let etag = format_revision_if_match(&rev_str);
+
+                    self.db
+                        .record_sync_checkpoint(
+                            Some(&rev_str),
+                            Some(&etag),
+                            Some(&next_base_json),
+                            acc.doc_extra_json.as_deref(),
+                            acc.preserved_tunnels_json.as_deref(),
+                            Some(committed_kv),
+                            Some(next_sync_passwords),
+                        )
+                        .map_err(map_db_err)?;
+
+                    let enc_vk = self.encrypt_vault_key_if_available(&rotated.vault_key);
+                    let refreshed_acc = self
+                        .db
+                        .upsert_sync_account(&SyncAccountPatch {
+                            encrypted_vault_key: Some(enc_vk),
+                            key_version: Some(committed_kv),
+                            sync_passwords: Some(next_sync_passwords),
+                            ..Default::default()
+                        })
+                        .map_err(map_db_err)?;
+
+                    let fresh_meta = self.try_fetch_vault_metadata(&server_url).await.ok().flatten();
+                    {
+                        let mut st = self.state.lock();
+                        st.vault_key = Some(rotated.vault_key);
+                        st.vault_metadata = fresh_meta.or(Some(rotated.envelope));
+                        st.account = Some(refreshed_acc);
+                        st.last_error = None;
+                    }
+                    return Ok(rotated.recovery_key);
+                }
+                Err(SyncError::Http {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code.as_deref() == Some("SYNC_REVISION_CONFLICT") => {
+                    continue;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Err(SyncError::Http {
+            status: 409,
+            message: "轮换密钥时远端文档发生并发更新，请稍后重试。".into(),
+            code: Some("SYNC_REVISION_CONFLICT".into()),
+        })
+    }
+
     pub async fn update_preferences(
         &self,
         input: SyncPreferencesUpdate,
@@ -901,12 +1379,6 @@ impl SyncService {
 
         // Disabling password sync performs real Vault Key Rotation + password-stripped re-upload!
         if disabling_passwords {
-            let server_url = self.require_signed_in_server_url()?;
-            if self.state.lock().vault_key.is_none() {
-                return Err(SyncError::Validation(
-                    "关闭密码加密同步并轮换密钥前，请先解锁保管库".into(),
-                ));
-            }
             let master_pw = input
                 .master_password
                 .filter(|s| s.len() >= 8)
@@ -924,114 +1396,10 @@ impl SyncService {
                         "关闭密码同步需要向服务端验证账号身份，请输入当前账号登录密码。".into(),
                     )
                 })?;
-            let vault_id = acc
-                .vault_id
-                .clone()
-                .or_else(|| {
-                    self.state
-                        .lock()
-                        .vault_metadata
-                        .as_ref()
-                        .and_then(|m| m.id.clone())
-                })
-                .ok_or_else(|| SyncError::Validation("缺少保管库 ID".into()))?;
-            let next_key_version = acc.key_version + 1;
-
-            let rotated =
-                tokio::task::spawn_blocking(move || rotate_vault_key_materials(next_key_version, &master_pw))
-                    .await
-                    .map_err(|e| SyncError::Crypto(format!("密钥轮换线程异常: {e}")))??;
-
-            let source = self.build_local_sync_source(&acc, false)?;
-            let now_iso = Utc::now().to_rfc3339();
-            let clean_doc = build_local_wire_document(&source, &now_iso)?;
-            let reencrypted_envelope = encrypt_sync_document(
-                &rotated.vault_key,
-                &vault_id,
-                next_key_version,
-                &clean_doc,
-            )?;
-            let next_base_json = serde_json::to_string(&clean_doc)
-                .map_err(|e| SyncError::Crypto(e.to_string()))?;
-
-            let current_head = self.fetch_remote_document(&server_url).await?;
-            let base_rev = current_head
-                .as_ref()
-                .map(|r| r.revision.as_str())
-                .or(acc.last_revision.as_deref())
-                .unwrap_or("0");
-
-            let mut headers = HashMap::new();
-            headers.insert("Idempotency-Key".to_string(), Uuid::new_v4().to_string());
-            headers.insert("If-Match".to_string(), format_revision_if_match(base_rev));
-
-            let body = json!({
-                "currentPassword": account_pw,
-                "keyEnvelope": rotated.envelope,
-                "document": {
-                    "schemaVersion": reencrypted_envelope.schema_version,
-                    "keyVersion": reencrypted_envelope.key_version,
-                    "algorithm": reencrypted_envelope.algorithm,
-                    "nonce": reencrypted_envelope.nonce,
-                    "ciphertext": reencrypted_envelope.ciphertext,
-                    "ciphertextHash": reencrypted_envelope.ciphertext_hash,
-                }
-            });
-
-            let (rotate_res, _) = self
-                .request_json_with_meta(
-                    &server_url,
-                    "/api/v1/vault/rotate",
-                    Method::POST,
-                    Some(body),
-                    headers,
-                    true,
-                    true,
-                    None,
-                )
+            let key = self
+                .rotate_vault_locked(&acc, false, master_pw, account_pw)
                 .await?;
-
-            let rev_str = json_revision_to_string(rotate_res.get("revision"))
-                .unwrap_or_else(|| base_rev.to_string());
-            let committed_kv = rotate_res
-                .get("keyVersion")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32)
-                .unwrap_or(next_key_version);
-            let etag = format_revision_if_match(&rev_str);
-
-            self.db
-                .record_sync_checkpoint(
-                    Some(&rev_str),
-                    Some(&etag),
-                    Some(&next_base_json),
-                    acc.doc_extra_json.as_deref(),
-                    acc.preserved_tunnels_json.as_deref(),
-                    Some(committed_kv),
-                    Some(false),
-                )
-                .map_err(map_db_err)?;
-
-            let enc_vk = self.encrypt_vault_key_if_available(&rotated.vault_key);
-            let refreshed_acc = self
-                .db
-                .upsert_sync_account(&SyncAccountPatch {
-                    encrypted_vault_key: Some(enc_vk),
-                    key_version: Some(committed_kv),
-                    sync_passwords: Some(false),
-                    ..Default::default()
-                })
-                .map_err(map_db_err)?;
-
-            let fresh_meta = self.try_fetch_vault_metadata(&server_url).await.ok().flatten();
-            {
-                let mut st = self.state.lock();
-                st.vault_key = Some(rotated.vault_key);
-                st.vault_metadata = fresh_meta.or(Some(rotated.envelope));
-                st.account = Some(refreshed_acc);
-                st.last_error = None;
-            }
-            rotated_recovery_key = Some(rotated.recovery_key);
+            rotated_recovery_key = Some(key);
         }
 
         let next_encrypted_refresh = if let Some(keep) = input.keep_signed_in {
@@ -1150,6 +1518,57 @@ impl SyncService {
         Ok(out)
     }
 
+    pub async fn rename_device(
+        &self,
+        input: SyncRenameDeviceInput,
+    ) -> Result<Vec<SyncDevice>, SyncError> {
+        let device_id = input.device_id.trim();
+        let new_name = input.name.trim();
+        if device_id.is_empty() {
+            return Err(SyncError::Validation("缺少设备 ID".into()));
+        }
+        if new_name.is_empty() || new_name.chars().count() > 80 {
+            return Err(SyncError::Validation("设备名称长度需在 1–80 个字符之间".into()));
+        }
+        let server_url = self.require_signed_in_server_url()?;
+        let current_device_id = self
+            .state
+            .lock()
+            .account
+            .as_ref()
+            .map(|a| a.device_id.clone())
+            .unwrap_or_default();
+        let encoded = encode_path_segment(device_id);
+        let (data, _) = self
+            .request_json_with_meta(
+                &server_url,
+                &format!("/api/v1/devices/{encoded}"),
+                Method::PATCH,
+                Some(json!({ "name": new_name })),
+                HashMap::new(),
+                true,
+                true,
+                None,
+            )
+            .await?;
+
+        if device_id == current_device_id {
+            let final_name = data
+                .pointer("/device/name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| new_name.to_string());
+            if let Ok(updated) = self.db.upsert_sync_account(&SyncAccountPatch {
+                device_name: Some(final_name),
+                ..Default::default()
+            }) {
+                self.state.lock().account = Some(updated);
+                self.emit_status();
+            }
+        }
+        self.list_devices().await
+    }
+
     pub async fn revoke_device(&self, device_id: &str) -> Result<Vec<SyncDevice>, SyncError> {
         let server_url = self.require_signed_in_server_url()?;
         let current_device_id = self
@@ -1180,11 +1599,34 @@ impl SyncService {
     }
 
     pub async fn list_revisions(&self) -> Result<Vec<SyncRevisionInfo>, SyncError> {
+        Ok(self
+            .list_revisions_page(SyncRevisionsQuery::default())
+            .await?
+            .items)
+    }
+
+    pub async fn list_revisions_page(
+        &self,
+        query: SyncRevisionsQuery,
+    ) -> Result<SyncRevisionsPage, SyncError> {
         let server_url = self.require_signed_in_server_url()?;
+        let limit = query.limit.unwrap_or(20).clamp(1, 100);
+        let mut path = format!("/api/v1/sync/revisions?limit={limit}");
+        if let Some(before) = query
+            .before_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !before.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(SyncError::Validation("无效的分页游标 beforeRevision".into()));
+            }
+            path.push_str(&format!("&beforeRevision={before}"));
+        }
         let (data, _) = self
             .request_json_with_meta(
                 &server_url,
-                "/api/v1/sync/revisions",
+                &path,
                 Method::GET,
                 None,
                 HashMap::new(),
@@ -1200,7 +1642,7 @@ impl SyncService {
             .cloned()
             .unwrap_or_default();
 
-        let mut out = Vec::new();
+        let mut items = Vec::new();
         for item in arr {
             let revision = match json_revision_to_string(item.get("revision")) {
                 Some(r) => r,
@@ -1219,7 +1661,7 @@ impl SyncService {
                 }
                 _ => (None, None),
             };
-            out.push(SyncRevisionInfo {
+            items.push(SyncRevisionInfo {
                 revision,
                 schema_version: item
                     .get("schemaVersion")
@@ -1245,7 +1687,99 @@ impl SyncService {
                 created_by_device_name: dev_name,
             });
         }
-        Ok(out)
+
+        let pag_obj = data.get("pagination").and_then(Value::as_object);
+        let pagination = SyncRevisionPagination {
+            limit: pag_obj
+                .and_then(|p| p.get("limit"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(limit),
+            has_more: pag_obj
+                .and_then(|p| p.get("hasMore"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            next_before_revision: pag_obj
+                .and_then(|p| p.get("nextBeforeRevision"))
+                .and_then(|v| json_revision_to_string(Some(v))),
+        };
+        Ok(SyncRevisionsPage { items, pagination })
+    }
+
+    pub async fn clear_revisions(&self) -> Result<SyncClearRevisionsResult, SyncError> {
+        let _guard = self.op_lock.lock().await;
+        let server_url = self.require_signed_in_server_url()?;
+        let last_known_rev = self
+            .state
+            .lock()
+            .account
+            .as_ref()
+            .and_then(|a| a.last_revision.clone());
+
+        for _attempt in 0..MAX_CONFLICT_RACE_RETRIES {
+            let base_rev = match self.head_remote_document(&server_url).await? {
+                HeadDocumentProbe::Present { revision, .. } => revision,
+                HeadDocumentProbe::DocumentNotFound => {
+                    return Ok(SyncClearRevisionsResult {
+                        current_revision: "0".to_string(),
+                        deleted_revisions: 0,
+                    });
+                }
+                HeadDocumentProbe::VaultNotFound => {
+                    return Err(SyncError::Validation("云端尚未创建加密保管库".into()));
+                }
+                HeadDocumentProbe::FallbackToGet => self
+                    .fetch_remote_document(&server_url)
+                    .await?
+                    .map(|h| h.revision)
+                    .or_else(|| last_known_rev.clone())
+                    .unwrap_or_else(|| "0".to_string()),
+            };
+
+            let mut headers = HashMap::new();
+            headers.insert("If-Match".to_string(), format_revision_if_match(&base_rev));
+
+            match self
+                .request_json_with_meta(
+                    &server_url,
+                    "/api/v1/sync/revisions",
+                    Method::DELETE,
+                    None,
+                    headers,
+                    true,
+                    true,
+                    None,
+                )
+                .await
+            {
+                Ok((data, _)) => {
+                    let current_revision = json_revision_to_string(data.get("currentRevision"))
+                        .unwrap_or(base_rev);
+                    let deleted_revisions = data
+                        .get("deletedRevisions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    return Ok(SyncClearRevisionsResult {
+                        current_revision,
+                        deleted_revisions,
+                    });
+                }
+                Err(SyncError::Http {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code.as_deref() == Some("SYNC_REVISION_CONFLICT") => {
+                    continue;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        Err(SyncError::Http {
+            status: 409,
+            message: "清空历史版本时远端文档发生并发更新，请稍后重试。".into(),
+            code: Some("SYNC_REVISION_CONFLICT".into()),
+        })
     }
 
     pub async fn restore_revision(&self, revision: &str) -> Result<SyncStatusSnapshot, SyncError> {
@@ -1256,28 +1790,60 @@ impl SyncService {
         let server_url = self.require_signed_in_server_url()?;
         let (vault_key, vault_id, acc) = self.require_unlocked_vault()?;
 
-        let head = self.fetch_remote_document(&server_url).await?;
-        let base_rev = head
-            .as_ref()
-            .map(|h| h.revision.as_str())
-            .or(acc.last_revision.as_deref())
-            .unwrap_or("0");
+        let mut restored_ok = false;
+        for _attempt in 0..MAX_CONFLICT_RACE_RETRIES {
+            let base_rev = match self.head_remote_document(&server_url).await? {
+                HeadDocumentProbe::Present { revision, .. } => revision,
+                HeadDocumentProbe::DocumentNotFound => "0".to_string(),
+                HeadDocumentProbe::VaultNotFound => {
+                    return Err(SyncError::Validation("云端尚未创建加密保管库".into()));
+                }
+                HeadDocumentProbe::FallbackToGet => self
+                    .fetch_remote_document(&server_url)
+                    .await?
+                    .map(|h| h.revision)
+                    .or_else(|| acc.last_revision.clone())
+                    .unwrap_or_else(|| "0".to_string()),
+            };
 
-        let mut headers = HashMap::new();
-        headers.insert("Idempotency-Key".to_string(), Uuid::new_v4().to_string());
-        headers.insert("If-Match".to_string(), format_revision_if_match(base_rev));
+            let mut headers = HashMap::new();
+            headers.insert("Idempotency-Key".to_string(), Uuid::new_v4().to_string());
+            headers.insert("If-Match".to_string(), format_revision_if_match(&base_rev));
 
-        self.request_json_with_meta(
-            &server_url,
-            &format!("/api/v1/sync/revisions/{revision}/restore"),
-            Method::POST,
-            Some(json!({})),
-            headers,
-            true,
-            true,
-            None,
-        )
-        .await?;
+            match self
+                .request_json_with_meta(
+                    &server_url,
+                    &format!("/api/v1/sync/revisions/{revision}/restore"),
+                    Method::POST,
+                    Some(json!({})),
+                    headers,
+                    true,
+                    true,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => {
+                    restored_ok = true;
+                    break;
+                }
+                Err(SyncError::Http {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code.as_deref() == Some("SYNC_REVISION_CONFLICT") => {
+                    continue;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if !restored_ok {
+            return Err(SyncError::Http {
+                status: 409,
+                message: "恢复历史版本时远端文档发生并发更新，请稍后重试。".into(),
+                code: Some("SYNC_REVISION_CONFLICT".into()),
+            });
+        }
 
         let restored = self
             .fetch_remote_document(&server_url)
@@ -1298,10 +1864,10 @@ impl SyncService {
             )));
         }
 
-        let now_iso = Utc::now().to_rfc3339();
+        let now_iso = utc_now_iso();
         let remote_doc = normalize_remote_document(&decrypted.raw_document, &now_iso);
         let source = self.build_local_sync_source(&acc, remote_doc.preferences.sync_passwords)?;
-        // Force remote-authoritative restore by merging with local deleted ids resolved to remote
+        // Force remote-authoritative restore: resolve all conflicts to remote and drop local-only entities.
         let mut remote_all_res = HashMap::new();
         let first_pass = three_way_merge(
             &source,
@@ -1318,20 +1884,42 @@ impl SyncService {
         } else {
             three_way_merge(&source, None, Some(&remote_doc), &remote_all_res, &now_iso)?
         };
-        // Also drop local hosts that did not exist in the restored snapshot
-        let restored_ids: std::collections::HashSet<&str> = remote_doc
+
+        let restored_host_ids: std::collections::HashSet<&str> = remote_doc
             .servers
             .iter()
             .map(|s| s.profile.id.as_str())
             .collect();
         for h in &source.hosts {
-            if !restored_ids.contains(h.id.as_str()) {
+            if !restored_host_ids.contains(h.id.as_str())
+                && !merged.deleted_host_ids.contains(&h.id)
+            {
                 merged.deleted_host_ids.push(h.id.clone());
             }
         }
         merged
             .local_host_updates
-            .retain(|u| restored_ids.contains(u.host.id.as_str()));
+            .retain(|u| restored_host_ids.contains(u.host.id.as_str()));
+
+        let restored_group_ids: std::collections::HashSet<&str> =
+            remote_doc.groups.iter().map(|g| g.id.as_str()).collect();
+        merged
+            .local_groups
+            .retain(|g| restored_group_ids.contains(g.group.id.as_str()));
+
+        let restored_tunnel_ids: std::collections::HashSet<&str> =
+            remote_doc.tunnels.iter().map(|t| t.id.as_str()).collect();
+        for t in &source.preserved_tunnels {
+            if !restored_tunnel_ids.contains(t.id.as_str())
+                && !merged.deleted_tunnel_ids.contains(&t.id)
+            {
+                merged.deleted_tunnel_ids.push(t.id.clone());
+            }
+        }
+        merged
+            .preserved_tunnels
+            .retain(|t| restored_tunnel_ids.contains(t.id.as_str()));
+        merged.merged = remote_doc;
 
         self.commit_merge_to_db(&merged, Some(&restored.revision), restored.etag.as_deref())?;
         {
@@ -1383,7 +1971,86 @@ impl SyncService {
 
         for _attempt in 0..MAX_CONFLICT_RACE_RETRIES {
             let (vault_key, vault_id, acc) = self.require_unlocked_vault()?;
-            let remote = self.fetch_remote_document(&server_url).await?;
+            let snapshot_epoch = self.local_mutation_epoch.load(Ordering::SeqCst);
+            let now_iso = utc_now_iso();
+            let base_doc = self.decrypt_base_doc_if_present(&acc);
+
+            // Fast-path: probe HEAD /api/v1/sync/document to avoid downloading ciphertext
+            // when neither remote revision nor local state changed (api-v1 Section 6.1 & 8.2).
+            let mut remote_known_absent = false;
+            if resolutions.is_none() {
+                match self.head_remote_document(&server_url).await? {
+                    HeadDocumentProbe::Present {
+                        revision,
+                        key_version,
+                        etag,
+                    } => {
+                        if let Some(kv) = key_version {
+                            if kv != acc.key_version {
+                                let latest_meta = self.try_fetch_vault_metadata(&server_url).await?;
+                                if latest_meta
+                                    .as_ref()
+                                    .is_some_and(|m| m.key_version > acc.key_version)
+                                {
+                                    self.handle_remote_key_version_mismatch(
+                                        &server_url,
+                                        latest_meta,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        let can_skip_get = !acc.pending_changes
+                            && acc.last_revision.as_deref() == Some(revision.as_str())
+                            && key_version.map(|kv| kv == acc.key_version).unwrap_or(true)
+                            && base_doc
+                                .as_ref()
+                                .is_some_and(|b| b.schema_version == SYNC_SCHEMA_VERSION);
+                        if can_skip_get {
+                            let source =
+                                self.build_local_sync_source(&acc, acc.sync_passwords)?;
+                            if let (Some(base), Ok(local_wire)) = (
+                                base_doc.as_ref(),
+                                build_local_wire_document(&source, &now_iso),
+                            ) {
+                                if documents_logically_equal(&local_wire, base) {
+                                    let _ = self.db.record_sync_checkpoint(
+                                        Some(&revision),
+                                        etag.as_deref(),
+                                        None,
+                                        acc.doc_extra_json.as_deref(),
+                                        acc.preserved_tunnels_json.as_deref(),
+                                        None,
+                                        None,
+                                    );
+                                    let mut st = self.state.lock();
+                                    st.pending_conflicts.clear();
+                                    st.account = self.db.get_sync_account().ok().flatten();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    HeadDocumentProbe::DocumentNotFound => {
+                        remote_known_absent = true;
+                    }
+                    HeadDocumentProbe::VaultNotFound => {
+                        let mut st = self.state.lock();
+                        st.vault_key = None;
+                        st.vault_metadata = None;
+                        return Err(SyncError::Validation(
+                            "云端尚未创建或已重置保管库，请重新创建或同步保管库状态。".into(),
+                        ));
+                    }
+                    HeadDocumentProbe::FallbackToGet => {}
+                }
+            }
+
+            let remote = if remote_known_absent {
+                None
+            } else {
+                self.fetch_remote_document(&server_url).await?
+            };
 
             if let Some(ref rem) = remote {
                 if rem.envelope.key_version != acc.key_version {
@@ -1398,9 +2065,6 @@ impl SyncService {
                 }
             }
 
-            let snapshot_epoch = self.local_mutation_epoch.load(Ordering::SeqCst);
-            let now_iso = Utc::now().to_rfc3339();
-            let base_doc = self.decrypt_base_doc_if_present(&acc);
             let remote_doc = if let Some(ref rem) = remote {
                 let decrypted = decrypt_sync_document(&vault_key, &vault_id, &rem.envelope)?;
                 if decrypted.read_only_schema {
@@ -1612,28 +2276,39 @@ impl SyncService {
 
         let local_tunnels = self.db.list_tunnels().map_err(map_db_err)?;
         let raw_tunnel_extras = self.db.list_tunnel_sync_extras().map_err(map_db_err)?;
-        let mut tunnel_extras: HashMap<String, Map<String, Value>> = HashMap::new();
-        for (id, raw) in raw_tunnel_extras {
-            if let Ok(m) = serde_json::from_str::<Map<String, Value>>(&raw) {
-                tunnel_extras.insert(id, m);
-            }
+        let mut tunnel_extras: HashMap<String, (Option<String>, Map<String, Value>)> = HashMap::new();
+        for (id, row) in raw_tunnel_extras {
+            let extra_map = row
+                .unknown_extra_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+                .unwrap_or_default();
+            tunnel_extras.insert(id, (row.raw_tunnel_type, extra_map));
         }
         let preserved_tunnels: Vec<WireTunnel> = local_tunnels
             .into_iter()
-            .map(|t| WireTunnel {
-                id: t.id.clone(),
-                name: t.name,
-                server_id: t.host_id,
-                group_id: t.group_id,
-                tunnel_type: t.tunnel_type.as_str().to_string(),
-                listen_host: t.listen_host,
-                listen_port: i64::from(t.listen_port),
-                dest_host: t.dest_host,
-                dest_port: i64::from(t.dest_port),
-                dest_server_id: t.dest_server_id,
-                auto_reconnect: t.auto_reconnect,
-                enabled: t.enabled,
-                extra: tunnel_extras.remove(&t.id).unwrap_or_default(),
+            .map(|t| {
+                let (raw_type, extra) = tunnel_extras.remove(&t.id).unwrap_or_default();
+                let wire_type = if raw_type.as_deref() == Some("relay") {
+                    "relay".to_string()
+                } else {
+                    normalize_wire_tunnel_type(t.tunnel_type.as_str())
+                };
+                WireTunnel {
+                    id: t.id.clone(),
+                    name: t.name,
+                    server_id: t.host_id,
+                    group_id: t.group_id,
+                    tunnel_type: wire_type,
+                    listen_host: t.listen_host,
+                    listen_port: i64::from(t.listen_port),
+                    dest_host: t.dest_host,
+                    dest_port: i64::from(t.dest_port),
+                    dest_server_id: t.dest_server_id,
+                    auto_reconnect: t.auto_reconnect,
+                    enabled: t.enabled,
+                    extra,
+                }
             })
             .collect();
         let doc_extra: Map<String, Value> = acc
@@ -1725,7 +2400,7 @@ impl SyncService {
             serde_json::to_string(&merged.preserved_tunnels).ok()
         };
 
-        let now_iso = Utc::now().to_rfc3339();
+        let now_iso = utc_now_iso();
         let tunnels = merged
             .preserved_tunnels
             .iter()
@@ -1745,6 +2420,11 @@ impl SyncService {
                     enabled: t.enabled,
                     notes: String::new(),
                     updated_at: now_iso.clone(),
+                },
+                raw_tunnel_type: if t.tunnel_type == "relay" {
+                    Some("relay".to_string())
+                } else {
+                    None
                 },
                 unknown_extra_json: if t.extra.is_empty() {
                     None
@@ -1901,6 +2581,51 @@ impl SyncService {
         }
     }
 
+    async fn head_remote_document(
+        &self,
+        server_url: &str,
+    ) -> Result<HeadDocumentProbe, SyncError> {
+        match self
+            .request_json_with_meta(
+                server_url,
+                "/api/v1/sync/document",
+                Method::HEAD,
+                None,
+                HashMap::new(),
+                true,
+                true,
+                None,
+            )
+            .await
+        {
+            Ok((_, meta)) => {
+                let revision = meta
+                    .sync_revision
+                    .or_else(|| meta.etag.as_deref().and_then(parse_revision_from_etag));
+                match revision {
+                    Some(rev) => Ok(HeadDocumentProbe::Present {
+                        etag: meta.etag.or_else(|| Some(format_revision_if_match(&rev))),
+                        revision: rev,
+                        key_version: meta.key_version,
+                    }),
+                    None => Ok(HeadDocumentProbe::FallbackToGet),
+                }
+            }
+            Err(SyncError::Http {
+                status: 404,
+                ref code,
+                ..
+            }) => match code.as_deref() {
+                Some("VAULT_NOT_FOUND") => Ok(HeadDocumentProbe::VaultNotFound),
+                Some("SYNC_DOCUMENT_NOT_FOUND") => Ok(HeadDocumentProbe::DocumentNotFound),
+                // Standard HTTP HEAD 404 has no body, so fall back to GET to read exact data.code.
+                _ => Ok(HeadDocumentProbe::FallbackToGet),
+            },
+            Err(SyncError::Http { status: 405, .. }) => Ok(HeadDocumentProbe::FallbackToGet),
+            Err(other) => Err(other),
+        }
+    }
+
     async fn fetch_remote_document(
         &self,
         server_url: &str,
@@ -1918,17 +2643,23 @@ impl SyncService {
             )
             .await
         {
-            Ok((val, etag)) => {
+            Ok((val, meta)) => {
                 if val.is_null() {
                     return Ok(None);
                 }
-                let revision =
-                    json_revision_to_string(val.get("revision")).unwrap_or_else(|| "0".to_string());
+                let revision = json_revision_to_string(val.get("revision"))
+                    .or(meta.sync_revision)
+                    .unwrap_or_else(|| "0".to_string());
                 let schema_version = val
                     .get("schemaVersion")
                     .and_then(Value::as_u64)
                     .unwrap_or(1) as u32;
-                let key_version = val.get("keyVersion").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let key_version = val
+                    .get("keyVersion")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .or(meta.key_version)
+                    .unwrap_or(1);
                 let algorithm = val
                     .get("algorithm")
                     .and_then(Value::as_str)
@@ -1958,7 +2689,7 @@ impl SyncService {
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
 
-                let final_etag = etag.or_else(|| Some(format_revision_if_match(&revision)));
+                let final_etag = meta.etag.or_else(|| Some(format_revision_if_match(&revision)));
                 Ok(Some(RemoteDocumentFetch {
                     revision: revision.clone(),
                     etag: final_etag,
@@ -2014,7 +2745,7 @@ impl SyncService {
             "ciphertext": envelope.ciphertext,
             "ciphertextHash": envelope.ciphertext_hash,
         });
-        let (data, etag) = self
+        let (data, meta) = self
             .request_json_with_meta(
                 server_url,
                 "/api/v1/sync/document",
@@ -2027,9 +2758,10 @@ impl SyncService {
             )
             .await?;
 
-        let next_rev =
-            json_revision_to_string(data.get("revision")).unwrap_or_else(|| "1".to_string());
-        let final_etag = etag.or_else(|| Some(format_revision_if_match(&next_rev)));
+        let next_rev = json_revision_to_string(data.get("revision"))
+            .or(meta.sync_revision)
+            .unwrap_or_else(|| "1".to_string());
+        let final_etag = meta.etag.or_else(|| Some(format_revision_if_match(&next_rev)));
         Ok((next_rev, final_etag))
     }
 
@@ -2130,7 +2862,7 @@ impl SyncService {
         with_auth: bool,
         allow_retry_auth: bool,
         allow_insecure_http_override: Option<bool>,
-    ) -> Result<(Value, Option<String>), SyncError> {
+    ) -> Result<(Value, HttpResponseMeta), SyncError> {
         let allow_http = allow_insecure_http_override.unwrap_or_else(|| {
             self.state
                 .lock()
@@ -2159,7 +2891,7 @@ impl SyncService {
                     .ok_or_else(|| SyncError::Http {
                         status: 401,
                         message: "尚未登录或会话已过期".into(),
-                        code: None,
+                        code: Some("AUTH_TOKEN_EXPIRED".into()),
                     })?;
                 req = req.bearer_auth(token);
             }
@@ -2178,46 +2910,30 @@ impl SyncService {
             })?;
 
             let status = resp.status();
-            let etag = resp
-                .headers()
-                .get(header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
+            let meta = HttpResponseMeta {
+                etag: resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string),
+                sync_revision: resp
+                    .headers()
+                    .get("x-sync-revision")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                key_version: resp
+                    .headers()
+                    .get("x-key-version")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u32>().ok()),
+            };
             let retry_after = resp
                 .headers()
                 .get(header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .map(ToString::to_string);
-
-            if status.as_u16() == 401 && with_auth && allow_retry_auth {
-                let has_refresh = self.state.lock().refresh_token.is_some();
-                if has_refresh {
-                    if let Err(refresh_err) = Box::pin(self.refresh_access_token_single_flight()).await {
-                        if matches!(
-                            refresh_err,
-                            SyncError::Http {
-                                status: 401 | 403,
-                                ..
-                            }
-                        ) {
-                            self.clear_local_auth_state();
-                            self.emit_status();
-                        }
-                        return Err(refresh_err);
-                    }
-                    return Box::pin(self.request_json_with_meta(
-                        server_url,
-                        path,
-                        method,
-                        body,
-                        extra_headers,
-                        with_auth,
-                        false,
-                        allow_insecure_http_override,
-                    ))
-                    .await;
-                }
-            }
 
             if status.as_u16() == 429 && retry < MAX_RETRY_429 {
                 let wait_ms = parse_retry_after_ms(retry_after.as_deref());
@@ -2239,13 +2955,84 @@ impl SyncService {
                     .and_then(Value::as_str)
                     .or_else(|| parsed.get("code").and_then(Value::as_str))
                     .map(ToString::to_string);
-                let message = nested
+                let server_msg = nested
                     .and_then(|d| d.get("message"))
                     .and_then(Value::as_str)
                     .or_else(|| parsed.get("error").and_then(Value::as_str))
                     .or_else(|| parsed.get("message").and_then(Value::as_str))
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| format!("同步服务返回 HTTP {}", status.as_u16()));
+                    .map(ToString::to_string);
+
+                if status.as_u16() == 401 {
+                    // Never trigger token refresh or logout when an endpoint rejects currentPassword!
+                    if matches!(
+                        code.as_deref(),
+                        Some("AUTH_CURRENT_PASSWORD_INVALID") | Some("AUTH_INVALID_CREDENTIALS")
+                    ) {
+                        return Err(SyncError::Http {
+                            status: 401,
+                            message: format_api_error_message(
+                                401,
+                                code.as_deref(),
+                                server_msg.as_deref(),
+                            ),
+                            code,
+                        });
+                    }
+                    // Device revoked or refresh token reuse detected -> immediately invalidate local session.
+                    if matches!(
+                        code.as_deref(),
+                        Some("AUTH_DEVICE_REVOKED") | Some("AUTH_TOKEN_REUSED")
+                    ) {
+                        if with_auth {
+                            self.clear_local_auth_state();
+                            self.emit_status();
+                        }
+                        return Err(SyncError::Http {
+                            status: 401,
+                            message: format_api_error_message(
+                                401,
+                                code.as_deref(),
+                                server_msg.as_deref(),
+                            ),
+                            code,
+                        });
+                    }
+                    // Access token expired (or unspecified 401 on authenticated call) -> refresh once & retry.
+                    if with_auth && allow_retry_auth {
+                        let has_refresh = self.state.lock().refresh_token.is_some();
+                        if has_refresh {
+                            if let Err(refresh_err) =
+                                Box::pin(self.refresh_access_token_single_flight()).await
+                            {
+                                if matches!(
+                                    refresh_err,
+                                    SyncError::Http {
+                                        status: 401 | 403,
+                                        ..
+                                    }
+                                ) {
+                                    self.clear_local_auth_state();
+                                    self.emit_status();
+                                }
+                                return Err(refresh_err);
+                            }
+                            return Box::pin(self.request_json_with_meta(
+                                server_url,
+                                path,
+                                method,
+                                body,
+                                extra_headers,
+                                with_auth,
+                                false,
+                                allow_insecure_http_override,
+                            ))
+                            .await;
+                        }
+                    }
+                }
+
+                let message =
+                    format_api_error_message(status.as_u16(), code.as_deref(), server_msg.as_deref());
                 return Err(SyncError::Http {
                     status: status.as_u16(),
                     message,
@@ -2253,13 +3040,13 @@ impl SyncService {
                 });
             }
 
-            return Ok((parsed, etag));
+            return Ok((parsed, meta));
         }
 
         Err(SyncError::Http {
             status: 429,
             message: "同步服务器限流，请稍后再试。".into(),
-            code: None,
+            code: Some("RATE_LIMITED".into()),
         })
     }
 
@@ -2334,7 +3121,7 @@ impl SyncService {
         Some(out)
     }
 
-    fn decrypt_base_doc_if_present(&self, acc: &SyncAccountRow) -> Option<SyncDocumentV1> {
+    fn decrypt_base_doc_if_present(&self, acc: &SyncAccountRow) -> Option<SyncDocument> {
         let cipher = acc.base_doc_cipher.as_deref()?;
         if cipher.is_empty() || !self.db.vault().status().available {
             return None;
@@ -2342,7 +3129,7 @@ impl SyncService {
         let json_str = self.db.vault().decrypt(cipher).ok()?;
         let val: Value = serde_json::from_str(&json_str).ok()?;
         let obj = val.as_object()?;
-        Some(normalize_remote_document(obj, &Utc::now().to_rfc3339()))
+        Some(normalize_remote_document(obj, &utc_now_iso()))
     }
 
     fn build_status(&self) -> SyncStatusSnapshot {
@@ -2416,6 +3203,8 @@ impl SyncService {
             capabilities: SyncCapabilities {
                 password_sync_supported: true,
                 private_key_sync_supported: false,
+                host_group_sync_supported: true,
+                supported_schema_version: SYNC_SCHEMA_VERSION,
                 key_sync_reason: SYNC_KEY_CAPABILITY_MESSAGE.to_string(),
             },
         }
@@ -2500,6 +3289,72 @@ fn desktop_platform_name() -> &'static str {
     }
 }
 
+fn utc_now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn parse_revision_from_etag(etag: &str) -> Option<String> {
+    let clean = etag.trim().trim_matches('"');
+    let rest = clean.strip_prefix("revision-")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn format_api_error_message(status: u16, code: Option<&str>, server_msg: Option<&str>) -> String {
+    let clean_server = server_msg.map(str::trim).filter(|s| !s.is_empty());
+    match code {
+        Some("AUTH_TOKEN_REUSED") => {
+            "检测到登录令牌被重复使用，服务端已撤销该会话链，请重新登录。".to_string()
+        }
+        Some("AUTH_DEVICE_REVOKED") => "当前设备会话已被吊销，请重新登录。".to_string(),
+        Some("AUTH_TOKEN_EXPIRED") => "登录会话已过期，请重新登录。".to_string(),
+        Some("AUTH_CURRENT_PASSWORD_INVALID") => "当前账号登录密码不正确，请重新输入。".to_string(),
+        Some("AUTH_INVALID_CREDENTIALS") => "邮箱或密码错误，请检查后重试。".to_string(),
+        Some("AUTH_PASSWORD_UNCHANGED") => "新密码不能与当前密码相同。".to_string(),
+        Some("REGISTRATION_DISABLED") => "同步服务端当前未开放新账号注册。".to_string(),
+        Some("AUTH_INVITATION_REQUIRED") => "当前同步服务端已开启邀请码注册，请填写邀请码。".to_string(),
+        Some("AUTH_INVITATION_INVALID") => "邀请码无效或已过期，请核对后重试。".to_string(),
+        Some("AUTH_EMAIL_EXISTS") => "该邮箱已注册，请直接登录。".to_string(),
+        Some("DEVICE_QUOTA_EXCEEDED") => {
+            "已达到账号最大设备数上限，请在其他已登录设备的设备管理中吊销旧设备后再登录。"
+                .to_string()
+        }
+        Some("DEVICE_CURRENT") => {
+            "不能直接吊销当前正在使用的设备，请使用“退出登录”断开连接。".to_string()
+        }
+        Some("DEVICE_NOT_FOUND") => "目标设备不存在或已被吊销。".to_string(),
+        Some("VAULT_EXISTS") => {
+            "云端已存在加密保管库，请使用主密码解锁或使用恢复密钥恢复。".to_string()
+        }
+        Some("VAULT_NOT_FOUND") => "云端尚未创建加密保管库，请先创建保管库。".to_string(),
+        Some("VAULT_KEY_VERSION_MISMATCH") => {
+            "密钥版本与云端不一致（可能已在其他设备轮换密钥），请刷新后重试。".to_string()
+        }
+        Some("SYNC_DOCUMENT_TOO_LARGE") => {
+            "同步文档体积超过账号配额限制，请精简配置数据后重试。".to_string()
+        }
+        Some("SYNC_DOCUMENT_INVALID") => "同步文档校验失败（密文哈希或信封格式无效）。".to_string(),
+        Some("SYNC_REVISION_REQUIRED") => "缺少有效的同步版本锁（If-Match），请重试。".to_string(),
+        Some("SYNC_REVISION_CONFLICT") => clean_server
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "云端同步版本发生并发冲突，请重试。".to_string()),
+        Some("SYNC_REVISION_LIMIT_REACHED") => "云端同步版本号已达上限。".to_string(),
+        Some("SYNC_REVISION_NOT_FOUND") => "目标历史快照不存在或已被清理。".to_string(),
+        Some("IDEMPOTENCY_KEY_REUSED") => "幂等键冲突，请重新发起本次操作。".to_string(),
+        Some("ACCOUNT_DELETE_CONFLICT") => "账号注销存在并发冲突，请稍后重试。".to_string(),
+        Some("MAINTENANCE_MODE") => clean_server
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "同步服务器当前处于维护模式，请稍后再试。".to_string()),
+        Some("RATE_LIMITED") => "请求过于频繁触发服务端限流，请稍后再试。".to_string(),
+        _ => clean_server
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("同步服务返回 HTTP {status}")),
+    }
+}
+
 fn format_revision_if_match(rev: &str) -> String {
     let clean = rev.trim().trim_matches('"');
     if clean.starts_with("revision-") {
@@ -2544,7 +3399,7 @@ fn encode_path_segment(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orbit_core::models::{AuthKind, HostInput};
+    use orbit_core::models::{AuthKind, HostGroupInput, HostInput};
     use orbit_core::vault::TestVault;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2552,15 +3407,30 @@ mod tests {
     #[derive(Default)]
     struct MockServerState {
         email: String,
+        password: String,
+        maintenance_mode: bool,
+        announcement: String,
+        registration_enabled: bool,
+        invitation_required: bool,
+        devices: Vec<Value>,
         vault: Option<Value>,
         doc: Option<Value>,
+        revisions: Vec<Value>,
         revision: u64,
+        head_count: usize,
+        get_doc_count: usize,
+        refresh_count: usize,
+        last_logout_revoke_device: Option<bool>,
     }
 
     async fn spawn_mock_sync_server() -> (String, Arc<SyncMutex<MockServerState>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(SyncMutex::new(MockServerState::default()));
+        let state = Arc::new(SyncMutex::new(MockServerState {
+            registration_enabled: true,
+            announcement: "Scheduled upgrade at 03:00".into(),
+            ..Default::default()
+        }));
         let state_bg = Arc::clone(&state);
 
         tokio::spawn(async move {
@@ -2570,99 +3440,532 @@ mod tests {
                 };
                 let st = Arc::clone(&state_bg);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 65536];
-                    let n = match sock.read(&mut buf).await {
-                        Ok(n) if n > 0 => n,
-                        _ => return,
-                    };
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req_str.split("\r\n");
+                    let mut raw = Vec::new();
+                    let mut chunk = vec![0u8; 65536];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(n) if n > 0 => n,
+                            _ => break,
+                        };
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in headers_str.split("\r\n").skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            let need = content_len.unwrap_or(0);
+                            if raw.len() >= he + need {
+                                break;
+                            }
+                        }
+                    }
+                    if raw.is_empty() {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&raw);
+                    let (headers_part, body_str) = req_str
+                        .split_once("\r\n\r\n")
+                        .unwrap_or((req_str.as_ref(), ""));
+                    let mut lines = headers_part.split("\r\n");
                     let req_line = lines.next().unwrap_or("");
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
-                    let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let full_path = parts.next().unwrap_or("/");
+                    let (path, query_str) = full_path.split_once('?').unwrap_or((full_path, ""));
+                    let mut req_headers: HashMap<String, String> = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            req_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
                     let body_json: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
 
-                    let (status, resp_body) = {
+                    let (status, extra_headers, resp_body) = {
                         let mut guard = st.lock();
+                        let api_err = |code: &str, msg: &str| {
+                            json!({
+                                "message": msg,
+                                "data": { "code": code, "message": msg }
+                            })
+                        };
                         match (method, path) {
+                            ("GET", "/api/v1/meta") => (
+                                "200 OK",
+                                vec![],
+                                Some(json!({
+                                    "maintenanceMode": guard.maintenance_mode,
+                                    "clientAnnouncement": guard.announcement,
+                                    "registrationEnabled": guard.registration_enabled,
+                                    "invitationRequired": guard.invitation_required,
+                                })),
+                            ),
                             ("POST", "/api/v1/auth/register") | ("POST", "/api/v1/auth/login") => {
                                 guard.email = body_json
                                     .get("email")
                                     .and_then(Value::as_str)
                                     .unwrap_or("u@example.com")
                                     .to_string();
+                                if let Some(pw) = body_json.get("password").and_then(Value::as_str) {
+                                    if guard.password.is_empty() || path.ends_with("/register") {
+                                        guard.password = pw.to_string();
+                                    }
+                                }
+                                let dev_name = body_json
+                                    .pointer("/device/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("TestPC")
+                                    .to_string();
+                                let dev_id = format!("dev-{}", guard.devices.len() + 1);
+                                guard.devices.push(json!({
+                                    "id": dev_id,
+                                    "name": dev_name,
+                                    "platform": "win32",
+                                    "appVersion": APP_VERSION,
+                                    "createdAt": "2026-12-16T00:00:00.000Z",
+                                    "lastSeenAt": "2026-12-16T00:00:00.000Z",
+                                    "current": false
+                                }));
+                                let last_id = guard.devices.last().unwrap()["id"].as_str().unwrap().to_string();
+                                let last_name = guard.devices.last().unwrap()["name"].as_str().unwrap().to_string();
                                 (
                                     "200 OK",
-                                    json!({
+                                    vec![],
+                                    Some(json!({
                                         "accessToken": "tok-access-1",
                                         "refreshToken": "tok-refresh-1",
+                                        "expiresIn": 900,
                                         "user": { "id": "u-1", "email": guard.email },
-                                        "device": { "id": "dev-1", "name": "TestPC" }
-                                    }),
+                                        "device": { "id": last_id, "name": last_name }
+                                    })),
                                 )
                             }
-                            ("GET", "/api/v1/me") => (
+                            ("POST", "/api/v1/auth/refresh") => {
+                                guard.refresh_count += 1;
+                                (
+                                    "200 OK",
+                                    vec![],
+                                    Some(json!({
+                                        "accessToken": "tok-access-2",
+                                        "refreshToken": "tok-refresh-2",
+                                        "expiresIn": 900,
+                                        "user": { "id": "u-1", "email": guard.email },
+                                        "device": { "id": "dev-1", "name": "DeviceA" }
+                                    })),
+                                )
+                            }
+                            ("POST", "/api/v1/auth/logout") => {
+                                guard.last_logout_revoke_device = body_json
+                                    .get("revokeDevice")
+                                    .and_then(Value::as_bool);
+                                ("200 OK", vec![], Some(json!({ "ok": true })))
+                            }
+                            ("POST", "/api/v1/auth/logout-all") => {
+                                let count = guard.devices.len() as u64;
+                                guard.devices.clear();
+                                (
+                                    "200 OK",
+                                    vec![],
+                                    Some(json!({
+                                        "revokedDevices": count,
+                                        "revokedRefreshTokens": count + 1
+                                    })),
+                                )
+                            }
+                            ("POST", "/api/v1/auth/change-password") => {
+                                let cur = body_json.get("currentPassword").and_then(Value::as_str).unwrap_or("");
+                                let next = body_json.get("newPassword").and_then(Value::as_str).unwrap_or("");
+                                if cur != guard.password {
+                                    (
+                                        "401 Unauthorized",
+                                        vec![],
+                                        Some(api_err("AUTH_CURRENT_PASSWORD_INVALID", "当前密码错误")),
+                                    )
+                                } else if cur == next {
+                                    (
+                                        "400 Bad Request",
+                                        vec![],
+                                        Some(api_err("AUTH_PASSWORD_UNCHANGED", "新旧密码相同")),
+                                    )
+                                } else {
+                                    guard.password = next.to_string();
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({ "ok": true, "reauthenticationRequired": true })),
+                                    )
+                                }
+                            }
+                            ("GET", "/api/v1/me") => {
+                                let dev_id = guard
+                                    .devices
+                                    .last()
+                                    .and_then(|d| d.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("dev-1")
+                                    .to_string();
+                                (
+                                    "200 OK",
+                                    vec![],
+                                    Some(json!({
+                                        "user": { "id": "u-1", "email": guard.email },
+                                        "deviceId": dev_id
+                                    })),
+                                )
+                            }
+                            ("DELETE", "/api/v1/me") => {
+                                let cur = body_json.get("currentPassword").and_then(Value::as_str).unwrap_or("");
+                                let conf = body_json.get("confirmation").and_then(Value::as_str).unwrap_or("");
+                                if cur != guard.password {
+                                    (
+                                        "401 Unauthorized",
+                                        vec![],
+                                        Some(api_err("AUTH_CURRENT_PASSWORD_INVALID", "当前密码错误")),
+                                    )
+                                } else if conf != "DELETE" {
+                                    (
+                                        "400 Bad Request",
+                                        vec![],
+                                        Some(api_err("VALIDATION_ERROR", "确认词错误")),
+                                    )
+                                } else {
+                                    guard.vault = None;
+                                    guard.doc = None;
+                                    guard.revisions.clear();
+                                    guard.devices.clear();
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({ "deleted": true, "sessionsInvalidated": true })),
+                                    )
+                                }
+                            }
+                            ("GET", "/api/v1/devices") => (
                                 "200 OK",
-                                json!({
-                                    "user": { "id": "u-1", "email": guard.email },
-                                    "deviceId": "dev-1"
-                                }),
+                                vec![],
+                                Some(json!({ "items": guard.devices })),
                             ),
+                            ("PATCH", p) if p.starts_with("/api/v1/devices/") => {
+                                let id = p.trim_start_matches("/api/v1/devices/");
+                                let new_name = body_json.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                                if let Some(dev) = guard.devices.iter_mut().find(|d| d["id"].as_str() == Some(id)) {
+                                    dev["name"] = Value::String(new_name.clone());
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({ "device": { "id": id, "name": new_name } })),
+                                    )
+                                } else {
+                                    (
+                                        "404 Not Found",
+                                        vec![],
+                                        Some(api_err("DEVICE_NOT_FOUND", "设备不存在")),
+                                    )
+                                }
+                            }
                             ("GET", "/api/v1/vault/key-envelope") => match &guard.vault {
-                                Some(v) => ("200 OK", v.clone()),
-                                None => ("404 Not Found", json!({ "error": "vault not found" })),
+                                Some(v) => ("200 OK", vec![], Some(v.clone())),
+                                None => (
+                                    "404 Not Found",
+                                    vec![],
+                                    Some(api_err("VAULT_NOT_FOUND", "保管库不存在")),
+                                ),
                             },
+                            ("PUT", "/api/v1/vault/key-envelope") => {
+                                let cur = body_json.get("currentPassword").and_then(Value::as_str).unwrap_or("");
+                                if cur != guard.password {
+                                    (
+                                        "401 Unauthorized",
+                                        vec![],
+                                        Some(api_err("AUTH_CURRENT_PASSWORD_INVALID", "当前密码错误")),
+                                    )
+                                } else {
+                                    let mut env = body_json.clone();
+                                    if let Some(obj) = env.as_object_mut() {
+                                        obj.remove("currentPassword");
+                                        obj.insert("id".into(), Value::String("vault-test-1".into()));
+                                    }
+                                    let kv = env["keyVersion"].as_u64().unwrap_or(1);
+                                    guard.vault = Some(env);
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({ "id": "vault-test-1", "keyVersion": kv })),
+                                    )
+                                }
+                            }
                             ("POST", "/api/v1/vault") => {
                                 let mut v = body_json.clone();
                                 v["id"] = Value::String("vault-test-1".into());
                                 guard.vault = Some(v);
-                                ("200 OK", json!({ "id": "vault-test-1", "keyVersion": 1 }))
+                                ("200 OK", vec![], Some(json!({ "id": "vault-test-1", "keyVersion": 1 })))
                             }
-                            ("GET", "/api/v1/sync/document") => match &guard.doc {
-                                Some(d) => ("200 OK", d.clone()),
-                                None => ("404 Not Found", json!({ "error": "doc not found" })),
-                            },
+                            ("DELETE", "/api/v1/vault") => {
+                                let cur = body_json.get("currentPassword").and_then(Value::as_str).unwrap_or("");
+                                if cur != guard.password {
+                                    (
+                                        "401 Unauthorized",
+                                        vec![],
+                                        Some(api_err("AUTH_CURRENT_PASSWORD_INVALID", "当前密码错误")),
+                                    )
+                                } else {
+                                    guard.vault = None;
+                                    guard.doc = None;
+                                    guard.revisions.clear();
+                                    guard.revision = 0;
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({ "deleted": true, "vaultId": "vault-test-1" })),
+                                    )
+                                }
+                            }
+                            ("HEAD", "/api/v1/sync/document") => {
+                                guard.head_count += 1;
+                                if guard.vault.is_none() {
+                                    ("404 Not Found", vec![], None)
+                                } else if let Some(ref d) = guard.doc {
+                                    let rev = d["revision"].as_str().unwrap_or("0").to_string();
+                                    let kv = d["keyVersion"].as_u64().unwrap_or(1).to_string();
+                                    (
+                                        "200 OK",
+                                        vec![
+                                            format!("ETag: \"revision-{rev}\""),
+                                            format!("X-Sync-Revision: {rev}"),
+                                            format!("X-Key-Version: {kv}"),
+                                        ],
+                                        None,
+                                    )
+                                } else {
+                                    ("404 Not Found", vec![], None)
+                                }
+                            }
+                            ("GET", "/api/v1/sync/document") => {
+                                guard.get_doc_count += 1;
+                                if guard.vault.is_none() {
+                                    (
+                                        "404 Not Found",
+                                        vec![],
+                                        Some(api_err("VAULT_NOT_FOUND", "保管库不存在")),
+                                    )
+                                } else if let Some(ref d) = guard.doc {
+                                    let rev = d["revision"].as_str().unwrap_or("0").to_string();
+                                    let kv = d["keyVersion"].as_u64().unwrap_or(1).to_string();
+                                    (
+                                        "200 OK",
+                                        vec![
+                                            format!("ETag: \"revision-{rev}\""),
+                                            format!("X-Sync-Revision: {rev}"),
+                                            format!("X-Key-Version: {kv}"),
+                                        ],
+                                        Some(d.clone()),
+                                    )
+                                } else {
+                                    (
+                                        "404 Not Found",
+                                        vec![],
+                                        Some(api_err("SYNC_DOCUMENT_NOT_FOUND", "云端还没有同步配置")),
+                                    )
+                                }
+                            }
                             ("PUT", "/api/v1/sync/document") => {
-                                guard.revision += 1;
-                                let mut d = body_json.clone();
-                                d["revision"] = Value::String(guard.revision.to_string());
-                                guard.doc = Some(d);
+                                let expected_if_match = format!("\"revision-{}\"", guard.revision);
+                                if req_headers.get("if-match").map(String::as_str) != Some(expected_if_match.as_str()) {
+                                    (
+                                        "409 Conflict",
+                                        vec![],
+                                        Some(api_err("SYNC_REVISION_CONFLICT", "版本冲突")),
+                                    )
+                                } else {
+                                    if let Some(prev) = guard.doc.clone() {
+                                        guard.revisions.push(prev);
+                                    }
+                                    guard.revision += 1;
+                                    let mut d = body_json.clone();
+                                    d["revision"] = Value::String(guard.revision.to_string());
+                                    d["updatedAt"] = Value::String("2026-12-16T00:00:00.000Z".into());
+                                    guard.doc = Some(d);
+                                    (
+                                        "200 OK",
+                                        vec![format!("ETag: \"revision-{}\"", guard.revision)],
+                                        Some(json!({
+                                            "revision": guard.revision.to_string(),
+                                            "updatedAt": "2026-12-16T00:00:00.000Z"
+                                        })),
+                                    )
+                                }
+                            }
+                            ("GET", "/api/v1/sync/revisions") => {
+                                let mut limit: usize = 20;
+                                let mut before: Option<u64> = None;
+                                for pair in query_str.split('&').filter(|s| !s.is_empty()) {
+                                    if let Some((k, v)) = pair.split_once('=') {
+                                        if k == "limit" {
+                                            limit = v.parse().unwrap_or(20);
+                                        } else if k == "beforeRevision" {
+                                            before = v.parse().ok();
+                                        }
+                                    }
+                                }
+                                let mut revs: Vec<Value> = guard
+                                    .revisions
+                                    .iter()
+                                    .rev()
+                                    .filter(|r| {
+                                        let rv = r["revision"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                        before.map(|b| rv < b).unwrap_or(true)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let has_more = revs.len() > limit;
+                                revs.truncate(limit);
+                                let next_cursor = if has_more {
+                                    revs.last().and_then(|r| r["revision"].as_str()).map(ToString::to_string)
+                                } else {
+                                    None
+                                };
+                                let items: Vec<Value> = revs
+                                    .into_iter()
+                                    .map(|r| {
+                                        json!({
+                                            "revision": r["revision"],
+                                            "schemaVersion": r["schemaVersion"],
+                                            "keyVersion": r["keyVersion"],
+                                            "algorithm": r["algorithm"],
+                                            "ciphertextHash": r["ciphertextHash"],
+                                            "createdAt": "2026-12-16T00:00:00.000Z",
+                                            "createdByDevice": { "id": "dev-1", "name": "DeviceA", "platform": "win32", "appVersion": APP_VERSION }
+                                        })
+                                    })
+                                    .collect();
                                 (
                                     "200 OK",
-                                    json!({
-                                        "revision": guard.revision.to_string(),
-                                        "updatedAt": "2026-01-01T00:00:00Z"
-                                    }),
+                                    vec![],
+                                    Some(json!({
+                                        "items": items,
+                                        "pagination": {
+                                            "limit": limit,
+                                            "hasMore": has_more,
+                                            "nextBeforeRevision": next_cursor
+                                        }
+                                    })),
                                 )
+                            }
+                            ("DELETE", "/api/v1/sync/revisions") => {
+                                let expected_if_match = format!("\"revision-{}\"", guard.revision);
+                                if req_headers.get("if-match").map(String::as_str) != Some(expected_if_match.as_str()) {
+                                    (
+                                        "409 Conflict",
+                                        vec![],
+                                        Some(api_err("SYNC_REVISION_CONFLICT", "版本冲突")),
+                                    )
+                                } else {
+                                    let deleted = guard.revisions.len() as u64;
+                                    guard.revisions.clear();
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({
+                                            "ok": true,
+                                            "currentRevision": guard.revision.to_string(),
+                                            "deletedRevisions": deleted
+                                        })),
+                                    )
+                                }
+                            }
+                            ("POST", p) if p.starts_with("/api/v1/sync/revisions/") && p.ends_with("/restore") => {
+                                let target_rev = p
+                                    .trim_start_matches("/api/v1/sync/revisions/")
+                                    .trim_end_matches("/restore");
+                                if let Some(found) = guard
+                                    .revisions
+                                    .iter()
+                                    .find(|r| r["revision"].as_str() == Some(target_rev))
+                                    .cloned()
+                                {
+                                    if let Some(prev) = guard.doc.clone() {
+                                        guard.revisions.push(prev);
+                                    }
+                                    guard.revision += 1;
+                                    let mut restored = found;
+                                    restored["revision"] = Value::String(guard.revision.to_string());
+                                    guard.doc = Some(restored);
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({
+                                            "revision": guard.revision.to_string(),
+                                            "restoredFromRevision": target_rev,
+                                            "updatedAt": "2026-12-16T00:00:00.000Z"
+                                        })),
+                                    )
+                                } else {
+                                    (
+                                        "404 Not Found",
+                                        vec![],
+                                        Some(api_err("SYNC_REVISION_NOT_FOUND", "历史版本不存在")),
+                                    )
+                                }
                             }
                             ("POST", "/api/v1/vault/rotate") => {
-                                guard.revision += 1;
-                                let mut env = body_json["keyEnvelope"].clone();
-                                env["id"] = Value::String("vault-test-1".into());
-                                let kv = env["keyVersion"].as_u64().unwrap_or(2);
-                                guard.vault = Some(env);
-                                let mut d = body_json["document"].clone();
-                                d["revision"] = Value::String(guard.revision.to_string());
-                                guard.doc = Some(d);
-                                (
-                                    "200 OK",
-                                    json!({
-                                        "id": "vault-test-1",
-                                        "keyVersion": kv,
-                                        "revision": guard.revision.to_string(),
-                                        "updatedAt": "2026-01-01T00:00:00Z"
-                                    }),
-                                )
+                                let cur = body_json.get("currentPassword").and_then(Value::as_str).unwrap_or("");
+                                if cur != guard.password {
+                                    (
+                                        "401 Unauthorized",
+                                        vec![],
+                                        Some(api_err("AUTH_CURRENT_PASSWORD_INVALID", "当前密码错误")),
+                                    )
+                                } else {
+                                    guard.revision += 1;
+                                    guard.revisions.clear();
+                                    let mut env = body_json["keyEnvelope"].clone();
+                                    env["id"] = Value::String("vault-test-1".into());
+                                    let kv = env["keyVersion"].as_u64().unwrap_or(2);
+                                    guard.vault = Some(env);
+                                    let mut d = body_json["document"].clone();
+                                    d["revision"] = Value::String(guard.revision.to_string());
+                                    guard.doc = Some(d);
+                                    (
+                                        "200 OK",
+                                        vec![],
+                                        Some(json!({
+                                            "id": "vault-test-1",
+                                            "keyVersion": kv,
+                                            "revision": guard.revision.to_string(),
+                                            "updatedAt": "2026-12-16T00:00:00.000Z"
+                                        })),
+                                    )
+                                }
                             }
-                            _ => ("404 Not Found", json!({ "error": "not found" })),
+                            _ => (
+                                "404 Not Found",
+                                vec![],
+                                Some(api_err("NOT_FOUND", "not found")),
+                            ),
                         }
                     };
 
-                    let payload = serde_json::to_string(&resp_body).unwrap();
+                    let payload = resp_body
+                        .map(|v| serde_json::to_string(&v).unwrap())
+                        .unwrap_or_default();
+                    let extra_str = if extra_headers.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\r\n", extra_headers.join("\r\n"))
+                    };
+                    let body_out = if method == "HEAD" { "" } else { payload.as_str() };
                     let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_str}Content-Length: {}\r\nConnection: close\r\n\r\n{body_out}",
                         payload.len()
                     );
                     let _ = sock.write_all(response.as_bytes()).await;
@@ -2685,7 +3988,7 @@ mod tests {
         let db_b = Arc::new(OrbitDb::open(&tmp_b.join("b.sqlite"), Arc::new(TestVault)).unwrap());
         let noop_events: SyncEventSink = Arc::new(|_| {});
 
-        // Device A saves a host with a password
+        // Device A saves a host with a password AND group "Prod"
         let saved_host = db_a
             .save_host(&HostInput {
                 id: None,
@@ -2695,6 +3998,7 @@ mod tests {
                 username: "deploy".into(),
                 auth: AuthKind::Password,
                 keepalive: 30,
+                group_id: None,
                 group: "Prod".into(),
                 notes: "".into(),
                 favorite: false,
@@ -2703,12 +4007,20 @@ mod tests {
                 clear_password: false,
             })
             .unwrap();
+        assert!(saved_host.group_id.is_some());
+        assert_eq!(saved_host.group, "Prod");
 
         let svc_a = SyncService::new(
             Arc::clone(&db_a),
             Arc::clone(&noop_events),
             Arc::new(DiagnosticLog::new(&tmp_a)),
         );
+        // GET /api/v1/meta works before sign-in
+        let meta = svc_a.fetch_server_meta(&server_url, false).await.unwrap();
+        assert!(!meta.maintenance_mode);
+        assert!(meta.registration_enabled);
+        assert_eq!(meta.client_announcement, "Scheduled upgrade at 03:00");
+
         svc_a
             .register(SyncRegisterInput {
                 server_url: server_url.clone(),
@@ -2731,6 +4043,10 @@ mod tests {
             .unwrap();
         assert!(created.recovery_key.starts_with("SPM1-"));
         assert_eq!(created.status.phase, "synced");
+        assert_eq!(created.status.capabilities.supported_schema_version, 2);
+        assert!(created.status.capabilities.host_group_sync_supported);
+        // Cloud envelope must use schemaVersion = 2
+        assert_eq!(server_state.lock().doc.as_ref().unwrap()["schemaVersion"], 2);
 
         // Enable encrypted cloud password sync -> pushes encrypted password to mock server
         let pref_on = svc_a
@@ -2757,9 +4073,16 @@ mod tests {
             assert!(!raw_stored.contains("Cloud Prod"));
         }
 
+        // HEAD /sync/document fast-path skips GET when neither side changed
+        let get_before = server_state.lock().get_doc_count;
+        let head_before = server_state.lock().head_count;
+        svc_a.sync_now().await.unwrap();
+        assert!(server_state.lock().head_count > head_before);
+        assert_eq!(server_state.lock().get_doc_count, get_before);
+
         let initial_revision = server_state.lock().revision;
         let background_group = db_a
-            .save_group(&orbit_core::models::HostGroupInput {
+            .save_group(&HostGroupInput {
                 id: None,
                 name: "Background sync".into(),
                 color: "#d4af63".into(),
@@ -2785,7 +4108,7 @@ mod tests {
         .expect("deferred auto-sync should finish after restoring the window");
         assert!(server_state.lock().revision > initial_revision);
 
-        // Device B logs in, unlocks vault with Master Password, and receives host + decrypted password!
+        // Device B logs in, unlocks vault with Master Password, and receives host + GROUP + decrypted password!
         let svc_b = SyncService::new(
             Arc::clone(&db_b),
             Arc::clone(&noop_events),
@@ -2822,11 +4145,99 @@ mod tests {
         assert_eq!(b_hosts.len(), 1);
         assert_eq!(b_hosts[0].id, saved_host.id);
         assert_eq!(b_hosts[0].name, "Cloud Prod");
+        assert_eq!(b_hosts[0].group_id, saved_host.group_id);
+        assert_eq!(b_hosts[0].group, "Prod");
         assert!(b_hosts[0].has_password);
         assert_eq!(
             db_b.get_host_password(&saved_host.id).unwrap().as_deref(),
             Some("SuperSecretSSH#2026")
         );
+
+        // Device A renames group "Prod" -> "Production Core" and syncs; Device B gets updated host.group!
+        db_a.save_group(&HostGroupInput {
+            id: saved_host.group_id.clone(),
+            name: "Production Core".into(),
+            color: "#4F8CFF".into(),
+        })
+        .unwrap();
+        svc_a.sync_now().await.unwrap();
+        svc_b.sync_now().await.unwrap();
+        let b_host_renamed = db_b.get_host(&saved_host.id).unwrap();
+        assert_eq!(b_host_renamed.group_id, saved_host.group_id);
+        assert_eq!(b_host_renamed.group, "Production Core");
+
+        // Device A deletes the group -> Device B clears host.group_id & host.group!
+        db_a.delete_group(saved_host.group_id.as_deref().unwrap())
+            .unwrap();
+        svc_a.sync_now().await.unwrap();
+        svc_b.sync_now().await.unwrap();
+        let b_host_ungrouped = db_b.get_host(&saved_host.id).unwrap();
+        assert_eq!(b_host_ungrouped.group_id, None);
+        assert_eq!(b_host_ungrouped.group, "");
+
+        // Test paginated revisions listing & clearing revisions
+        let page1 = svc_a
+            .list_revisions_page(SyncRevisionsQuery {
+                limit: Some(2),
+                before_revision: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert!(page1.pagination.has_more);
+        assert!(page1.pagination.next_before_revision.is_some());
+        let page2 = svc_a
+            .list_revisions_page(SyncRevisionsQuery {
+                limit: Some(2),
+                before_revision: page1.pagination.next_before_revision.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(!page2.items.is_empty());
+
+        let cleared = svc_a.clear_revisions().await.unwrap();
+        assert!(cleared.deleted_revisions >= 2);
+        let after_clear = svc_a
+            .list_revisions_page(SyncRevisionsQuery::default())
+            .await
+            .unwrap();
+        assert!(after_clear.items.is_empty());
+
+        // Test PATCH /devices/{id} rename updates current device name
+        let cur_dev_id = svc_a.get_status().device_id;
+        let devs = svc_a
+            .rename_device(SyncRenameDeviceInput {
+                device_id: cur_dev_id.clone(),
+                name: "Workstation Pro".into(),
+            })
+            .await
+            .unwrap();
+        assert!(devs
+            .iter()
+            .any(|d| d.id == cur_dev_id && d.name == "Workstation Pro"));
+        assert_eq!(svc_a.get_status().device_name, "Workstation Pro");
+
+        // Wrong currentPassword must NOT trigger refresh token or clear session!
+        let refreshes_before = server_state.lock().refresh_count;
+        let bad_pw_err = svc_a
+            .change_vault_master_password(SyncChangeVaultPasswordInput {
+                current_account_password: "WrongAccountPassword".into(),
+                new_master_password: "NewMaster#2026".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(bad_pw_err.to_string().contains("密码"));
+        assert_eq!(server_state.lock().refresh_count, refreshes_before);
+        assert!(svc_a.get_status().signed_in);
+
+        // Correct currentPassword rewraps vault key via PUT /vault/key-envelope
+        svc_a
+            .change_vault_master_password(SyncChangeVaultPasswordInput {
+                current_account_password: "AccountPass#12345".into(),
+                new_master_password: "NewMaster#2026".into(),
+            })
+            .await
+            .unwrap();
 
         // Device A disables password sync -> triggers Vault Key Rotation (v1 -> v2) and returns new recovery key
         let pref_off = svc_a
@@ -2838,7 +4249,7 @@ mod tests {
                 auto_sync: None,
                 write_mode: None,
                 sync_passwords: Some(false),
-                master_password: Some("VaultMaster#2026".into()),
+                master_password: Some("NewMaster#2026".into()),
                 current_account_password: Some("AccountPass#12345".into()),
             })
             .await
@@ -2850,7 +4261,253 @@ mod tests {
             .as_deref()
             .is_some_and(|k| k.starts_with("SPM1-")));
 
+        // Test DELETE /vault clears vault state while keeping local hosts intact
+        let after_del_vault = svc_a
+            .delete_vault(SyncDeleteVaultInput {
+                current_account_password: "AccountPass#12345".into(),
+            })
+            .await
+            .unwrap();
+        assert!(after_del_vault.signed_in);
+        assert!(!after_del_vault.vault_configured);
+        assert_eq!(db_a.list_hosts().unwrap().len(), 1);
+
+        // Test POST /auth/change-password signs out locally (reauthenticationRequired = true)
+        let ch_pw = svc_a
+            .change_password(SyncChangePasswordInput {
+                current_password: "AccountPass#12345".into(),
+                new_password: "NewAccountPass#999".into(),
+            })
+            .await
+            .unwrap();
+        assert!(ch_pw.reauthentication_required);
+        assert!(!ch_pw.status.signed_in);
+
+        // Re-login with new password and test logout with revokeDevice=true, logout-all, and DELETE /me
+        svc_a
+            .login(SyncLoginInput {
+                server_url: server_url.clone(),
+                allow_insecure_http: false,
+                email: "alice@example.com".into(),
+                password: "NewAccountPass#999".into(),
+                remember_email: true,
+                keep_signed_in: false,
+                device_name: Some("DeviceA2".into()),
+            })
+            .await
+            .unwrap();
+        let logout_all_res = svc_a.logout_all().await.unwrap();
+        assert!(!logout_all_res.status.signed_in);
+        assert!(logout_all_res.revoked_devices >= 1);
+
+        svc_a
+            .login(SyncLoginInput {
+                server_url: server_url.clone(),
+                allow_insecure_http: false,
+                email: "alice@example.com".into(),
+                password: "NewAccountPass#999".into(),
+                remember_email: true,
+                keep_signed_in: false,
+                device_name: Some("DeviceA3".into()),
+            })
+            .await
+            .unwrap();
+        let logged_out = svc_a
+            .logout(SyncLogoutInput {
+                revoke_device: true,
+            })
+            .await
+            .unwrap();
+        assert!(!logged_out.signed_in);
+        assert_eq!(server_state.lock().last_logout_revoke_device, Some(true));
+
+        // Login again and DELETE /me permanently deletes account but keeps local hosts
+        svc_a
+            .login(SyncLoginInput {
+                server_url: server_url.clone(),
+                allow_insecure_http: false,
+                email: "alice@example.com".into(),
+                password: "NewAccountPass#999".into(),
+                remember_email: true,
+                keep_signed_in: false,
+                device_name: Some("DeviceA4".into()),
+            })
+            .await
+            .unwrap();
+        let deleted_acc = svc_a
+            .delete_account(SyncDeleteAccountInput {
+                current_password: "NewAccountPass#999".into(),
+                confirmation: "DELETE".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!deleted_acc.signed_in);
+        assert_eq!(deleted_acc.phase, "unconfigured");
+        assert_eq!(db_a.list_hosts().unwrap().len(), 1);
+
         let _ = std::fs::remove_dir_all(&tmp_a);
         let _ = std::fs::remove_dir_all(&tmp_b);
+    }
+
+    #[tokio::test]
+    async fn reads_v1_cloud_document_upgrades_to_v2_and_restores_v1_revision() {
+        let (server_url, server_state) = spawn_mock_sync_server().await;
+        let tmp = std::env::temp_dir().join(format!("orbit-sync-v1-upgrade-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(OrbitDb::open(&tmp.join("db.sqlite"), Arc::new(TestVault)).unwrap());
+        let noop_events: SyncEventSink = Arc::new(|_| {});
+
+        let svc = SyncService::new(
+            Arc::clone(&db),
+            Arc::clone(&noop_events),
+            Arc::new(DiagnosticLog::new(&tmp)),
+        );
+        svc.register(SyncRegisterInput {
+            server_url: server_url.clone(),
+            allow_insecure_http: false,
+            email: "legacy@example.com".into(),
+            password: "AccountPass#12345".into(),
+            invite_code: None,
+            remember_email: true,
+            keep_signed_in: false,
+            device_name: Some("LegacyDevice".into()),
+        })
+        .await
+        .unwrap();
+
+        // Seed server with a vault + legacy v1 document (strict 8-field profile, no groupId)
+        let created_mat = create_vault_material(1, "VaultMaster#2026").unwrap();
+        let v1_doc = SyncDocument {
+            schema_version: 1,
+            updated_at: "2026-08-15T00:00:00.000Z".into(),
+            preferences: crate::models::WirePreferences {
+                sync_passwords: false,
+                sync_private_keys: false,
+                extra: Map::new(),
+            },
+            servers: vec![crate::models::WireServer {
+                profile: crate::models::WireServerProfile {
+                    id: "host-legacy-1".into(),
+                    name: "Legacy Box".into(),
+                    host: "10.0.0.9".into(),
+                    port: 22,
+                    username: "root".into(),
+                    auth_type: "password".into(),
+                    host_fingerprint: String::new(),
+                    keepalive: 30,
+                    group_id: None,
+                    extra: Map::new(),
+                },
+                secrets: None,
+                extra: Map::new(),
+            }],
+            tunnels: vec![],
+            groups: vec![crate::models::WireGroup {
+                id: "g-legacy".into(),
+                name: "LegacyGroup".into(),
+                color: "#4F8CFF".into(),
+                extra: Map::new(),
+            }],
+            extra: Map::new(),
+        };
+        let v1_env = encrypt_sync_document(&created_mat.vault_key, "vault-test-1", 1, &v1_doc).unwrap();
+        {
+            let mut guard = server_state.lock();
+            let mut v = serde_json::to_value(&created_mat.envelope).unwrap();
+            v["id"] = Value::String("vault-test-1".into());
+            guard.vault = Some(v);
+            guard.revision = 1;
+            let mut d = serde_json::to_value(&v1_env).unwrap();
+            d["revision"] = Value::String("1".into());
+            guard.doc = Some(d);
+        }
+
+        // Unlock vault on v2 client -> reads v1 cleanly and upgrades cloud to v2 (revision 2)
+        let unlocked = svc
+            .unlock_vault(SyncVaultUnlockInput {
+                master_password: "VaultMaster#2026".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(unlocked.phase, "synced");
+        assert_eq!(server_state.lock().doc.as_ref().unwrap()["schemaVersion"], 2);
+        assert_eq!(db.list_hosts().unwrap()[0].name, "Legacy Box");
+        assert_eq!(db.list_hosts().unwrap()[0].group_id, None);
+
+        // Assign host to LegacyGroup locally and sync (revision 3)
+        db.save_host(&HostInput {
+            id: Some("host-legacy-1".into()),
+            name: "Legacy Box".into(),
+            address: "10.0.0.9".into(),
+            port: 22,
+            username: "root".into(),
+            auth: AuthKind::Password,
+            keepalive: 30,
+            group_id: Some("g-legacy".into()),
+            group: "LegacyGroup".into(),
+            notes: String::new(),
+            favorite: false,
+            password: None,
+            save_password: false,
+            clear_password: false,
+        })
+        .unwrap();
+        svc.sync_now().await.unwrap();
+        assert_eq!(
+            db.get_host("host-legacy-1").unwrap().group_id.as_deref(),
+            Some("g-legacy")
+        );
+
+        // Restore historical v1 revision (revision "1") -> succeeds and resets host to ungrouped!
+        let restored = svc.restore_revision("1").await.unwrap();
+        assert_eq!(restored.phase, "synced");
+        let after_restore = db.get_host("host-legacy-1").unwrap();
+        assert_eq!(after_restore.group_id, None);
+        assert_eq!(after_restore.group, "");
+
+        // Future v3 cloud document triggers read-only-schema protection without overwriting
+        let v3_plain = json!({
+            "schemaVersion": 3,
+            "updatedAt": "2027-01-01T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [],
+            "tunnels": [],
+            "groups": []
+        });
+        let aad_v3 = crate::crypto::build_aad(
+            crate::models::SYNC_AAD_DOMAIN_DOCUMENT,
+            &["vault-test-1", "3", "1"],
+        );
+        let boxed_v3 = crate::crypto::aes_gcm_encrypt(
+            &created_mat.vault_key,
+            serde_json::to_string(&v3_plain).unwrap().as_bytes(),
+            &aad_v3,
+            None,
+        )
+        .unwrap();
+        let rev_before_v3 = {
+            let mut guard = server_state.lock();
+            guard.revision += 1;
+            let rev = guard.revision;
+            guard.doc = Some(json!({
+                "revision": rev.to_string(),
+                "schemaVersion": 3,
+                "keyVersion": 1,
+                "algorithm": SYNC_AES_ALGORITHM,
+                "nonce": boxed_v3.nonce,
+                "ciphertext": boxed_v3.ciphertext,
+                "ciphertextHash": boxed_v3.ciphertext_hash,
+                "updatedAt": "2027-01-01T00:00:00.000Z"
+            }));
+            rev
+        };
+        let status_v3 = svc.sync_now().await.unwrap();
+        assert_eq!(status_v3.phase, "read-only-schema");
+        assert!(status_v3.read_only_remote_schema);
+        assert_eq!(status_v3.remote_schema_version, Some(3));
+        // Must NOT overwrite the v3 cloud document!
+        assert_eq!(server_state.lock().revision, rev_before_v3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

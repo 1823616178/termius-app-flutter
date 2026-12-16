@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
-pub const SYNC_SCHEMA_VERSION: u32 = 1;
+pub const SYNC_MIN_SCHEMA_VERSION: u32 = 1;
+pub const SYNC_SCHEMA_VERSION: u32 = 2;
+pub const MAX_SYNC_SCHEMA_VERSION_ENVELOPE: u32 = 1000;
 pub const SYNC_AES_ALGORITHM: &str = "AES-256-GCM";
 pub const SYNC_GCM_NONCE_BYTES: usize = 12;
 pub const SYNC_GCM_TAG_BYTES: usize = 16;
@@ -15,8 +17,11 @@ pub const SYNC_A2_ITERATIONS: u32 = 3;
 pub const SYNC_A2_PARALLELISM: u32 = 1;
 pub const SYNC_A2_TAG_LENGTH: usize = 32;
 pub const SYNC_RECOVERY_PREFIX: &str = "SPM1";
-pub const MAX_SYNC_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_SYNC_HOSTS: usize = 2000;
+/// Upper bound matching server max configurable account quota (default 2 MiB, admin up to 20 MiB).
+pub const MAX_SYNC_DOCUMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_SYNC_HOSTS: usize = 5000;
+pub const MAX_SYNC_TUNNELS: usize = 10_000;
+pub const MAX_SYNC_GROUPS: usize = 2000;
 pub const MAX_PRIVATE_KEY_BYTES: usize = 256 * 1024;
 
 pub const SYNC_AAD_DOMAIN_DOCUMENT: &str = "ssh-port-mapper/sync-document/v1";
@@ -163,8 +168,10 @@ pub struct WireServerProfile {
     pub port: u16,
     pub username: String,
     pub auth_type: String,
-    pub host_fingerprint: Option<String>,
+    #[serde(default)]
+    pub host_fingerprint: String,
     pub keepalive: u32,
+    pub group_id: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -213,7 +220,7 @@ pub struct WireTunnel {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SyncDocumentV1 {
+pub struct SyncDocument {
     pub schema_version: u32,
     pub updated_at: String,
     pub preferences: WirePreferences,
@@ -223,6 +230,8 @@ pub struct SyncDocumentV1 {
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+pub type SyncDocumentV1 = SyncDocument;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +259,8 @@ pub struct SyncConflictResolutionItem {
 pub struct SyncCapabilities {
     pub password_sync_supported: bool,
     pub private_key_sync_supported: bool,
+    pub host_group_sync_supported: bool,
+    pub supported_schema_version: u32,
     pub key_sync_reason: String,
 }
 
@@ -402,6 +413,118 @@ pub struct SyncRevisionInfo {
     pub created_at: String,
     pub created_by_device_id: Option<String>,
     pub created_by_device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerMeta {
+    #[serde(default)]
+    pub maintenance_mode: bool,
+    #[serde(default)]
+    pub client_announcement: String,
+    #[serde(default = "default_true")]
+    pub registration_enabled: bool,
+    #[serde(default)]
+    pub invitation_required: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogoutInput {
+    #[serde(default = "default_true")]
+    pub revoke_device: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncLogoutAllResult {
+    pub status: SyncStatusSnapshot,
+    pub revoked_devices: u64,
+    pub revoked_refresh_tokens: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChangePasswordInput {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChangePasswordResult {
+    pub status: SyncStatusSnapshot,
+    pub reauthentication_required: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeleteAccountInput {
+    pub current_password: String,
+    pub confirmation: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRenameDeviceInput {
+    pub device_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChangeVaultPasswordInput {
+    pub current_account_password: String,
+    pub new_master_password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRotateVaultInput {
+    pub current_account_password: String,
+    pub new_master_password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRotateVaultResult {
+    pub status: SyncStatusSnapshot,
+    pub recovery_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeleteVaultInput {
+    pub current_account_password: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRevisionsQuery {
+    pub limit: Option<u32>,
+    pub before_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRevisionPagination {
+    pub limit: u32,
+    pub has_more: bool,
+    pub next_before_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRevisionsPage {
+    pub items: Vec<SyncRevisionInfo>,
+    pub pagination: SyncRevisionPagination,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncClearRevisionsResult {
+    pub current_revision: String,
+    pub deleted_revisions: u64,
 }
 
 fn default_true() -> bool {

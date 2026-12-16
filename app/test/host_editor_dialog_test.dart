@@ -85,6 +85,7 @@ void main() {
 
     expect(saved, isNotNull);
     expect(saved!['name'], 'prod-api-01');
+    expect(saved!['groupId'], 'g1');
     expect(saved!['group'], 'Production');
     expect(saved!['address'], '10.20.30.40');
     expect(saved!['port'], 2222);

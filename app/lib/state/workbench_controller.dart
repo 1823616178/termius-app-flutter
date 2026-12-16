@@ -461,8 +461,12 @@ class WorkbenchController extends ChangeNotifier {
   // Cloud sync state
   SyncStatusModel syncStatus = SyncStatusModel.initial;
   SyncFormDefaultsModel syncDefaults = const SyncFormDefaultsModel();
+  SyncServerMetaModel? syncServerMeta;
   List<SyncDeviceModel> syncDevices = [];
   List<SyncRevisionModel> syncRevisions = [];
+  bool syncRevisionsHasMore = false;
+  String? syncRevisionsNextCursor;
+  bool syncRevisionsLoadingMore = false;
   String? pendingRecoveryKey;
   bool syncBusy = false;
   bool syncManageLoading = false;
@@ -1391,13 +1395,36 @@ class WorkbenchController extends ChangeNotifier {
     required String name,
     required String color,
   }) async {
+    String? prevName;
+    if (id != null) {
+      for (final g in groups) {
+        if (g.id == id) {
+          prevName = g.name;
+          break;
+        }
+      }
+    }
     await bridge.invoke('saveGroup', {'id': ?id, 'name': name, 'color': color});
+    if (prevName != null && selectedGroup == prevName) {
+      selectedGroup = name.trim();
+    }
     await refreshInventory();
   }
 
   Future<void> deleteGroup(String id) async {
+    String? deletedName;
+    for (final g in groups) {
+      if (g.id == id) {
+        deletedName = g.name;
+        break;
+      }
+    }
     await bridge.invoke('deleteGroup', {'id': id});
+    if (deletedName != null && selectedGroup == deletedName) {
+      selectedGroup = '';
+    }
     await refreshInventory();
+    await refreshTunnels();
   }
 
   Future<void> removeKnownHost(String hostKey) async {
@@ -3724,17 +3751,192 @@ class WorkbenchController extends ChangeNotifier {
     return false;
   }
 
-  Future<void> syncLogout() async {
+  Future<SyncServerMetaModel?> fetchSyncServerMeta(
+    String serverUrl, {
+    bool allowInsecureHttp = false,
+    bool silent = true,
+  }) async {
+    final trimmed = serverUrl.trim();
+    if (trimmed.isEmpty) {
+      syncServerMeta = null;
+      notifyListeners();
+      return null;
+    }
+    try {
+      final raw = await bridge.invoke('syncGetServerMeta', {
+        'serverUrl': trimmed,
+        'allowInsecureHttp': allowInsecureHttp,
+      });
+      if (_disposed) return null;
+      if (raw is Map<String, dynamic> && raw.isNotEmpty) {
+        final parsed = SyncServerMetaModel.fromJson(raw);
+        syncServerMeta = parsed;
+        notifyListeners();
+        return parsed;
+      }
+      return null;
+    } catch (e) {
+      if (!silent && !_disposed) {
+        syncActionError = e.toString().replaceFirst('Exception: ', '');
+        notifyListeners();
+      }
+      return null;
+    }
+  }
+
+  Future<void> syncLogout({bool revokeDevice = true}) async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncLogout', const {}) as Map<String, dynamic>;
+      final raw = await bridge.invoke('syncLogout', {
+        'revokeDevice': revokeDevice,
+      }) as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       syncDevices = [];
       syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
       pendingRecoveryKey = null;
       final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
       showNotice('已退出同步账号并清除本地令牌');
     });
+  }
+
+  Future<bool> syncLogoutAll() async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncLogoutAll', const {}) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      syncDevices = [];
+      syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
+      pendingRecoveryKey = null;
+      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
+      final revokedDevices = (raw['revokedDevices'] as num?)?.toInt() ?? 0;
+      return revokedDevices;
+    });
+    if (res != null) {
+      showNotice('已退出所有设备（共吊销 $res 台设备会话）');
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncChangePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncChangePassword', {
+        'currentPassword': currentPassword,
+        'newPassword': newPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      syncDevices = [];
+      syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
+      pendingRecoveryKey = null;
+      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
+      return true;
+    });
+    if (res == true) {
+      showNotice('账号登录密码已修改，所有设备会话已失效，请使用新密码重新登录');
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncDeleteAccount({
+    required String currentPassword,
+    required String confirmation,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncDeleteAccount', {
+        'currentPassword': currentPassword,
+        'confirmation': confirmation.trim(),
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      syncDevices = [];
+      syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
+      syncServerMeta = null;
+      pendingRecoveryKey = null;
+      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
+      return true;
+    });
+    if (res == true) {
+      showNotice('云端同步账号已永久注销（本地主机与配置数据已保留）');
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncChangeVaultPassword({
+    required String currentAccountPassword,
+    required String newMasterPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncChangeVaultPassword', {
+        'currentAccountPassword': currentAccountPassword,
+        'newMasterPassword': newMasterPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      return true;
+    });
+    if (res == true) {
+      showNotice('保管库主密码已更新（密钥版本与恢复密钥保持不变）');
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncRotateVault({
+    required String currentAccountPassword,
+    required String newMasterPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRotateVault', {
+        'currentAccountPassword': currentAccountPassword,
+        'newMasterPassword': newMasterPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      final key = raw['recoveryKey'] as String?;
+      if (key != null && key.isNotEmpty) {
+        pendingRecoveryKey = key;
+      }
+      return true;
+    });
+    if (res == true) {
+      showNotice('保管库密钥已轮换并重新加密云端文档，请立即备份新恢复密钥');
+      unawaited(loadSyncManageData());
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncDeleteVault({
+    required String currentAccountPassword,
+  }) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncDeleteVault', {
+        'currentAccountPassword': currentAccountPassword,
+      }) as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(raw);
+      syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
+      pendingRecoveryKey = null;
+      return true;
+    });
+    if (res == true) {
+      showNotice('云端加密保管库及云端同步数据已删除（本地主机与配置数据已保留）');
+      return true;
+    }
+    return false;
   }
 
   Future<bool> syncCreateVault(String masterPassword) async {
@@ -3872,6 +4074,26 @@ class WorkbenchController extends ChangeNotifier {
     return false;
   }
 
+  (List<SyncRevisionModel>, SyncRevisionPaginationModel) _parseRevisionsResult(dynamic raw) {
+    if (raw is List<dynamic>) {
+      return (
+        raw.whereType<Map<String, dynamic>>().map(SyncRevisionModel.fromJson).toList(),
+        const SyncRevisionPaginationModel(),
+      );
+    }
+    if (raw is Map<String, dynamic>) {
+      final items = (raw['items'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(SyncRevisionModel.fromJson)
+          .toList();
+      final pag = raw['pagination'] is Map<String, dynamic>
+          ? SyncRevisionPaginationModel.fromJson(raw['pagination'] as Map<String, dynamic>)
+          : const SyncRevisionPaginationModel();
+      return (items, pag);
+    }
+    return (const <SyncRevisionModel>[], const SyncRevisionPaginationModel());
+  }
+
   Future<void> loadSyncManageData() async {
     if (!syncStatus.signedIn || _disposed) return;
     syncManageLoading = true;
@@ -3879,19 +4101,106 @@ class WorkbenchController extends ChangeNotifier {
     try {
       final results = await Future.wait([
         bridge.invoke('syncListDevices', const {}).catchError((_) => const <dynamic>[]),
-        bridge.invoke('syncListRevisions', const {}).catchError((_) => const <dynamic>[]),
+        bridge.invoke('syncListRevisions', const {'limit': 20}).catchError((_) => const <dynamic>[]),
       ]);
       if (_disposed) return;
-      syncDevices =
-          (results[0] as List<dynamic>).map((e) => SyncDeviceModel.fromJson(e as Map<String, dynamic>)).toList();
-      syncRevisions =
-          (results[1] as List<dynamic>).map((e) => SyncRevisionModel.fromJson(e as Map<String, dynamic>)).toList();
+      syncDevices = (results[0] as List<dynamic>)
+          .whereType<Map<String, dynamic>>()
+          .map(SyncDeviceModel.fromJson)
+          .toList();
+      final (items, pagination) = _parseRevisionsResult(results[1]);
+      syncRevisions = items;
+      syncRevisionsHasMore = pagination.hasMore;
+      syncRevisionsNextCursor = pagination.nextBeforeRevision;
+      if (syncStatus.serverUrl.isNotEmpty) {
+        unawaited(
+          fetchSyncServerMeta(
+            syncStatus.serverUrl,
+            allowInsecureHttp: syncStatus.allowInsecureHttp,
+          ),
+        );
+      }
     } finally {
       syncManageLoading = false;
       if (!_disposed) {
         notifyListeners();
       }
     }
+  }
+
+  Future<void> loadMoreSyncRevisions() async {
+    if (!syncStatus.signedIn ||
+        !syncRevisionsHasMore ||
+        syncRevisionsNextCursor == null ||
+        syncRevisionsLoadingMore ||
+        _disposed) {
+      return;
+    }
+    syncRevisionsLoadingMore = true;
+    notifyListeners();
+    try {
+      final raw = await bridge.invoke('syncListRevisions', {
+        'limit': 20,
+        'beforeRevision': syncRevisionsNextCursor,
+      });
+      if (_disposed) return;
+      final (moreItems, pagination) = _parseRevisionsResult(raw);
+      final seen = syncRevisions.map((r) => r.revision).toSet();
+      syncRevisions = [
+        ...syncRevisions,
+        for (final item in moreItems)
+          if (seen.add(item.revision)) item,
+      ];
+      syncRevisionsHasMore = pagination.hasMore;
+      syncRevisionsNextCursor = pagination.nextBeforeRevision;
+    } catch (e) {
+      if (!_disposed) {
+        syncActionError = e.toString().replaceFirst('Exception: ', '');
+      }
+    } finally {
+      syncRevisionsLoadingMore = false;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<bool> syncClearRevisions() async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncClearRevisions', const {}) as Map<String, dynamic>;
+      syncRevisions = [];
+      syncRevisionsHasMore = false;
+      syncRevisionsNextCursor = null;
+      return (raw['deletedRevisions'] as num?)?.toInt() ?? 0;
+    });
+    if (res != null) {
+      showNotice('已清空 $res 条历史同步快照（当前云端文档不受影响）');
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> syncRenameDevice(String deviceId, String name) async {
+    final res = await _runSyncAction(() async {
+      final raw = await bridge.invoke('syncRenameDevice', {
+        'deviceId': deviceId,
+        'name': name.trim(),
+      }) as List<dynamic>;
+      syncDevices = raw
+          .whereType<Map<String, dynamic>>()
+          .map(SyncDeviceModel.fromJson)
+          .toList();
+      final statusRaw = await bridge.invoke('syncGetStatus', const {});
+      if (statusRaw is Map<String, dynamic> && statusRaw.isNotEmpty) {
+        syncStatus = SyncStatusModel.fromJson(statusRaw);
+      }
+      return true;
+    });
+    if (res == true) {
+      showNotice('设备名称已更新');
+      return true;
+    }
+    return false;
   }
 
   Future<void> syncRevokeDevice(String deviceId) async {
@@ -3907,6 +4216,7 @@ class WorkbenchController extends ChangeNotifier {
       final raw = await bridge.invoke('syncRestoreRevision', {'revision': revision}) as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       await refreshInventory();
+      await refreshTunnels();
       await refreshKnownHosts();
       showNotice('已恢复至历史版本 rev-$revision');
       unawaited(loadSyncManageData());

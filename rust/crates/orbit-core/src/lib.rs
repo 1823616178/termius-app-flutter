@@ -34,6 +34,7 @@ mod tests {
             username: "root".into(),
             auth: AuthKind::Password,
             keepalive: 30,
+            group_id: None,
             group: "Production".into(),
             notes: "primary".into(),
             favorite: true,
@@ -228,5 +229,106 @@ mod tests {
         assert_eq!(db.list_tunnels().unwrap().len(), 3);
         assert!(db.delete_tunnel(&saved_local.id).unwrap());
         assert_eq!(db.list_tunnels().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn host_group_id_migration_rename_and_delete_cleanup() {
+        use crate::models::{TunnelRuleInput, TunnelType};
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_no_group_id.sqlite");
+
+        // Create a pre-v2 hosts table lacking the group_id column.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 22,
+                    username TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    keepalive INTEGER NOT NULL DEFAULT 30,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    secret_cipher BLOB,
+                    last_used_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE host_groups (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL DEFAULT '#d4af63',
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO host_groups (id, name, color, updated_at)
+                    VALUES ('g-prod', 'Prod', '#4F8CFF', '2026-01-01T00:00:00Z');
+                INSERT INTO hosts (id, name, address, port, username, auth, keepalive, group_name, updated_at)
+                    VALUES
+                        ('h-1', 'Web', '10.0.0.1', 22, 'root', 'password', 30, 'Prod', '2026-01-01T00:00:00Z'),
+                        ('h-2', 'StagingBox', '10.0.0.2', 22, 'root', 'password', 30, 'Staging', '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = OrbitDb::open(&db_path, Arc::new(TestVault)).unwrap();
+        let h1 = db.get_host("h-1").unwrap();
+        assert_eq!(h1.group_id.as_deref(), Some("g-prod"));
+        assert_eq!(h1.group, "Prod");
+
+        let h2 = db.get_host("h-2").unwrap();
+        assert!(h2.group_id.is_some());
+        assert_eq!(h2.group, "Staging");
+        let staging_gid = h2.group_id.clone().unwrap();
+
+        // Attach a tunnel to g-prod.
+        let tunnel = db
+            .save_tunnel(&TunnelRuleInput {
+                id: None,
+                name: "DB Forward".into(),
+                host_id: "h-1".into(),
+                group_id: Some("g-prod".into()),
+                tunnel_type: TunnelType::Local,
+                listen_host: "127.0.0.1".into(),
+                listen_port: 15432,
+                dest_host: "127.0.0.1".into(),
+                dest_port: 5432,
+                dest_server_id: String::new(),
+                auto_reconnect: true,
+                enabled: false,
+                notes: String::new(),
+            })
+            .unwrap();
+        assert_eq!(tunnel.group_id.as_deref(), Some("g-prod"));
+
+        // Renaming g-prod updates associated host display name automatically.
+        db.save_group(&HostGroupInput {
+            id: Some("g-prod".into()),
+            name: "Production Core".into(),
+            color: "#4F8CFF".into(),
+        })
+        .unwrap();
+        let h1_renamed = db.get_host("h-1").unwrap();
+        assert_eq!(h1_renamed.group_id.as_deref(), Some("g-prod"));
+        assert_eq!(h1_renamed.group, "Production Core");
+
+        // Deleting g-prod clears both host.group_id/group and tunnel.group_id.
+        assert!(db.delete_group("g-prod").unwrap());
+        let h1_after_del = db.get_host("h-1").unwrap();
+        assert_eq!(h1_after_del.group_id, None);
+        assert_eq!(h1_after_del.group, "");
+        let t_after_del = db.get_tunnel(&tunnel.id).unwrap();
+        assert_eq!(t_after_del.group_id, None);
+
+        // Staging group remains intact.
+        assert_eq!(db.get_host("h-2").unwrap().group_id.as_deref(), Some(staging_gid.as_str()));
+
+        // Deleting h-1 removes its dependent tunnel so no orphan serverId remains.
+        assert!(db.delete_host("h-1").unwrap());
+        assert!(db.list_tunnels().unwrap().is_empty());
     }
 }

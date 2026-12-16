@@ -11,6 +11,7 @@ class HostModel {
     required this.username,
     required this.auth,
     required this.keepalive,
+    this.groupId,
     required this.group,
     required this.notes,
     required this.favorite,
@@ -26,6 +27,7 @@ class HostModel {
   final String username;
   final String auth; // 'password' | 'agent'
   final int keepalive;
+  final String? groupId;
   final String group;
   final String notes;
   final bool favorite;
@@ -41,6 +43,7 @@ class HostModel {
         username: j['username'] as String,
         auth: j['auth'] as String? ?? 'password',
         keepalive: (j['keepalive'] as num?)?.toInt() ?? 30,
+        groupId: j['groupId'] as String?,
         group: j['group'] as String? ?? '',
         notes: j['notes'] as String? ?? '',
         favorite: j['favorite'] as bool? ?? false,
@@ -1275,6 +1278,8 @@ class SyncStatusModel {
     this.lastError,
     this.conflicts = const [],
     this.keySyncReason = '',
+    this.supportedSchemaVersion = 2,
+    this.hostGroupSyncSupported = true,
   });
 
   static const initial = SyncStatusModel();
@@ -1304,6 +1309,8 @@ class SyncStatusModel {
   final String? lastError;
   final List<SyncConflictModel> conflicts;
   final String keySyncReason;
+  final int supportedSchemaVersion;
+  final bool hostGroupSyncSupported;
 
   factory SyncStatusModel.fromJson(Map<String, dynamic> j) {
     final cap = j['capabilities'] as Map<String, dynamic>? ?? const {};
@@ -1335,8 +1342,50 @@ class SyncStatusModel {
           .map((e) => SyncConflictModel.fromJson(e as Map<String, dynamic>))
           .toList(),
       keySyncReason: cap['keySyncReason'] as String? ?? '',
+      supportedSchemaVersion: (cap['supportedSchemaVersion'] as num?)?.toInt() ?? 2,
+      hostGroupSyncSupported: cap['hostGroupSyncSupported'] as bool? ?? true,
     );
   }
+}
+
+class SyncServerMetaModel {
+  const SyncServerMetaModel({
+    this.maintenanceMode = false,
+    this.clientAnnouncement = '',
+    this.registrationEnabled = true,
+    this.invitationRequired = false,
+  });
+
+  final bool maintenanceMode;
+  final String clientAnnouncement;
+  final bool registrationEnabled;
+  final bool invitationRequired;
+
+  factory SyncServerMetaModel.fromJson(Map<String, dynamic> j) => SyncServerMetaModel(
+        maintenanceMode: j['maintenanceMode'] as bool? ?? false,
+        clientAnnouncement: j['clientAnnouncement'] as String? ?? '',
+        registrationEnabled: j['registrationEnabled'] as bool? ?? true,
+        invitationRequired: j['invitationRequired'] as bool? ?? false,
+      );
+}
+
+class SyncRevisionPaginationModel {
+  const SyncRevisionPaginationModel({
+    this.limit = 20,
+    this.hasMore = false,
+    this.nextBeforeRevision,
+  });
+
+  final int limit;
+  final bool hasMore;
+  final String? nextBeforeRevision;
+
+  factory SyncRevisionPaginationModel.fromJson(Map<String, dynamic> j) =>
+      SyncRevisionPaginationModel(
+        limit: (j['limit'] as num?)?.toInt() ?? 20,
+        hasMore: j['hasMore'] as bool? ?? false,
+        nextBeforeRevision: j['nextBeforeRevision']?.toString(),
+      );
 }
 
 class SyncFormDefaultsModel {

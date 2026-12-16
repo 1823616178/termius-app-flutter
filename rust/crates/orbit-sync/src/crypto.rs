@@ -12,12 +12,14 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::merge::validate_sync_document;
 use crate::models::{
-    SyncDocumentEnvelope, SyncDocumentV1, SyncError, VaultKdfParameters, VaultMetadataWire,
-    MAX_SYNC_DOCUMENT_BYTES, SYNC_A2_ITERATIONS, SYNC_A2_MEMORY_KIB, SYNC_A2_PARALLELISM,
-    SYNC_A2_TAG_LENGTH, SYNC_AAD_DOMAIN_DOCUMENT, SYNC_AAD_DOMAIN_PASSWORD_WRAP,
-    SYNC_AAD_DOMAIN_RECOVERY_WRAP, SYNC_AES_ALGORITHM, SYNC_GCM_NONCE_BYTES, SYNC_GCM_TAG_BYTES,
-    SYNC_HKDF_RECOVERY_INFO, SYNC_RECOVERY_PREFIX, SYNC_SALT_BYTES, SYNC_SCHEMA_VERSION,
+    SyncDocument, SyncDocumentEnvelope, SyncError, VaultKdfParameters, VaultMetadataWire,
+    MAX_SYNC_DOCUMENT_BYTES, MAX_SYNC_SCHEMA_VERSION_ENVELOPE, SYNC_A2_ITERATIONS,
+    SYNC_A2_MEMORY_KIB, SYNC_A2_PARALLELISM, SYNC_A2_TAG_LENGTH, SYNC_AAD_DOMAIN_DOCUMENT,
+    SYNC_AAD_DOMAIN_PASSWORD_WRAP, SYNC_AAD_DOMAIN_RECOVERY_WRAP, SYNC_AES_ALGORITHM,
+    SYNC_GCM_NONCE_BYTES, SYNC_GCM_TAG_BYTES, SYNC_HKDF_RECOVERY_INFO, SYNC_MIN_SCHEMA_VERSION,
+    SYNC_RECOVERY_PREFIX, SYNC_SALT_BYTES, SYNC_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone)]
@@ -224,9 +226,9 @@ pub fn derive_password_kek(
             kdf.algorithm
         )));
     }
-    if !(16_384..=524_288).contains(&kdf.memory)
+    if !(8_192..=1_048_576).contains(&kdf.memory)
         || !(1..=20).contains(&kdf.iterations)
-        || !(1..=8).contains(&kdf.parallelism)
+        || !(1..=16).contains(&kdf.parallelism)
     {
         return Err(SyncError::Crypto("Argon2id 参数超出安全允许范围".into()));
     }
@@ -317,6 +319,21 @@ pub fn rotate_vault_key_materials(
     create_vault_material(new_key_version, master_password)
 }
 
+pub fn rewrap_vault_key_with_password(
+    vault_key: &[u8; 32],
+    envelope: &VaultMetadataWire,
+    new_master_password: &str,
+) -> Result<VaultMetadataWire, SyncError> {
+    let (pw_ct, pw_nonce, kdf_salt, kdf_parameters) =
+        wrap_vault_key_with_password(vault_key, envelope.key_version, new_master_password)?;
+    let mut updated = envelope.clone();
+    updated.password_wrapped_key = pw_ct;
+    updated.password_wrap_nonce = pw_nonce;
+    updated.kdf_salt = kdf_salt;
+    updated.kdf_parameters = kdf_parameters;
+    Ok(updated)
+}
+
 pub fn unlock_vault_with_password(
     envelope: &VaultMetadataWire,
     master_password: &str,
@@ -383,29 +400,47 @@ pub fn recover_vault_with_key(
     })
 }
 
+pub fn serialize_sync_document(document: &SyncDocument) -> Result<String, SyncError> {
+    let mut value = serde_json::to_value(document)
+        .map_err(|e| SyncError::Crypto(format!("同步文档序列化失败: {e}")))?;
+    if document.schema_version == 1 {
+        if let Some(servers) = value.get_mut("servers").and_then(Value::as_array_mut) {
+            for srv in servers {
+                if let Some(profile) = srv.get_mut("profile").and_then(Value::as_object_mut) {
+                    profile.remove("groupId");
+                }
+            }
+        }
+    }
+    serde_json::to_string(&value)
+        .map_err(|e| SyncError::Crypto(format!("同步文档序列化失败: {e}")))
+}
+
 pub fn encrypt_sync_document(
     vault_key: &[u8; 32],
     vault_id: &str,
     key_version: u32,
-    document: &SyncDocumentV1,
+    document: &SyncDocument,
 ) -> Result<SyncDocumentEnvelope, SyncError> {
-    let serialized = serde_json::to_string(document)
-        .map_err(|e| SyncError::Crypto(format!("同步文档序列化失败: {e}")))?;
-    if serialized.len() > MAX_SYNC_DOCUMENT_BYTES {
+    if !(SYNC_MIN_SCHEMA_VERSION..=SYNC_SCHEMA_VERSION).contains(&document.schema_version) {
         return Err(SyncError::Validation(format!(
-            "同步文档体积 {:.2} MiB 超过服务端上限 2.00 MiB，请精简数据后重试",
-            serialized.len() as f64 / 1024.0 / 1024.0
+            "不支持写入的同步文档版本 v{}",
+            document.schema_version
+        )));
+    }
+    validate_sync_document(document)?;
+    let serialized = serialize_sync_document(document)?;
+    let decoded_ciphertext_bytes = serialized.len() + SYNC_GCM_TAG_BYTES;
+    if decoded_ciphertext_bytes > MAX_SYNC_DOCUMENT_BYTES {
+        return Err(SyncError::Validation(format!(
+            "加密后的同步文档体积 {:.2} MiB 超过服务端最大配额上限 20.00 MiB，请精简数据后重试",
+            decoded_ciphertext_bytes as f64 / 1024.0 / 1024.0
         )));
     }
     let sv = document.schema_version.to_string();
     let kv = key_version.to_string();
     let aad = build_aad(SYNC_AAD_DOMAIN_DOCUMENT, &[vault_id, &sv, &kv]);
     let boxed = aes_gcm_encrypt(vault_key, serialized.as_bytes(), &aad, None)?;
-    if boxed.ciphertext.len() > MAX_SYNC_DOCUMENT_BYTES {
-        return Err(SyncError::Validation(
-            "加密后的同步文档体积超过服务端 2.00 MiB 限制，请精简数据后重试".into(),
-        ));
-    }
     Ok(SyncDocumentEnvelope {
         revision: None,
         schema_version: document.schema_version,
@@ -424,6 +459,14 @@ pub fn decrypt_sync_document(
     vault_id: &str,
     envelope: &SyncDocumentEnvelope,
 ) -> Result<DecryptedRemoteDocument, SyncError> {
+    if !(SYNC_MIN_SCHEMA_VERSION..=MAX_SYNC_SCHEMA_VERSION_ENVELOPE)
+        .contains(&envelope.schema_version)
+    {
+        return Err(SyncError::Crypto(format!(
+            "远端同步文档信封 schemaVersion 无效：{}",
+            envelope.schema_version
+        )));
+    }
     if !envelope.algorithm.is_empty() && envelope.algorithm != SYNC_AES_ALGORITHM {
         return Err(SyncError::Crypto(format!(
             "不支持的文档加密算法：{}",
@@ -445,14 +488,20 @@ pub fn decrypt_sync_document(
     let Value::Object(map) = parsed else {
         return Err(SyncError::Crypto("远端同步文档结构无效".into()));
     };
-    let version = map
+    let plaintext_version = map
         .get("schemaVersion")
         .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(envelope.schema_version);
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| SyncError::Crypto("远端同步文档缺少有效的 schemaVersion 字段".into()))?;
+    if plaintext_version != envelope.schema_version {
+        return Err(SyncError::Crypto(format!(
+            "远端同步文档外层信封 schemaVersion (v{}) 与明文顶层 schemaVersion (v{}) 不一致",
+            envelope.schema_version, plaintext_version
+        )));
+    }
     Ok(DecryptedRemoteDocument {
-        schema_version: version,
-        read_only_schema: version > SYNC_SCHEMA_VERSION,
+        schema_version: plaintext_version,
+        read_only_schema: plaintext_version > SYNC_SCHEMA_VERSION,
         raw_document: map,
     })
 }
@@ -564,5 +613,162 @@ mod tests {
         let rotated = rotate_vault_key_materials(2, "NewMaster#9999").unwrap();
         assert_eq!(rotated.envelope.key_version, 2);
         assert_ne!(rotated.vault_key.as_ref(), created.vault_key.as_ref());
+
+        // Rewrap vault key keeps keyVersion and recovery key intact while updating master password
+        let rewrapped =
+            rewrap_vault_key_with_password(&rotated.vault_key, &rotated.envelope, "Rewrapped#2026")
+                .unwrap();
+        assert_eq!(rewrapped.key_version, 2);
+        assert_eq!(rewrapped.recovery_wrapped_key, rotated.envelope.recovery_wrapped_key);
+        let unlocked_rewrapped = unlock_vault_with_password(&rewrapped, "Rewrapped#2026").unwrap();
+        assert_eq!(unlocked_rewrapped.as_ref(), rotated.vault_key.as_ref());
+        assert!(unlock_vault_with_password(&rewrapped, "NewMaster#9999").is_err());
+    }
+
+    #[test]
+    fn v2_aad_roundtrip_and_schema_mismatch_and_v3_readonly_protection() {
+        use crate::models::{WireGroup, WirePreferences, WireServer, WireServerProfile};
+
+        let created = create_vault_material(1, "MasterPass#2026!").unwrap();
+        let doc_v2 = SyncDocument {
+            schema_version: 2,
+            updated_at: "2026-12-16T00:00:00.000Z".into(),
+            preferences: WirePreferences {
+                sync_passwords: false,
+                sync_private_keys: false,
+                extra: Map::new(),
+            },
+            servers: vec![
+                WireServer {
+                    profile: WireServerProfile {
+                        id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                        name: "prod-api-01".into(),
+                        host: "10.0.0.10".into(),
+                        port: 22,
+                        username: "root".into(),
+                        auth_type: "password".into(),
+                        host_fingerprint: String::new(),
+                        keepalive: 30,
+                        group_id: Some("770e8400-e29b-41d4-a716-446655440000".into()),
+                        extra: Map::new(),
+                    },
+                    secrets: None,
+                    extra: Map::new(),
+                },
+                WireServer {
+                    profile: WireServerProfile {
+                        id: "550e8400-e29b-41d4-a716-446655440001".into(),
+                        name: "ungrouped-box".into(),
+                        host: "10.0.0.11".into(),
+                        port: 22,
+                        username: "root".into(),
+                        auth_type: "agent".into(),
+                        host_fingerprint: String::new(),
+                        keepalive: 30,
+                        group_id: None,
+                        extra: Map::new(),
+                    },
+                    secrets: None,
+                    extra: Map::new(),
+                },
+            ],
+            tunnels: vec![],
+            groups: vec![WireGroup {
+                id: "770e8400-e29b-41d4-a716-446655440000".into(),
+                name: "生产环境".into(),
+                color: "#4F8CFF".into(),
+                extra: Map::new(),
+            }],
+            extra: Map::new(),
+        };
+
+        // v2 roundtrip preserves explicit null groupId and binds schemaVersion="2" into AAD
+        let env_v2 = encrypt_sync_document(&created.vault_key, "vault-1", 1, &doc_v2).unwrap();
+        assert_eq!(env_v2.schema_version, 2);
+        let dec_v2 = decrypt_sync_document(&created.vault_key, "vault-1", &env_v2).unwrap();
+        assert_eq!(dec_v2.schema_version, 2);
+        assert!(!dec_v2.read_only_schema);
+        let servers_arr = dec_v2.raw_document["servers"].as_array().unwrap();
+        let ungrouped_profile = servers_arr[1]["profile"].as_object().unwrap();
+        assert!(ungrouped_profile.contains_key("groupId"));
+        assert!(ungrouped_profile["groupId"].is_null());
+        assert_eq!(ungrouped_profile["hostFingerprint"].as_str(), Some(""));
+
+        // Tampering outer envelope schemaVersion breaks AAD authentication
+        let mut tampered_env = env_v2.clone();
+        tampered_env.schema_version = 1;
+        assert!(decrypt_sync_document(&created.vault_key, "vault-1", &tampered_env).is_err());
+
+        // Plaintext schemaVersion mismatch against outer envelope must be rejected even with matching AAD
+        let mismatched_plain = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-16T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [],
+            "tunnels": [],
+            "groups": []
+        });
+        let aad_v2 = build_aad(SYNC_AAD_DOMAIN_DOCUMENT, &["vault-1", "2", "1"]);
+        let mismatch_box = aes_gcm_encrypt(
+            &created.vault_key,
+            serde_json::to_string(&mismatched_plain).unwrap().as_bytes(),
+            &aad_v2,
+            None,
+        )
+        .unwrap();
+        let mismatch_env = SyncDocumentEnvelope {
+            revision: Some("1".into()),
+            schema_version: 2,
+            key_version: 1,
+            algorithm: SYNC_AES_ALGORITHM.into(),
+            nonce: mismatch_box.nonce,
+            ciphertext: mismatch_box.ciphertext,
+            ciphertext_hash: mismatch_box.ciphertext_hash,
+            updated_by_device_id: None,
+            updated_at: None,
+        };
+        assert!(decrypt_sync_document(&created.vault_key, "vault-1", &mismatch_env).is_err());
+
+        // Future v3 document triggers read-only protection
+        let future_plain = serde_json::json!({
+            "schemaVersion": 3,
+            "updatedAt": "2027-01-01T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [],
+            "tunnels": [],
+            "groups": []
+        });
+        let aad_v3 = build_aad(SYNC_AAD_DOMAIN_DOCUMENT, &["vault-1", "3", "1"]);
+        let v3_box = aes_gcm_encrypt(
+            &created.vault_key,
+            serde_json::to_string(&future_plain).unwrap().as_bytes(),
+            &aad_v3,
+            None,
+        )
+        .unwrap();
+        let v3_env = SyncDocumentEnvelope {
+            revision: Some("2".into()),
+            schema_version: 3,
+            key_version: 1,
+            algorithm: SYNC_AES_ALGORITHM.into(),
+            nonce: v3_box.nonce,
+            ciphertext: v3_box.ciphertext,
+            ciphertext_hash: v3_box.ciphertext_hash,
+            updated_by_device_id: None,
+            updated_at: None,
+        };
+        let dec_v3 = decrypt_sync_document(&created.vault_key, "vault-1", &v3_env).unwrap();
+        assert_eq!(dec_v3.schema_version, 3);
+        assert!(dec_v3.read_only_schema);
+
+        // Argon2id parameter boundary check (8192 KiB, parallelism 16)
+        let kdf_edge = VaultKdfParameters {
+            algorithm: "argon2id".into(),
+            memory: 8_192,
+            iterations: 1,
+            parallelism: 16,
+        };
+        let salt_b64 = STANDARD.encode([7u8; 16]);
+        assert!(derive_password_kek("edge-pass", &kdf_edge, &salt_b64).is_ok());
     }
 }

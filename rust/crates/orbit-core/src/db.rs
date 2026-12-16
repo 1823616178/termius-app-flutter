@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::models::{
     AppPreferences, AuthKind, Host, HostGroup, HostGroupInput, HostInput, HostSyncExtrasRow,
     KnownHostEntry, LegacyImportResult, SyncAccountPatch, SyncAccountRow, SyncCommitPayload,
-    TunnelRule, TunnelRuleInput, TunnelType,
+    TunnelRule, TunnelRuleInput, TunnelSyncExtrasRow, TunnelType,
 };
 use crate::validation::{
     normalize_ssh_host, validate_host_input, validate_tunnel_input, ValidationError,
@@ -71,6 +71,7 @@ impl OrbitDb {
                 username TEXT NOT NULL,
                 auth TEXT NOT NULL CHECK (auth IN ('password', 'agent')),
                 keepalive INTEGER NOT NULL DEFAULT 30,
+                group_id TEXT,
                 group_name TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
                 favorite INTEGER NOT NULL DEFAULT 0,
@@ -158,10 +159,13 @@ impl OrbitDb {
 
             CREATE TABLE IF NOT EXISTS tunnel_sync_extras (
                 tunnel_id TEXT PRIMARY KEY,
+                raw_tunnel_type TEXT,
                 unknown_extra_json TEXT
             );
             "#,
         )?;
+        ensure_hosts_group_id_and_backfill(&conn)?;
+        ensure_tunnel_sync_extras_raw_type(&conn)?;
         migrate_preserved_tunnels_once(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -176,10 +180,12 @@ impl OrbitDb {
     pub fn list_hosts(&self) -> Result<Vec<Host>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, address, port, username, auth, keepalive, group_name, notes,
-                    favorite, secret_cipher IS NOT NULL, last_used_at, updated_at
-             FROM hosts
-             ORDER BY favorite DESC, COALESCE(last_used_at, '') DESC, name COLLATE NOCASE ASC",
+            "SELECT h.id, h.name, h.address, h.port, h.username, h.auth, h.keepalive,
+                    h.group_id, COALESCE(g.name, h.group_name), h.notes,
+                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at
+             FROM hosts h
+             LEFT JOIN host_groups g ON g.id = h.group_id
+             ORDER BY h.favorite DESC, COALESCE(h.last_used_at, '') DESC, h.name COLLATE NOCASE ASC",
         )?;
         let rows = stmt.query_map([], map_host_row)?;
         let mut result = Vec::new();
@@ -192,9 +198,12 @@ impl OrbitDb {
     pub fn get_host(&self, id: &str) -> Result<Host, DbError> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, name, address, port, username, auth, keepalive, group_name, notes,
-                    favorite, secret_cipher IS NOT NULL, last_used_at, updated_at
-             FROM hosts WHERE id = ?1",
+            "SELECT h.id, h.name, h.address, h.port, h.username, h.auth, h.keepalive,
+                    h.group_id, COALESCE(g.name, h.group_name), h.notes,
+                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at
+             FROM hosts h
+             LEFT JOIN host_groups g ON g.id = h.group_id
+             WHERE h.id = ?1",
             params![id],
             map_host_row,
         )
@@ -233,6 +242,8 @@ impl OrbitDb {
         let group = input.group.trim().to_string();
 
         let conn = self.conn.lock();
+        let (group_id, group_name) =
+            resolve_or_create_host_group(&conn, input.group_id.as_deref(), &group, &now)?;
         let existing_cipher: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT secret_cipher FROM hosts WHERE id = ?1",
@@ -255,9 +266,9 @@ impl OrbitDb {
 
         conn.execute(
             "INSERT INTO hosts (
-                id, name, address, port, username, auth, keepalive, group_name, notes,
+                id, name, address, port, username, auth, keepalive, group_id, group_name, notes,
                 favorite, secret_cipher, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 address = excluded.address,
@@ -265,6 +276,7 @@ impl OrbitDb {
                 username = excluded.username,
                 auth = excluded.auth,
                 keepalive = excluded.keepalive,
+                group_id = excluded.group_id,
                 group_name = excluded.group_name,
                 notes = excluded.notes,
                 favorite = excluded.favorite,
@@ -278,7 +290,8 @@ impl OrbitDb {
                 username,
                 input.auth.as_str(),
                 i64::from(input.keepalive),
-                group,
+                group_id,
+                group_name,
                 input.notes,
                 i64::from(input.favorite),
                 next_cipher,
@@ -290,8 +303,19 @@ impl OrbitDb {
     }
 
     pub fn delete_host(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.conn.lock();
-        let count = conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM tunnel_sync_extras WHERE tunnel_id IN (SELECT id FROM tunnels WHERE host_id = ?1)",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM tunnels WHERE host_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM host_sync_extras WHERE host_id = ?1",
+            params![id],
+        )?;
+        let count = tx.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(count > 0)
     }
 
@@ -330,29 +354,72 @@ impl OrbitDb {
         if name.is_empty() || name.chars().count() > 60 {
             return Err(ValidationError::Invalid("分组名称长度需在 1–60 个字符之间".into()).into());
         }
-        let color = if input.color.trim().is_empty() {
+        let color_raw = input.color.trim();
+        let color = if color_raw.is_empty() {
             "#d4af63".to_string()
+        } else if is_valid_hex_color(color_raw) {
+            color_raw.to_string()
         } else {
-            input.color.trim().to_string()
+            return Err(
+                ValidationError::Invalid("分组颜色需为 6 位十六进制颜色值（如 #4F8CFF）".into())
+                    .into(),
+            );
         };
-        let id = input
+        let requested_id = input
             .id
             .clone()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO host_groups (id, name, color, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                color = excluded.color,
-                updated_at = excluded.updated_at",
-            params![id, name, color, now],
-        )?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let final_id = if let Some(id) = requested_id {
+            tx.execute(
+                "INSERT INTO host_groups (id, name, color, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    color = excluded.color,
+                    updated_at = excluded.updated_at",
+                params![id, name, color, now],
+            )?;
+            tx.execute(
+                "UPDATE hosts SET group_name = ?2 WHERE group_id = ?1",
+                params![id, name],
+            )?;
+            id
+        } else if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM host_groups WHERE name = ?1",
+                params![name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            tx.execute(
+                "UPDATE host_groups SET color = ?2, updated_at = ?3 WHERE id = ?1",
+                params![existing_id, color, now],
+            )?;
+            tx.execute(
+                "UPDATE hosts SET group_id = ?1 WHERE group_id IS NULL AND group_name = ?2",
+                params![existing_id, name],
+            )?;
+            existing_id
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO host_groups (id, name, color, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params![new_id, name, color, now],
+            )?;
+            tx.execute(
+                "UPDATE hosts SET group_id = ?1 WHERE group_id IS NULL AND group_name = ?2",
+                params![new_id, name],
+            )?;
+            new_id
+        };
+        tx.commit()?;
         Ok(HostGroup {
-            id,
+            id: final_id,
             name: name.to_string(),
             color,
             updated_at: now,
@@ -360,8 +427,37 @@ impl OrbitDb {
     }
 
     pub fn delete_group(&self, id: &str) -> Result<bool, DbError> {
-        let conn = self.conn.lock();
-        let count = conn.execute("DELETE FROM host_groups WHERE id = ?1", params![id])?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let existing_name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM host_groups WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(ref name) = existing_name {
+            tx.execute(
+                "UPDATE hosts SET group_id = NULL, group_name = ''
+                 WHERE group_id = ?1 OR (group_id IS NULL AND group_name = ?2)",
+                params![id, name],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE hosts SET group_id = NULL, group_name = '' WHERE group_id = ?1",
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE tunnels SET group_id = NULL WHERE group_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM group_sync_extras WHERE group_id = ?1",
+            params![id],
+        )?;
+        let count = tx.execute("DELETE FROM host_groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(count > 0)
     }
 
@@ -473,17 +569,30 @@ impl OrbitDb {
         Ok(count > 0)
     }
 
-    pub fn list_tunnel_sync_extras(&self) -> Result<HashMap<String, String>, DbError> {
+    pub fn list_tunnel_sync_extras(&self) -> Result<HashMap<String, TunnelSyncExtrasRow>, DbError> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT tunnel_id, unknown_extra_json FROM tunnel_sync_extras")?;
+        let mut stmt = conn.prepare(
+            "SELECT tunnel_id, raw_tunnel_type, unknown_extra_json FROM tunnel_sync_extras",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         let mut map = HashMap::new();
         for row in rows {
-            let (id, extra) = row?;
-            if let Some(json) = extra {
-                map.insert(id, json);
+            let (tunnel_id, raw_tunnel_type, unknown_extra_json) = row?;
+            if raw_tunnel_type.is_some() || unknown_extra_json.is_some() {
+                map.insert(
+                    tunnel_id.clone(),
+                    TunnelSyncExtrasRow {
+                        tunnel_id,
+                        raw_tunnel_type,
+                        unknown_extra_json,
+                    },
+                );
             }
         }
         Ok(map)
@@ -681,6 +790,11 @@ impl OrbitDb {
                     imported_groups += 1;
                 }
             }
+        }
+
+        {
+            let conn = self.conn.lock();
+            backfill_host_group_ids(&conn)?;
         }
 
         Ok(LegacyImportResult {
@@ -888,6 +1002,17 @@ impl OrbitDb {
         self.get_sync_account()
     }
 
+    pub fn clear_sync_account_all(&self) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sync_account", [])?;
+        tx.execute("DELETE FROM host_sync_extras", [])?;
+        tx.execute("DELETE FROM group_sync_extras", [])?;
+        tx.execute("DELETE FROM tunnel_sync_extras", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn mark_sync_pending(&self) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("UPDATE sync_account SET pending_changes = 1 WHERE id = 1", [])?;
@@ -1087,9 +1212,9 @@ impl OrbitDb {
 
             tx.execute(
                 "INSERT INTO hosts (
-                    id, name, address, port, username, auth, keepalive, group_name, notes,
+                    id, name, address, port, username, auth, keepalive, group_id, group_name, notes,
                     favorite, secret_cipher, last_used_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     address = excluded.address,
@@ -1097,6 +1222,8 @@ impl OrbitDb {
                     username = excluded.username,
                     auth = excluded.auth,
                     keepalive = excluded.keepalive,
+                    group_id = excluded.group_id,
+                    group_name = excluded.group_name,
                     secret_cipher = excluded.secret_cipher,
                     updated_at = excluded.updated_at",
                 params![
@@ -1107,6 +1234,7 @@ impl OrbitDb {
                     h.username,
                     h.auth.as_str(),
                     i64::from(h.keepalive),
+                    h.group_id,
                     h.group,
                     h.notes,
                     i64::from(h.favorite),
@@ -1197,13 +1325,14 @@ impl OrbitDb {
                     t.updated_at,
                 ],
             )?;
-            if let Some(extra) = &row.unknown_extra_json {
+            if row.raw_tunnel_type.is_some() || row.unknown_extra_json.is_some() {
                 tx.execute(
-                    "INSERT INTO tunnel_sync_extras (tunnel_id, unknown_extra_json)
-                     VALUES (?1, ?2)
+                    "INSERT INTO tunnel_sync_extras (tunnel_id, raw_tunnel_type, unknown_extra_json)
+                     VALUES (?1, ?2, ?3)
                      ON CONFLICT(tunnel_id) DO UPDATE SET
+                        raw_tunnel_type = excluded.raw_tunnel_type,
                         unknown_extra_json = excluded.unknown_extra_json",
-                    params![t.id, extra],
+                    params![t.id, row.raw_tunnel_type, row.unknown_extra_json],
                 )?;
             } else {
                 tx.execute(
@@ -1450,12 +1579,136 @@ fn map_tunnel_row(row: &rusqlite::Row<'_>) -> Result<TunnelRule, rusqlite::Error
     })
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_or_create_host_group(
+    conn: &Connection,
+    requested_group_id: Option<&str>,
+    typed_name: &str,
+    now: &str,
+) -> Result<(Option<String>, String), DbError> {
+    let clean_id = requested_group_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_name = typed_name.trim();
+
+    if let Some(gid) = clean_id {
+        if let Some(existing_name) = conn
+            .query_row(
+                "SELECT name FROM host_groups WHERE id = ?1",
+                params![gid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if clean_name.is_empty() || clean_name == existing_name {
+                return Ok((Some(gid.to_string()), existing_name));
+            }
+        }
+    }
+
+    if clean_name.is_empty() {
+        return Ok((None, String::new()));
+    }
+
+    if let Some(existing_id) = conn
+        .query_row(
+            "SELECT id FROM host_groups WHERE name = ?1",
+            params![clean_name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok((Some(existing_id), clean_name.to_string()));
+    }
+
+    let new_id = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO host_groups (id, name, color, updated_at) VALUES (?1, ?2, '#d4af63', ?3)",
+        params![new_id, clean_name, now],
+    )?;
+    Ok((Some(new_id), clean_name.to_string()))
+}
+
+fn backfill_host_group_ids(conn: &Connection) -> Result<(), DbError> {
+    let now = Utc::now().to_rfc3339();
+    // Clear dangling group_id values whose referenced group no longer exists.
+    conn.execute(
+        "UPDATE hosts SET group_id = NULL
+         WHERE group_id IS NOT NULL
+           AND group_id NOT IN (SELECT id FROM host_groups)",
+        [],
+    )?;
+    let pending: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, group_name FROM hosts
+             WHERE group_id IS NULL AND TRIM(group_name) != ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        list
+    };
+    for (host_id, raw_name) in pending {
+        let (gid, canonical_name) = resolve_or_create_host_group(conn, None, &raw_name, &now)?;
+        conn.execute(
+            "UPDATE hosts SET group_id = ?2, group_name = ?3 WHERE id = ?1",
+            params![host_id, gid, canonical_name],
+        )?;
+    }
+    // Keep cached group_name aligned with host_groups.name for linked hosts.
+    conn.execute(
+        "UPDATE hosts
+         SET group_name = (SELECT name FROM host_groups WHERE host_groups.id = hosts.group_id)
+         WHERE group_id IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_hosts_group_id_and_backfill(conn: &Connection) -> Result<(), DbError> {
+    if !table_has_column(conn, "hosts", "group_id")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN group_id TEXT", [])?;
+    }
+    backfill_host_group_ids(conn)?;
+    Ok(())
+}
+
+fn ensure_tunnel_sync_extras_raw_type(conn: &Connection) -> Result<(), DbError> {
+    if !table_has_column(conn, "tunnel_sync_extras", "raw_tunnel_type")? {
+        conn.execute(
+            "ALTER TABLE tunnel_sync_extras ADD COLUMN raw_tunnel_type TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {
     let port_raw: i64 = row.get(3)?;
     let auth_raw: String = row.get(5)?;
     let keepalive_raw: i64 = row.get(6)?;
-    let favorite_raw: i64 = row.get(9)?;
-    let has_password_raw: i64 = row.get(10)?;
+    let favorite_raw: i64 = row.get(10)?;
+    let has_password_raw: i64 = row.get(11)?;
     Ok(Host {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -1464,11 +1717,12 @@ fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {
         username: row.get(4)?,
         auth: AuthKind::from_db(&auth_raw),
         keepalive: u32::try_from(keepalive_raw).unwrap_or(30),
-        group: row.get(7)?,
-        notes: row.get(8)?,
+        group_id: row.get(7)?,
+        group: row.get(8)?,
+        notes: row.get(9)?,
         favorite: favorite_raw != 0,
         has_password: has_password_raw != 0,
-        last_used_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        last_used_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }

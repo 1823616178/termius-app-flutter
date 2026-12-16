@@ -33,6 +33,96 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
     super.dispose();
   }
 
+  Future<void> _openEditGroupDialog(HostGroupModel group) async {
+    final nameCtrl = TextEditingController(text: group.name);
+    var color = group.color.isNotEmpty ? group.color : '#d4af63';
+    String? err;
+    try {
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.folderPen,
+              title: '编辑分组',
+              subtitle: '重命名分组将自动同步更新所有归属主机',
+              maxWidth: 420,
+              onClose: () => Navigator.of(ctx).pop(false),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '分组名称',
+                    controller: nameCtrl,
+                    hint: '例如：生产环境',
+                    prefixIcon: LucideIcons.folder,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '标识颜色',
+                    style: TextStyle(color: c.textSecondary, fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      for (final hex in _swatches)
+                        _ColorSwatchDot(
+                          hex: hex,
+                          selected: color.toLowerCase() == hex.toLowerCase(),
+                          onTap: () => setDialogState(() => color = hex),
+                        ),
+                    ],
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final nextName = nameCtrl.text.trim();
+                    if (nextName.isEmpty) {
+                      setDialogState(() => err = '分组名称不能为空');
+                      return;
+                    }
+                    try {
+                      await widget.controller.saveGroup(
+                        id: group.id,
+                        name: nextName,
+                        color: color,
+                      );
+                      if (ctx.mounted) Navigator.of(ctx).pop(true);
+                    } catch (e) {
+                      setDialogState(
+                        () => err = e.toString().replaceFirst('Exception: ', ''),
+                      );
+                    }
+                  },
+                  child: const Text('保存分组'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+      if (saved == true && mounted) {
+        widget.controller.showNotice('分组已更新');
+      }
+    } finally {
+      nameCtrl.dispose();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
@@ -200,7 +290,7 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
                         runSpacing: 8,
                         children: [
                           for (final g in ctrl.groups)
-                            Chip(
+                            InputChip(
                               backgroundColor: c.surface2,
                               side: BorderSide(color: c.borderControl),
                               avatar: CircleAvatar(
@@ -214,6 +304,8 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
                                 g.name,
                                 style: TextStyle(color: c.textPrimary, fontSize: 12),
                               ),
+                              tooltip: '点击重命名或修改分组颜色',
+                              onPressed: () => _openEditGroupDialog(g),
                               onDeleted: () => ctrl.deleteGroup(g.id),
                             ),
                         ],

@@ -31,8 +31,11 @@ use orbit_ssh::{
     LiveSshSession, ProbeSshParams, SshKeepalivePolicy, TrustBroker, TunnelManager, TunnelSpec,
 };
 use orbit_sync::{
-    SyncConflictResolutionItem, SyncLoginInput, SyncPreferencesUpdate, SyncRegisterInput,
-    SyncService, SyncVaultCreateInput, SyncVaultRecoverInput, SyncVaultUnlockInput,
+    SyncChangePasswordInput, SyncChangeVaultPasswordInput, SyncConflictResolutionItem,
+    SyncDeleteAccountInput, SyncDeleteVaultInput, SyncLoginInput, SyncLogoutInput,
+    SyncPreferencesUpdate, SyncRegisterInput, SyncRenameDeviceInput, SyncRevisionsQuery,
+    SyncRotateVaultInput, SyncService, SyncVaultCreateInput, SyncVaultRecoverInput,
+    SyncVaultUnlockInput,
 };
 use orbit_vt::{themes::TerminalAppearance, HeadlessTerminal, SearchQuery, SnapshotEncodeResult};
 use parking_lot::Mutex;
@@ -1155,6 +1158,18 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         }
         "syncGetStatus" => Ok(serde_json::to_value(core.sync.get_status())?),
         "syncGetDefaults" => Ok(serde_json::to_value(core.sync.get_defaults())?),
+        "syncGetServerMeta" => {
+            let server_url = req_str(&payload, "serverUrl")?;
+            let allow_insecure_http = payload
+                .get("allowInsecureHttp")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(serde_json::to_value(
+                core.sync
+                    .fetch_server_meta(&server_url, allow_insecure_http)
+                    .await?,
+            )?)
+        }
         "syncSetBackgrounded" => {
             let bg = payload
                 .get("backgrounded")
@@ -1171,7 +1186,25 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let input: SyncLoginInput = serde_json::from_value(payload)?;
             Ok(serde_json::to_value(core.sync.login(input).await?)?)
         }
-        "syncLogout" => Ok(serde_json::to_value(core.sync.logout().await?)?),
+        "syncLogout" => {
+            let input: SyncLogoutInput = serde_json::from_value(payload).unwrap_or(SyncLogoutInput {
+                revoke_device: true,
+            });
+            Ok(serde_json::to_value(core.sync.logout(input).await?)?)
+        }
+        "syncLogoutAll" => Ok(serde_json::to_value(core.sync.logout_all().await?)?),
+        "syncChangePassword" => {
+            let input: SyncChangePasswordInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(
+                core.sync.change_password(input).await?,
+            )?)
+        }
+        "syncDeleteAccount" => {
+            let input: SyncDeleteAccountInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(
+                core.sync.delete_account(input).await?,
+            )?)
+        }
         "syncCreateVault" => {
             let input: SyncVaultCreateInput = serde_json::from_value(payload)?;
             Ok(serde_json::to_value(core.sync.create_vault(input).await?)?)
@@ -1183,6 +1216,20 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "syncRecoverVault" => {
             let input: SyncVaultRecoverInput = serde_json::from_value(payload)?;
             Ok(serde_json::to_value(core.sync.recover_vault(input).await?)?)
+        }
+        "syncChangeVaultPassword" => {
+            let input: SyncChangeVaultPasswordInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(
+                core.sync.change_vault_master_password(input).await?,
+            )?)
+        }
+        "syncRotateVault" => {
+            let input: SyncRotateVaultInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(core.sync.rotate_vault(input).await?)?)
+        }
+        "syncDeleteVault" => {
+            let input: SyncDeleteVaultInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(core.sync.delete_vault(input).await?)?)
         }
         "syncLockVault" => Ok(serde_json::to_value(core.sync.lock_vault().await?)?),
         "syncNow" => Ok(serde_json::to_value(core.sync.sync_now().await?)?),
@@ -1204,13 +1251,23 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             )?)
         }
         "syncListDevices" => Ok(serde_json::to_value(core.sync.list_devices().await?)?),
+        "syncRenameDevice" => {
+            let input: SyncRenameDeviceInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(core.sync.rename_device(input).await?)?)
+        }
         "syncRevokeDevice" => {
             let device_id = req_str(&payload, "deviceId")?;
             Ok(serde_json::to_value(
                 core.sync.revoke_device(&device_id).await?,
             )?)
         }
-        "syncListRevisions" => Ok(serde_json::to_value(core.sync.list_revisions().await?)?),
+        "syncListRevisions" => {
+            let query: SyncRevisionsQuery = serde_json::from_value(payload).unwrap_or_default();
+            Ok(serde_json::to_value(
+                core.sync.list_revisions_page(query).await?,
+            )?)
+        }
+        "syncClearRevisions" => Ok(serde_json::to_value(core.sync.clear_revisions().await?)?),
         "syncRestoreRevision" => {
             let revision = req_str(&payload, "revision")?;
             Ok(serde_json::to_value(
@@ -1264,6 +1321,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                         AuthKind::Password
                     },
                     keepalive: prefs.ssh_keepalive_interval.min(MAX_KEEPALIVE_SECS),
+                    group_id: None,
                     group: String::new(),
                     notes: String::new(),
                     favorite: false,

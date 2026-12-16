@@ -151,11 +151,35 @@ void main() {
       final host = HostModel.fromJson(saved);
       expect(host.name, 'ffi-test-server');
       expect(host.port, 2222);
+      expect(host.group, 'Staging');
+      expect(host.groupId, isNotNull);
       expect(host.hasPassword, boot.encryptionAvailable);
       expect(
         await bridge.invoke('getHostPassword', {'id': host.id}),
         boot.encryptionAvailable ? 'FfiSecretPassword!99' : null,
       );
+
+      // Rename auto-created group and verify host.group propagates while keeping groupId
+      await bridge.invoke('saveGroup', {
+        'id': host.groupId,
+        'name': 'Staging V2',
+        'color': '#38BDF8',
+      });
+      final renamedHost = HostModel.fromJson(
+        (await bridge.invoke('listHosts', const {}) as List<dynamic>).first
+            as Map<String, dynamic>,
+      );
+      expect(renamedHost.groupId, host.groupId);
+      expect(renamedHost.group, 'Staging V2');
+
+      // Delete group and verify host.groupId / host.group are cleared cleanly
+      await bridge.invoke('deleteGroup', {'id': host.groupId});
+      final ungroupedHost = HostModel.fromJson(
+        (await bridge.invoke('listHosts', const {}) as List<dynamic>).first
+            as Map<String, dynamic>,
+      );
+      expect(ungroupedHost.groupId, isNull);
+      expect(ungroupedHost.group, isEmpty);
 
       final hostsRaw = await bridge.invoke('listHosts', const {}) as List<dynamic>;
       expect(hostsRaw, hasLength(1));
@@ -263,6 +287,16 @@ void main() {
       expect(syncStatus.phase, 'unconfigured');
       expect(syncStatus.signedIn, isFalse);
       expect(syncStatus.syncPasswords, isFalse);
+      expect(syncStatus.supportedSchemaVersion, 2);
+      expect(syncStatus.hostGroupSyncSupported, isTrue);
+
+      await expectLater(
+        bridge.invoke('syncGetServerMeta', {
+          'serverUrl': 'http://sync.example.com',
+          'allowInsecureHttp': false,
+        }),
+        throwsA(isA<Exception>()),
+      );
 
       final syncDefaultsRaw = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
       final syncDefaults = SyncFormDefaultsModel.fromJson(syncDefaultsRaw);

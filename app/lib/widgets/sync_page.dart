@@ -239,6 +239,563 @@ class _SyncPageState extends State<SyncPage> {
     widget.controller.showNotice('恢复密钥已复制到剪贴板，请离线妥善保存');
   }
 
+  Future<void> _probeServerMeta() async {
+    final url = _serverUrlCtrl.text.trim();
+    if (url.isEmpty) return;
+    await widget.controller.fetchSyncServerMeta(
+      url,
+      allowInsecureHttp: _allowInsecureHttp,
+      silent: false,
+    );
+  }
+
+  Future<void> _showRenameDeviceDialog(SyncDeviceModel dev) async {
+    final nameCtrl = TextEditingController(text: dev.name);
+    String? err;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.pencil,
+              title: '重命名设备',
+              subtitle: '${dev.platform} · v${dev.appVersion}',
+              maxWidth: 420,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '设备名称',
+                    controller: nameCtrl,
+                    hint: '例如：办公室 Windows 工作站',
+                    prefixIcon: LucideIcons.laptop,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final next = nameCtrl.text.trim();
+                    if (next.isEmpty) {
+                      setDialogState(() => err = '设备名称不能为空');
+                      return;
+                    }
+                    final ok = await widget.controller.syncRenameDevice(dev.id, next);
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('保存名称'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      nameCtrl.dispose();
+    }
+  }
+
+  Future<void> _showChangePasswordDialog() async {
+    final curCtrl = TextEditingController();
+    final nextCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    String? err;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.keyRound,
+              title: '修改账号登录密码',
+              subtitle: '修改后将撤销所有设备登录会话，需重新登录（不影响保管库主密码）',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '当前登录密码',
+                    controller: curCtrl,
+                    hint: '输入当前账号密码',
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '新登录密码（至少 10 位）',
+                    controller: nextCtrl,
+                    hint: '输入新登录密码',
+                    prefixIcon: LucideIcons.shield,
+                    obscure: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '确认新登录密码',
+                    controller: confirmCtrl,
+                    hint: '再次输入新登录密码',
+                    prefixIcon: LucideIcons.shieldCheck,
+                    obscure: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (curCtrl.text.isEmpty) {
+                      setDialogState(() => err = '请输入当前登录密码');
+                      return;
+                    }
+                    if (nextCtrl.text.length < 10) {
+                      setDialogState(() => err = '新登录密码至少需要 10 位');
+                      return;
+                    }
+                    if (nextCtrl.text != confirmCtrl.text) {
+                      setDialogState(() => err = '两次输入的新密码不一致');
+                      return;
+                    }
+                    final ok = await widget.controller.syncChangePassword(
+                      currentPassword: curCtrl.text,
+                      newPassword: nextCtrl.text,
+                    );
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('确认修改'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      curCtrl.dispose();
+      nextCtrl.dispose();
+      confirmCtrl.dispose();
+    }
+  }
+
+  Future<void> _showLogoutAllConfirmDialog() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出所有设备？'),
+        content: const Text(
+          '将立即吊销该账号下所有设备的会话与刷新令牌（包含当前设备），本地已保存的主机数据不受影响。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认退出全部设备'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await widget.controller.syncLogoutAll();
+    }
+  }
+
+  Future<void> _showDeleteAccountDialog() async {
+    final pwCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    String? err;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.trash2,
+              title: '永久注销同步账号',
+              subtitle: '将不可恢复地删除云端账号、保管库与所有历史快照（本机主机数据保留）',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '当前账号登录密码',
+                    controller: pwCtrl,
+                    hint: '输入账号密码验证身份',
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '确认词（请输入大写 DELETE）',
+                    controller: confirmCtrl,
+                    hint: 'DELETE',
+                    prefixIcon: LucideIcons.triangleAlert,
+                    mono: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: c.error,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () async {
+                    if (pwCtrl.text.isEmpty) {
+                      setDialogState(() => err = '请输入当前账号登录密码');
+                      return;
+                    }
+                    if (confirmCtrl.text.trim() != 'DELETE') {
+                      setDialogState(() => err = '请准确输入大写 DELETE');
+                      return;
+                    }
+                    final ok = await widget.controller.syncDeleteAccount(
+                      currentPassword: pwCtrl.text,
+                      confirmation: confirmCtrl.text.trim(),
+                    );
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('确认永久注销'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      pwCtrl.dispose();
+      confirmCtrl.dispose();
+    }
+  }
+
+  Future<void> _showChangeVaultPasswordDialog() async {
+    final accountPwCtrl = TextEditingController();
+    final masterPwCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    String? err;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.shield,
+              title: '修改保管库主密码',
+              subtitle: '用新主密码重新包裹当前 Vault Key，不改变密钥版本、恢复密钥与历史记录',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '当前账号登录密码',
+                    controller: accountPwCtrl,
+                    hint: '用于服务端身份校验',
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '新保管库主密码（至少 8 位）',
+                    controller: masterPwCtrl,
+                    hint: '输入新的保管库主密码',
+                    prefixIcon: LucideIcons.shield,
+                    obscure: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '确认新保管库主密码',
+                    controller: confirmCtrl,
+                    hint: '再次输入新主密码',
+                    prefixIcon: LucideIcons.shieldCheck,
+                    obscure: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (accountPwCtrl.text.isEmpty) {
+                      setDialogState(() => err = '请输入当前账号登录密码');
+                      return;
+                    }
+                    if (masterPwCtrl.text.length < 8) {
+                      setDialogState(() => err = '新保管库主密码至少需要 8 位');
+                      return;
+                    }
+                    if (masterPwCtrl.text != confirmCtrl.text) {
+                      setDialogState(() => err = '两次输入的新主密码不一致');
+                      return;
+                    }
+                    final ok = await widget.controller.syncChangeVaultPassword(
+                      currentAccountPassword: accountPwCtrl.text,
+                      newMasterPassword: masterPwCtrl.text,
+                    );
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('更新主密码'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      accountPwCtrl.dispose();
+      masterPwCtrl.dispose();
+      confirmCtrl.dispose();
+    }
+  }
+
+  Future<void> _showRotateVaultDialog() async {
+    final accountPwCtrl = TextEditingController();
+    final masterPwCtrl = TextEditingController();
+    String? err;
+    final st = widget.controller.syncStatus;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.refreshCcw,
+              title: '轮换保管库密钥 (v${st.keyVersion} → v${st.keyVersion + 1})',
+              subtitle: '生成全新 Vault Key 与恢复密钥并重新加密云端文档，旧历史快照将被清空',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '当前账号登录密码',
+                    controller: accountPwCtrl,
+                    hint: '用于服务端身份校验',
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '保管库主密码（至少 8 位）',
+                    controller: masterPwCtrl,
+                    hint: '用于包裹新生成的 Vault Key',
+                    prefixIcon: LucideIcons.shield,
+                    obscure: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (accountPwCtrl.text.isEmpty) {
+                      setDialogState(() => err = '请输入当前账号登录密码');
+                      return;
+                    }
+                    if (masterPwCtrl.text.length < 8) {
+                      setDialogState(() => err = '保管库主密码至少需要 8 位');
+                      return;
+                    }
+                    final ok = await widget.controller.syncRotateVault(
+                      currentAccountPassword: accountPwCtrl.text,
+                      newMasterPassword: masterPwCtrl.text,
+                    );
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('确认轮换密钥'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      accountPwCtrl.dispose();
+      masterPwCtrl.dispose();
+    }
+  }
+
+  Future<void> _showDeleteVaultDialog() async {
+    final accountPwCtrl = TextEditingController();
+    String? err;
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.trash2,
+              title: '删除云端加密保管库',
+              subtitle: '将清空云端所有密文同步文档与历史快照（本机主机、分组与隧道不受影响）',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  OrbitDialogField(
+                    label: '当前账号登录密码',
+                    controller: accountPwCtrl,
+                    hint: '输入账号登录密码以确认删除',
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: c.error,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () async {
+                    if (accountPwCtrl.text.isEmpty) {
+                      setDialogState(() => err = '请输入当前账号登录密码');
+                      return;
+                    }
+                    final ok = await widget.controller.syncDeleteVault(
+                      currentAccountPassword: accountPwCtrl.text,
+                    );
+                    if (ok && ctx.mounted) {
+                      Navigator.of(ctx).pop();
+                    } else if (ctx.mounted) {
+                      setDialogState(() => err = widget.controller.syncActionError);
+                    }
+                  },
+                  child: const Text('确认删除保管库'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      accountPwCtrl.dispose();
+    }
+  }
+
+  Future<void> _showClearRevisionsConfirmDialog() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空所有历史快照？'),
+        content: const Text(
+          '仅清空云端历史版本记录以释放配额，不会影响当前最新的云端同步文档和本机数据。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('确认清空历史'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      await widget.controller.syncClearRevisions();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
@@ -366,6 +923,26 @@ class _SyncPageState extends State<SyncPage> {
                     ],
                   ),
                   const SizedBox(height: 16),
+
+                  // Server meta banners (GET /api/v1/meta)
+                  if (ctrl.syncServerMeta?.maintenanceMode == true) ...[
+                    _BannerBox(
+                      color: c.warning,
+                      icon: LucideIcons.wrench,
+                      title: '同步服务器维护中',
+                      body: '服务端当前处于维护模式，写操作（上传、轮换、回滚、清空历史）暂不可用，请稍后重试。',
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                  if ((ctrl.syncServerMeta?.clientAnnouncement.trim().isNotEmpty ?? false)) ...[
+                    _BannerBox(
+                      color: c.accentSecondary,
+                      icon: LucideIcons.megaphone,
+                      title: '服务端公告',
+                      body: ctrl.syncServerMeta!.clientAnnouncement.trim(),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
 
                   // Error banner
                   if (errorMsg != null && errorMsg.isNotEmpty) ...[
@@ -539,7 +1116,7 @@ class _SyncPageState extends State<SyncPage> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            '当前同步范围（Phase 1 SSH / SFTP）：${ctrl.hosts.length} 台 SSH 主机（其中 $savedPasswordCount 台已保存密码）· ${ctrl.groups.length} 个分组。其他客户端的端口转发隧道与私钥字段将在同步时自动无损保留。',
+                            '当前同步范围（协议 v${st.supportedSchemaVersion}）：${ctrl.hosts.length} 台 SSH 主机（含主机分组归属，其中 $savedPasswordCount 台已保存密码）· ${ctrl.groups.length} 个分组 · ${ctrl.tunnels.length} 条端口转发隧道。其他客户端的私钥与中继隧道字段将在同步时自动无损保留。',
                             style: TextStyle(
                               color: c.textSecondary,
                               fontSize: 12.5,
@@ -591,13 +1168,28 @@ class _SyncPageState extends State<SyncPage> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                OrbitDialogField(
-                  label: '同步服务器地址',
-                  controller: _serverUrlCtrl,
-                  hint: 'https://sync.example.com',
-                  prefixIcon: LucideIcons.globe,
-                  mono: true,
-                  onChanged: (_) => setState(() {}),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: OrbitDialogField(
+                        label: '同步服务器地址',
+                        controller: _serverUrlCtrl,
+                        hint: 'https://sync.example.com',
+                        prefixIcon: LucideIcons.globe,
+                        mono: true,
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: (busy || _serverUrlCtrl.text.trim().isEmpty)
+                          ? null
+                          : _probeServerMeta,
+                      icon: const Icon(LucideIcons.radar, size: 13.5),
+                      label: const Text('检测'),
+                    ),
+                  ],
                 ),
                 AnimatedSize(
                   duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
@@ -693,12 +1285,32 @@ class _SyncPageState extends State<SyncPage> {
                   child: _authMode == 'register'
                       ? Padding(
                           padding: const EdgeInsets.only(top: 12),
-                          child: OrbitDialogField(
-                            label: '邀请码（如服务端开启）',
-                            controller: _inviteCodeCtrl,
-                            hint: '可选，8–64 位',
-                            prefixIcon: LucideIcons.ticket,
-                            mono: true,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (ctrl.syncServerMeta != null &&
+                                  !ctrl.syncServerMeta!.registrationEnabled) ...[
+                                _BannerBox(
+                                  color: c.warning,
+                                  icon: LucideIcons.ban,
+                                  title: '服务端未开放注册',
+                                  body: '当前同步服务器已关闭新账号注册，请使用已有账号登录或联系管理员。',
+                                ),
+                                const SizedBox(height: 10),
+                              ],
+                              OrbitDialogField(
+                                label: ctrl.syncServerMeta?.invitationRequired == true
+                                    ? '邀请码（服务端必填）'
+                                    : '邀请码（如服务端开启）',
+                                controller: _inviteCodeCtrl,
+                                hint: ctrl.syncServerMeta?.invitationRequired == true
+                                    ? '请输入管理员提供的邀请码'
+                                    : '可选，8–64 位',
+                                prefixIcon: LucideIcons.ticket,
+                                mono: true,
+                                required: ctrl.syncServerMeta?.invitationRequired == true,
+                              ),
+                            ],
                           ),
                         )
                       : const SizedBox.shrink(),
@@ -834,10 +1446,35 @@ class _SyncPageState extends State<SyncPage> {
                   ],
                 ),
                 const SizedBox(height: 14),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : ctrl.syncLogout,
-                  icon: const Icon(LucideIcons.logOut, size: 14),
-                  label: const Text('退出登录'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : () => ctrl.syncLogout(revokeDevice: true),
+                      icon: const Icon(LucideIcons.logOut, size: 14),
+                      label: const Text('退出登录'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : _showLogoutAllConfirmDialog,
+                      icon: const Icon(LucideIcons.monitorOff, size: 14),
+                      label: const Text('退出全部设备'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : _showChangePasswordDialog,
+                      icon: const Icon(LucideIcons.keyRound, size: 14),
+                      label: const Text('修改登录密码'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : _showDeleteAccountDialog,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: c.error,
+                        side: BorderSide(color: c.error.withValues(alpha: 0.45)),
+                      ),
+                      icon: Icon(LucideIcons.trash2, size: 14, color: c.error),
+                      label: const Text('注销账号'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -981,6 +1618,10 @@ class _SyncPageState extends State<SyncPage> {
                         _MetaRow(
                           '密钥版本',
                           'v${st.keyVersion} (AES-256-GCM + Argon2id)',
+                        ),
+                        _MetaRow(
+                          '同步协议',
+                          'SyncDocument v${st.supportedSchemaVersion}（含主机分组与隧道）',
                         ),
                         const SizedBox(height: 10),
                         // Cloud Password Sync Highlight Box
@@ -1158,10 +1799,35 @@ class _SyncPageState extends State<SyncPage> {
                           ],
                         ),
                         const SizedBox(height: 12),
-                        OutlinedButton.icon(
-                          onPressed: busy ? null : ctrl.syncLockVault,
-                          icon: const Icon(LucideIcons.lock, size: 14),
-                          label: const Text('立即锁定保管库'),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: busy ? null : ctrl.syncLockVault,
+                              icon: const Icon(LucideIcons.lock, size: 14),
+                              label: const Text('立即锁定'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: busy ? null : _showChangeVaultPasswordDialog,
+                              icon: const Icon(LucideIcons.shield, size: 14),
+                              label: const Text('修改主密码'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: busy ? null : _showRotateVaultDialog,
+                              icon: const Icon(LucideIcons.refreshCcw, size: 14),
+                              label: const Text('轮换密钥'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: busy ? null : _showDeleteVaultDialog,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: c.error,
+                                side: BorderSide(color: c.error.withValues(alpha: 0.45)),
+                              ),
+                              icon: Icon(LucideIcons.trash2, size: 14, color: c.error),
+                              label: const Text('删除云端保管库'),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -1340,6 +2006,16 @@ class _SyncPageState extends State<SyncPage> {
                     : const Icon(LucideIcons.refreshCw, size: 13),
                 label: const Text('刷新'),
               ),
+              if (_manageTab == 'revisions' && ctrl.syncRevisions.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: busy ? null : _showClearRevisionsConfirmDialog,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: c.error,
+                    side: BorderSide(color: c.error.withValues(alpha: 0.45)),
+                  ),
+                  icon: Icon(LucideIcons.trash2, size: 13, color: c.error),
+                  label: const Text('清空历史'),
+                ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1406,11 +2082,24 @@ class _SyncPageState extends State<SyncPage> {
                                   ],
                                 ),
                               ),
+                              IconButton(
+                                icon: Icon(
+                                  LucideIcons.pencil,
+                                  size: 15,
+                                  color: busy ? c.textMuted : c.textSecondary,
+                                ),
+                                tooltip: '重命名设备',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: busy
+                                    ? null
+                                    : () => _showRenameDeviceDialog(dev),
+                              ),
+                              const SizedBox(width: 4),
                               OutlinedButton(
                                 onPressed: busy
                                     ? null
                                     : () => dev.current
-                                        ? ctrl.syncLogout()
+                                        ? ctrl.syncLogout(revokeDevice: true)
                                         : ctrl.syncRevokeDevice(dev.id),
                                 child: Text(dev.current ? '退出登录' : '吊销会话'),
                               ),
@@ -1452,7 +2141,7 @@ class _SyncPageState extends State<SyncPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      'rev-${rev.revision} (密钥 v${rev.keyVersion})',
+                                      'rev-${rev.revision} · 协议 v${rev.schemaVersion} · 密钥 v${rev.keyVersion}',
                                       style: TextStyle(
                                         color: c.textPrimary,
                                         fontSize: 13,
@@ -1477,6 +2166,24 @@ class _SyncPageState extends State<SyncPage> {
                                 child: const Text('恢复此版本'),
                               ),
                             ],
+                          ),
+                        ),
+                      if (ctrl.syncRevisionsHasMore)
+                        Align(
+                          alignment: Alignment.center,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: OutlinedButton.icon(
+                              onPressed: ctrl.syncRevisionsLoadingMore
+                                  ? null
+                                  : ctrl.loadMoreSyncRevisions,
+                              icon: ctrl.syncRevisionsLoadingMore
+                                  ? const OrbitMini3dIndicator(size: 13)
+                                  : const Icon(LucideIcons.chevronsDown, size: 13.5),
+                              label: Text(
+                                ctrl.syncRevisionsLoadingMore ? '正在加载更多...' : '加载更多历史快照',
+                              ),
+                            ),
                           ),
                         ),
                     ],

@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use orbit_core::models::{AuthKind, Host, HostGroup};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::models::{
-    SyncConflict, SyncDocumentV1, SyncError, WireGroup, WirePreferences, WireServer,
-    WireServerProfile, WireServerSecrets, WireTunnel, MAX_PRIVATE_KEY_BYTES, MAX_SYNC_HOSTS,
-    SYNC_SCHEMA_VERSION,
+    SyncConflict, SyncDocument, SyncError, WireGroup, WirePreferences, WireServer,
+    WireServerProfile, WireServerSecrets, WireTunnel, MAX_PRIVATE_KEY_BYTES, MAX_SYNC_GROUPS,
+    MAX_SYNC_HOSTS, MAX_SYNC_TUNNELS, SYNC_MIN_SCHEMA_VERSION, SYNC_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -54,7 +55,7 @@ pub struct RemoteHostFingerprint {
 
 #[derive(Debug, Clone)]
 pub struct MergeResult {
-    pub merged: SyncDocumentV1,
+    pub merged: SyncDocument,
     pub conflicts: Vec<SyncConflict>,
     pub needs_upload: bool,
     pub local_host_updates: Vec<LocalMergedHost>,
@@ -94,7 +95,7 @@ pub fn canonical_equals<T: serde::Serialize>(a: &T, b: &T) -> bool {
     canonical_json(a) == canonical_json(b)
 }
 
-pub fn documents_logically_equal(a: &SyncDocumentV1, b: &SyncDocumentV1) -> bool {
+pub fn documents_logically_equal(a: &SyncDocument, b: &SyncDocument) -> bool {
     let mut ca = a.clone();
     let mut cb = b.clone();
     ca.updated_at.clear();
@@ -106,6 +107,164 @@ pub fn documents_logically_equal(a: &SyncDocumentV1, b: &SyncDocumentV1) -> bool
     ca.tunnels.sort_by(|x, y| x.id.cmp(&y.id));
     cb.tunnels.sort_by(|x, y| x.id.cmp(&y.id));
     canonical_equals(&ca, &cb)
+}
+
+pub fn normalize_wire_tunnel_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "r" | "remote" => "remote".to_string(),
+        "d" | "dynamic" | "socks5" => "dynamic".to_string(),
+        "relay" => "relay".to_string(),
+        _ => "local".to_string(),
+    }
+}
+
+fn normalize_wire_auth_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "password" => "password".to_string(),
+        "agent" => "agent".to_string(),
+        "key" => "key".to_string(),
+        _ => "password".to_string(),
+    }
+}
+
+pub fn validate_sync_document(doc: &SyncDocument) -> Result<(), SyncError> {
+    if !(SYNC_MIN_SCHEMA_VERSION..=SYNC_SCHEMA_VERSION).contains(&doc.schema_version) {
+        return Err(SyncError::Validation(format!(
+            "不支持的同步文档版本 v{}",
+            doc.schema_version
+        )));
+    }
+    if doc.servers.len() > MAX_SYNC_HOSTS {
+        return Err(SyncError::Validation(format!(
+            "同步主机数量 {} 超出上限 {MAX_SYNC_HOSTS}",
+            doc.servers.len()
+        )));
+    }
+    if doc.tunnels.len() > MAX_SYNC_TUNNELS {
+        return Err(SyncError::Validation(format!(
+            "同步隧道数量 {} 超出上限 {MAX_SYNC_TUNNELS}",
+            doc.tunnels.len()
+        )));
+    }
+    if doc.groups.len() > MAX_SYNC_GROUPS {
+        return Err(SyncError::Validation(format!(
+            "同步分组数量 {} 超出上限 {MAX_SYNC_GROUPS}",
+            doc.groups.len()
+        )));
+    }
+
+    let mut group_ids = BTreeSet::new();
+    for g in &doc.groups {
+        if g.id.trim().is_empty() {
+            return Err(SyncError::Validation("同步分组缺少有效的 id".into()));
+        }
+        if !group_ids.insert(g.id.as_str()) {
+            return Err(SyncError::Validation(format!("同步分组 id 重复：{}", g.id)));
+        }
+        if g.name.trim().is_empty() {
+            return Err(SyncError::Validation(format!(
+                "同步分组 {} 名称不能为空",
+                g.id
+            )));
+        }
+        if !is_hex_color(&g.color) {
+            return Err(SyncError::Validation(format!(
+                "同步分组 {} 颜色格式无效：{}",
+                g.name, g.color
+            )));
+        }
+    }
+
+    let mut server_ids = BTreeSet::new();
+    for s in &doc.servers {
+        let p = &s.profile;
+        if p.id.trim().is_empty() {
+            return Err(SyncError::Validation("同步主机缺少有效的 id".into()));
+        }
+        if !server_ids.insert(p.id.as_str()) {
+            return Err(SyncError::Validation(format!("同步主机 id 重复：{}", p.id)));
+        }
+        if p.name.trim().is_empty() || p.host.trim().is_empty() || p.username.trim().is_empty() {
+            return Err(SyncError::Validation(format!(
+                "同步主机 {} 缺少必填连接字段",
+                p.id
+            )));
+        }
+        if p.port == 0 {
+            return Err(SyncError::Validation(format!(
+                "同步主机 {} 端口无效",
+                p.name
+            )));
+        }
+        if p.keepalive > 3600 {
+            return Err(SyncError::Validation(format!(
+                "同步主机 {} 保活间隔超出 0~3600 范围",
+                p.name
+            )));
+        }
+        if !matches!(p.auth_type.as_str(), "password" | "key" | "agent") {
+            return Err(SyncError::Validation(format!(
+                "同步主机 {} 认证方式无效：{}",
+                p.name, p.auth_type
+            )));
+        }
+        if doc.schema_version >= 2 {
+            if let Some(gid) = p.group_id.as_deref() {
+                if !group_ids.contains(gid) {
+                    return Err(SyncError::Validation(format!(
+                        "同步主机 {} 引用了不存在的分组 {gid}",
+                        p.name
+                    )));
+                }
+            }
+        }
+        if let Some(pk) = s.secrets.as_ref().and_then(|m| m.get("privateKey")) {
+            if pk.len() > MAX_PRIVATE_KEY_BYTES {
+                return Err(SyncError::Validation(format!(
+                    "主机 {} 的私钥体积超过 256 KiB 限制",
+                    p.name
+                )));
+            }
+        }
+    }
+
+    let mut tunnel_ids = BTreeSet::new();
+    for t in &doc.tunnels {
+        if t.id.trim().is_empty() {
+            return Err(SyncError::Validation("同步隧道缺少有效的 id".into()));
+        }
+        if !tunnel_ids.insert(t.id.as_str()) {
+            return Err(SyncError::Validation(format!("同步隧道 id 重复：{}", t.id)));
+        }
+        if !server_ids.contains(t.server_id.as_str()) {
+            return Err(SyncError::Validation(format!(
+                "同步隧道 {} 引用了不存在的主机 {}",
+                t.name, t.server_id
+            )));
+        }
+        if let Some(gid) = t.group_id.as_deref() {
+            if !group_ids.contains(gid) {
+                return Err(SyncError::Validation(format!(
+                    "同步隧道 {} 引用了不存在的分组 {gid}",
+                    t.name
+                )));
+            }
+        }
+        if !matches!(t.tunnel_type.as_str(), "local" | "remote" | "dynamic" | "relay") {
+            return Err(SyncError::Validation(format!(
+                "同步隧道 {} 类型无效：{}",
+                t.name, t.tunnel_type
+            )));
+        }
+        if t.tunnel_type == "relay" && !server_ids.contains(t.dest_server_id.as_str()) {
+            return Err(SyncError::Validation(format!(
+                "中继隧道 {} 引用了不存在的目标主机 {}",
+                t.name, t.dest_server_id
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn strip_keys(map: &Map<String, Value>, skip: &[&str]) -> Map<String, Value> {
@@ -151,13 +310,39 @@ pub fn strip_password_from_secrets(secrets: Option<&WireServerSecrets>) -> Optio
 pub fn build_local_wire_document(
     source: &LocalSyncSource,
     updated_at: &str,
-) -> Result<SyncDocumentV1, SyncError> {
+) -> Result<SyncDocument, SyncError> {
     if source.hosts.len() > MAX_SYNC_HOSTS {
         return Err(SyncError::Validation(format!(
             "同步主机数量 {} 超出上限 {MAX_SYNC_HOSTS}",
             source.hosts.len()
         )));
     }
+
+    let mut sorted_groups = source.groups.clone();
+    sorted_groups.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut groups: Vec<WireGroup> = sorted_groups
+        .into_iter()
+        .map(|g| {
+            let extra = source.group_extras.get(&g.id).cloned().unwrap_or_default();
+            let color = if is_hex_color(g.color.trim()) {
+                g.color.trim().to_string()
+            } else {
+                "#d4af63".to_string()
+            };
+            WireGroup {
+                id: g.id,
+                name: g.name,
+                color,
+                extra,
+            }
+        })
+        .collect();
+
+    let mut group_ids: BTreeSet<String> = groups.iter().map(|g| g.id.clone()).collect();
+    let mut group_id_by_name: HashMap<String, String> = groups
+        .iter()
+        .map(|g| (g.name.trim().to_string(), g.id.clone()))
+        .collect();
 
     let mut sorted_hosts = source.hosts.clone();
     sorted_hosts.sort_by(|a, b| a.id.cmp(&b.id));
@@ -179,16 +364,45 @@ pub fn build_local_wire_document(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
-            });
+            })
+            .unwrap_or_default();
         profile_extra.remove("hostFingerprint");
 
         let auth_type = if host.auth == AuthKind::Password {
             "password".to_string()
         } else {
             extras
-                .and_then(|e| e.raw_auth_type.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "key".to_string())
+                .and_then(|e| e.raw_auth_type.as_deref())
+                .filter(|s| matches!(*s, "key" | "agent"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "agent".to_string())
+        };
+
+        let resolved_group_id = if let Some(gid) = host
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && group_ids.contains(*s))
+        {
+            Some(gid.to_string())
+        } else {
+            let trimmed_name = host.group.trim();
+            if trimmed_name.is_empty() {
+                None
+            } else if let Some(existing_id) = group_id_by_name.get(trimmed_name) {
+                Some(existing_id.clone())
+            } else {
+                let new_id = Uuid::new_v4().to_string();
+                groups.push(WireGroup {
+                    id: new_id.clone(),
+                    name: trimmed_name.to_string(),
+                    color: "#d4af63".to_string(),
+                    extra: Map::new(),
+                });
+                group_ids.insert(new_id.clone());
+                group_id_by_name.insert(trimmed_name.to_string(), new_id.clone());
+                Some(new_id)
+            }
         };
 
         let mut next_secrets = extras.map(|e| e.secrets.clone()).unwrap_or_default();
@@ -222,6 +436,7 @@ pub fn build_local_wire_document(
                 auth_type,
                 host_fingerprint: fp,
                 keepalive: host.keepalive,
+                group_id: resolved_group_id,
                 extra: profile_extra,
             },
             secrets: sanitize_secrets(next_secrets),
@@ -229,25 +444,32 @@ pub fn build_local_wire_document(
         });
     }
 
-    let mut sorted_groups = source.groups.clone();
-    sorted_groups.sort_by(|a, b| a.id.cmp(&b.id));
-    let groups: Vec<WireGroup> = sorted_groups
-        .into_iter()
-        .map(|g| {
-            let extra = source.group_extras.get(&g.id).cloned().unwrap_or_default();
-            WireGroup {
-                id: g.id,
-                name: g.name,
-                color: g.color,
-                extra,
+    groups.sort_by(|a, b| a.id.cmp(&b.id));
+    let server_ids: BTreeSet<&str> = servers.iter().map(|s| s.profile.id.as_str()).collect();
+
+    let mut tunnels: Vec<WireTunnel> = source
+        .preserved_tunnels
+        .iter()
+        .cloned()
+        .filter_map(|mut t| {
+            t.tunnel_type = normalize_wire_tunnel_type(&t.tunnel_type);
+            if !server_ids.contains(t.server_id.as_str()) {
+                return None;
             }
+            if t.tunnel_type == "relay" && !server_ids.contains(t.dest_server_id.as_str()) {
+                return None;
+            }
+            if let Some(ref gid) = t.group_id {
+                if !group_ids.contains(gid) {
+                    t.group_id = None;
+                }
+            }
+            Some(t)
         })
         .collect();
-
-    let mut tunnels = source.preserved_tunnels.clone();
     tunnels.sort_by(|a, b| a.id.cmp(&b.id));
 
-    Ok(SyncDocumentV1 {
+    let doc = SyncDocument {
         schema_version: SYNC_SCHEMA_VERSION,
         updated_at: updated_at.to_string(),
         preferences: WirePreferences {
@@ -259,10 +481,19 @@ pub fn build_local_wire_document(
         tunnels,
         groups,
         extra: source.doc_extra.clone(),
-    })
+    };
+    validate_sync_document(&doc)?;
+    Ok(doc)
 }
 
-pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -> SyncDocumentV1 {
+pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -> SyncDocument {
+    let raw_schema_version = raw
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= SYNC_MIN_SCHEMA_VERSION)
+        .unwrap_or(SYNC_MIN_SCHEMA_VERSION);
+
     let raw_prefs = raw
         .get("preferences")
         .and_then(Value::as_object)
@@ -332,16 +563,28 @@ pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -
                 .filter(|s| !s.is_empty())
                 .unwrap_or("root")
                 .to_string();
-            let auth_type = raw_profile
-                .get("authType")
-                .and_then(Value::as_str)
-                .unwrap_or("password")
-                .to_string();
+            let auth_type = normalize_wire_auth_type(
+                raw_profile
+                    .get("authType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("password"),
+            );
             let host_fingerprint = raw_profile
                 .get("hostFingerprint")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .unwrap_or("")
+                .to_string();
+            // v1 documents do not carry host groupId -> normalize in-memory to None (null).
+            let group_id = if raw_schema_version >= 2 {
+                raw_profile
+                    .get("groupId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            };
 
             let profile_extra = strip_keys(
                 raw_profile,
@@ -404,6 +647,7 @@ pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -
                     auth_type,
                     host_fingerprint,
                     keepalive,
+                    group_id,
                     extra: profile_extra,
                 },
                 secrets: sanitize_secrets(raw_secrets),
@@ -472,13 +716,12 @@ pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -
                 group_id: obj
                     .get("groupId")
                     .and_then(Value::as_str)
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string),
-                tunnel_type: obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("L")
-                    .to_string(),
+                tunnel_type: normalize_wire_tunnel_type(
+                    obj.get("type").and_then(Value::as_str).unwrap_or("local"),
+                ),
                 listen_host: obj
                     .get("listenHost")
                     .and_then(Value::as_str)
@@ -528,8 +771,8 @@ pub fn normalize_remote_document(raw: &Map<String, Value>, fallback_now: &str) -
         .unwrap_or(fallback_now)
         .to_string();
 
-    SyncDocumentV1 {
-        schema_version: SYNC_SCHEMA_VERSION,
+    SyncDocument {
+        schema_version: raw_schema_version,
         updated_at,
         preferences,
         servers,
@@ -651,11 +894,22 @@ where
     local_val
 }
 
+fn format_group_display(group_id: Option<&str>, group_names: &HashMap<String, String>) -> String {
+    match group_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "未分组".to_string(),
+        Some(gid) => group_names
+            .get(gid)
+            .cloned()
+            .unwrap_or_else(|| gid.to_string()),
+    }
+}
+
 fn merge_server(
     base: Option<&WireServer>,
     local: &WireServer,
     remote: &WireServer,
     has_base: bool,
+    group_names: &HashMap<String, String>,
     conflicts: &mut Vec<SyncConflict>,
     resolutions: &HashMap<String, String>,
 ) -> WireServer {
@@ -727,26 +981,44 @@ fn merge_server(
     let mut next_secrets = WireServerSecrets::new();
     if let Some(rs) = remote.secrets.as_ref() {
         for (k, v) in rs {
-            if !matches!(k.as_str(), "password" | "passphrase" | "privateKey") {
+            if !matches!(
+                k.as_str(),
+                "password"
+                    | "passphrase"
+                    | "privateKey"
+                    | "privateKeyEncoding"
+                    | "privateKeyFormat"
+                    | "privateKeyFingerprint"
+            ) {
                 next_secrets.insert(k.clone(), v.clone());
             }
         }
     }
     if let Some(ls) = local.secrets.as_ref() {
         for (k, v) in ls {
-            if !matches!(k.as_str(), "password" | "passphrase" | "privateKey") {
+            if !matches!(
+                k.as_str(),
+                "password"
+                    | "passphrase"
+                    | "privateKey"
+                    | "privateKeyEncoding"
+                    | "privateKeyFormat"
+                    | "privateKeyFingerprint"
+            ) {
                 next_secrets.insert(k.clone(), v.clone());
             }
         }
     }
-    if let Some(src) = secret_src {
-        for k in [
-            "privateKeyEncoding",
-            "privateKeyFormat",
-            "privateKeyFingerprint",
-        ] {
-            if let Some(v) = src.get(k) {
-                next_secrets.insert(k.to_string(), v.clone());
+    if !merged_pk.is_empty() {
+        if let Some(src) = secret_src {
+            for k in [
+                "privateKeyEncoding",
+                "privateKeyFormat",
+                "privateKeyFingerprint",
+            ] {
+                if let Some(v) = src.get(k) {
+                    next_secrets.insert(k.to_string(), v.clone());
+                }
             }
         }
     }
@@ -820,7 +1092,7 @@ fn merge_server(
             local.profile.host_fingerprint.clone(),
             remote.profile.host_fingerprint.clone(),
             false,
-            |v| v.clone().unwrap_or_default(),
+            |v| v.clone(),
         ),
         keepalive: merge_field(
             &mut ctx,
@@ -831,6 +1103,16 @@ fn merge_server(
             remote.profile.keepalive,
             false,
             |v| v.to_string(),
+        ),
+        group_id: merge_field(
+            &mut ctx,
+            "groupId",
+            "所属分组",
+            base.map(|b| &b.profile.group_id),
+            local.profile.group_id.clone(),
+            remote.profile.group_id.clone(),
+            false,
+            |v| format_group_display(v.as_deref(), group_names),
         ),
         extra: merge_extra_maps(&remote.profile.extra, &local.profile.extra),
     };
@@ -894,6 +1176,7 @@ fn merge_tunnel(
     local: &WireTunnel,
     remote: &WireTunnel,
     has_base: bool,
+    group_names: &HashMap<String, String>,
     conflicts: &mut Vec<SyncConflict>,
     resolutions: &HashMap<String, String>,
 ) -> WireTunnel {
@@ -940,7 +1223,7 @@ fn merge_tunnel(
             local.group_id.clone(),
             remote.group_id.clone(),
             false,
-            |v| v.clone().unwrap_or_default(),
+            |v| format_group_display(v.as_deref(), group_names),
         ),
         tunnel_type: merge_field(
             &mut ctx,
@@ -1134,8 +1417,8 @@ where
 
 pub fn three_way_merge(
     local_source: &LocalSyncSource,
-    base_doc: Option<&SyncDocumentV1>,
-    remote_doc: Option<&SyncDocumentV1>,
+    base_doc: Option<&SyncDocument>,
+    remote_doc: Option<&SyncDocument>,
     resolutions: &HashMap<String, String>,
     now_iso: &str,
 ) -> Result<MergeResult, SyncError> {
@@ -1205,20 +1488,9 @@ pub fn three_way_merge(
         extra: merge_extra_maps(&remote.preferences.extra, &local_doc.preferences.extra),
     };
 
-    let (mut merged_servers, deleted_host_ids) = merge_collection(
-        "server",
-        |s| s.profile.id.as_str(),
-        |s| s.profile.name.as_str(),
-        base_doc.map(|b| b.servers.as_slice()).unwrap_or(&[]),
-        &local_doc.servers,
-        &remote.servers,
-        has_base,
-        |b, l, r, c| merge_server(b, l, r, has_base, c, resolutions),
-        &mut conflicts,
-        resolutions,
-    );
-
-    let (merged_groups, _) = merge_collection(
+    // Merge groups first so group names are available for server/tunnel groupId conflict labels
+    // and for referential integrity convergence.
+    let (mut merged_groups, _) = merge_collection(
         "group",
         |g| g.id.as_str(),
         |g| g.name.as_str(),
@@ -1230,8 +1502,39 @@ pub fn three_way_merge(
         &mut conflicts,
         resolutions,
     );
+    merged_groups.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let (mut merged_tunnels, deleted_tunnel_ids) = merge_collection(
+    let mut group_names: HashMap<String, String> = HashMap::new();
+    if let Some(base) = base_doc {
+        for g in &base.groups {
+            group_names.insert(g.id.clone(), g.name.clone());
+        }
+    }
+    for g in &remote.groups {
+        group_names.insert(g.id.clone(), g.name.clone());
+    }
+    for g in &local_doc.groups {
+        group_names.insert(g.id.clone(), g.name.clone());
+    }
+    for g in &merged_groups {
+        group_names.insert(g.id.clone(), g.name.clone());
+    }
+
+    let (mut merged_servers, deleted_host_ids) = merge_collection(
+        "server",
+        |s| s.profile.id.as_str(),
+        |s| s.profile.name.as_str(),
+        base_doc.map(|b| b.servers.as_slice()).unwrap_or(&[]),
+        &local_doc.servers,
+        &remote.servers,
+        has_base,
+        |b, l, r, c| merge_server(b, l, r, has_base, &group_names, c, resolutions),
+        &mut conflicts,
+        resolutions,
+    );
+    merged_servers.sort_by(|a, b| a.profile.id.cmp(&b.profile.id));
+
+    let (mut merged_tunnels, mut deleted_tunnel_ids) = merge_collection(
         "tunnel",
         |t| t.id.as_str(),
         |t| t.name.as_str(),
@@ -1239,10 +1542,39 @@ pub fn three_way_merge(
         &local_doc.tunnels,
         &remote.tunnels,
         has_base,
-        |b, l, r, c| merge_tunnel(b, l, r, has_base, c, resolutions),
+        |b, l, r, c| merge_tunnel(b, l, r, has_base, &group_names, c, resolutions),
         &mut conflicts,
         resolutions,
     );
+
+    // Referential integrity convergence: clear dangling groupId on servers/tunnels and drop
+    // tunnels referencing deleted servers so uploaded v2 documents always pass strict checks.
+    let valid_group_ids: BTreeSet<&str> = merged_groups.iter().map(|g| g.id.as_str()).collect();
+    for server in &mut merged_servers {
+        if let Some(gid) = server.profile.group_id.as_deref() {
+            if !valid_group_ids.contains(gid) {
+                server.profile.group_id = None;
+            }
+        }
+    }
+    let valid_server_ids: BTreeSet<&str> =
+        merged_servers.iter().map(|s| s.profile.id.as_str()).collect();
+    let local_tunnel_ids: BTreeSet<&str> =
+        local_doc.tunnels.iter().map(|t| t.id.as_str()).collect();
+    merged_tunnels.retain_mut(|t| {
+        if let Some(gid) = t.group_id.as_deref() {
+            if !valid_group_ids.contains(gid) {
+                t.group_id = None;
+            }
+        }
+        let valid = valid_server_ids.contains(t.server_id.as_str())
+            && (t.tunnel_type != "relay" || valid_server_ids.contains(t.dest_server_id.as_str()));
+        if !valid && local_tunnel_ids.contains(t.id.as_str()) && !deleted_tunnel_ids.contains(&t.id)
+        {
+            deleted_tunnel_ids.push(t.id.clone());
+        }
+        valid
+    });
     merged_tunnels.sort_by(|a, b| a.id.cmp(&b.id));
 
     if !merged_prefs.sync_passwords {
@@ -1251,7 +1583,7 @@ pub fn three_way_merge(
         }
     }
 
-    let merged = SyncDocumentV1 {
+    let merged = SyncDocument {
         schema_version: SYNC_SCHEMA_VERSION,
         updated_at: now_iso.to_string(),
         preferences: merged_prefs,
@@ -1260,6 +1592,7 @@ pub fn three_way_merge(
         groups: merged_groups,
         extra: merge_extra_maps(&remote.extra, &local_doc.extra),
     };
+    validate_sync_document(&merged)?;
 
     Ok(build_result_from_merged(
         merged,
@@ -1275,8 +1608,8 @@ pub fn three_way_merge(
 
 #[allow(clippy::too_many_arguments)]
 fn build_result_from_merged(
-    mut merged: SyncDocumentV1,
-    remote_doc: Option<&SyncDocumentV1>,
+    mut merged: SyncDocument,
+    remote_doc: Option<&SyncDocument>,
     conflicts: Vec<SyncConflict>,
     deleted_host_ids: Vec<String>,
     deleted_tunnel_ids: Vec<String>,
@@ -1294,22 +1627,23 @@ fn build_result_from_merged(
         }
     }
 
+    let group_name_by_id: HashMap<&str, &str> = merged
+        .groups
+        .iter()
+        .map(|g| (g.id.as_str(), g.name.as_str()))
+        .collect();
+
     let mut remote_host_fingerprints = Vec::new();
     let mut local_host_updates = Vec::with_capacity(merged.servers.len());
 
     for wire_server in &merged.servers {
         let server_id = &wire_server.profile.id;
         let existing = local_host_map.get(server_id.as_str()).copied();
-        if let Some(fp) = wire_server
-            .profile
-            .host_fingerprint
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
+        if !wire_server.profile.host_fingerprint.is_empty() {
             remote_host_fingerprints.push(RemoteHostFingerprint {
                 address: wire_server.profile.host.clone(),
                 port: wire_server.profile.port,
-                fingerprint: fp.to_string(),
+                fingerprint: wire_server.profile.host_fingerprint.clone(),
             });
         }
 
@@ -1320,8 +1654,11 @@ fn build_result_from_merged(
         };
 
         let mut profile_extra = wire_server.profile.extra.clone();
-        if let Some(fp) = &wire_server.profile.host_fingerprint {
-            profile_extra.insert("hostFingerprint".to_string(), Value::String(fp.clone()));
+        if !wire_server.profile.host_fingerprint.is_empty() {
+            profile_extra.insert(
+                "hostFingerprint".to_string(),
+                Value::String(wire_server.profile.host_fingerprint.clone()),
+            );
         }
         let stored_extras_secrets =
             strip_password_from_secrets(wire_server.secrets.as_ref()).unwrap_or_default();
@@ -1365,6 +1702,18 @@ fn build_result_from_merged(
                 && existing.map(|h| h.has_password).unwrap_or(false))
             || wire_password.is_some();
 
+        let resolved_group_id = wire_server
+            .profile
+            .group_id
+            .as_deref()
+            .filter(|gid| group_name_by_id.contains_key(*gid))
+            .map(ToString::to_string);
+        let resolved_group_name = resolved_group_id
+            .as_deref()
+            .and_then(|gid| group_name_by_id.get(gid).copied())
+            .unwrap_or("")
+            .to_string();
+
         let host = Host {
             id: server_id.clone(),
             name: wire_server.profile.name.clone(),
@@ -1373,7 +1722,8 @@ fn build_result_from_merged(
             username: wire_server.profile.username.clone(),
             auth,
             keepalive: wire_server.profile.keepalive,
-            group: existing.map(|h| h.group.clone()).unwrap_or_default(),
+            group_id: resolved_group_id,
+            group: resolved_group_name,
             notes: existing.map(|h| h.notes.clone()).unwrap_or_default(),
             favorite: existing.map(|h| h.favorite).unwrap_or(false),
             has_password,
@@ -1433,6 +1783,7 @@ mod tests {
             username: "root".into(),
             auth: AuthKind::Password,
             keepalive: 30,
+            group_id: Some("g-1".into()),
             group: "Prod".into(),
             notes: "local note".into(),
             favorite: true,
@@ -1615,5 +1966,320 @@ mod tests {
             .conflicts
             .iter()
             .any(|c| c.id == "preferences:global:syncPasswords"));
+    }
+
+    #[test]
+    fn v1_to_v2_upgrade_preserves_local_host_group_without_conflict() {
+        let v1_raw: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-08-15T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [{
+                "profile": {
+                    "id": "h-1",
+                    "name": "prod-api-01",
+                    "host": "10.0.0.10",
+                    "port": 22,
+                    "username": "root",
+                    "authType": "password",
+                    "hostFingerprint": "",
+                    "keepalive": 30
+                }
+            }],
+            "tunnels": [],
+            "groups": [{ "id": "g-prod", "name": "生产环境", "color": "#4F8CFF" }]
+        }))
+        .unwrap();
+
+        let base_doc = normalize_remote_document(&v1_raw, "2026-08-15T00:00:00.000Z");
+        let remote_doc = normalize_remote_document(&v1_raw, "2026-08-15T00:00:00.000Z");
+        assert_eq!(base_doc.schema_version, 1);
+        assert_eq!(base_doc.servers[0].profile.group_id, None);
+
+        let mut local_host = sample_host("h-1", "prod-api-01");
+        local_host.group_id = Some("g-prod".into());
+        local_host.group = "生产环境".into();
+
+        let source = LocalSyncSource {
+            hosts: vec![local_host],
+            host_extras: HashMap::new(),
+            plaintext_passwords: HashMap::new(),
+            known_fingerprints: HashMap::new(),
+            groups: vec![HostGroup {
+                id: "g-prod".into(),
+                name: "生产环境".into(),
+                color: "#4F8CFF".into(),
+                updated_at: "2026-08-15T00:00:00.000Z".into(),
+            }],
+            group_extras: HashMap::new(),
+            preserved_tunnels: vec![],
+            sync_passwords: false,
+            sync_private_keys: false,
+            doc_extra: Map::new(),
+        };
+
+        let merged = three_way_merge(
+            &source,
+            Some(&base_doc),
+            Some(&remote_doc),
+            &HashMap::new(),
+            "2026-12-16T00:00:00.000Z",
+        )
+        .unwrap();
+
+        assert!(merged.conflicts.is_empty());
+        assert!(merged.needs_upload);
+        assert_eq!(merged.merged.schema_version, 2);
+        assert_eq!(
+            merged.merged.servers[0].profile.group_id.as_deref(),
+            Some("g-prod")
+        );
+        assert_eq!(
+            merged.local_host_updates[0].host.group_id.as_deref(),
+            Some("g-prod")
+        );
+        assert_eq!(merged.local_host_updates[0].host.group, "生产环境");
+    }
+
+    #[test]
+    fn v2_concurrent_group_move_conflict_shows_names_and_group_delete_converges_to_null() {
+        let base_raw: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-15T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [{
+                "profile": {
+                    "id": "h-1",
+                    "name": "prod-api-01",
+                    "host": "10.0.0.10",
+                    "port": 22,
+                    "username": "root",
+                    "authType": "password",
+                    "hostFingerprint": "",
+                    "keepalive": 30,
+                    "groupId": null
+                }
+            }],
+            "tunnels": [],
+            "groups": [
+                { "id": "g-prod", "name": "生产环境", "color": "#4F8CFF" },
+                { "id": "g-test", "name": "测试环境", "color": "#5EC4A6" }
+            ]
+        }))
+        .unwrap();
+        let base_doc = normalize_remote_document(&base_raw, "2026-12-15T00:00:00.000Z");
+
+        // 1. Both sides move h-1 into different groups -> conflict displays human-readable names.
+        let remote_move_raw: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-16T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [{
+                "profile": {
+                    "id": "h-1",
+                    "name": "prod-api-01",
+                    "host": "10.0.0.10",
+                    "port": 22,
+                    "username": "root",
+                    "authType": "password",
+                    "hostFingerprint": "",
+                    "keepalive": 30,
+                    "groupId": "g-test"
+                }
+            }],
+            "tunnels": [],
+            "groups": [
+                { "id": "g-prod", "name": "生产环境", "color": "#4F8CFF" },
+                { "id": "g-test", "name": "测试环境(重命名)", "color": "#5EC4A6" }
+            ]
+        }))
+        .unwrap();
+        let remote_move = normalize_remote_document(&remote_move_raw, "2026-12-16T00:00:00.000Z");
+
+        let mut local_host = sample_host("h-1", "prod-api-01");
+        local_host.group_id = Some("g-prod".into());
+        local_host.group = "生产环境".into();
+        let source = LocalSyncSource {
+            hosts: vec![local_host.clone()],
+            host_extras: HashMap::new(),
+            plaintext_passwords: HashMap::new(),
+            known_fingerprints: HashMap::new(),
+            groups: vec![
+                HostGroup {
+                    id: "g-prod".into(),
+                    name: "生产环境".into(),
+                    color: "#4F8CFF".into(),
+                    updated_at: "2026-12-15T00:00:00.000Z".into(),
+                },
+                HostGroup {
+                    id: "g-test".into(),
+                    name: "测试环境".into(),
+                    color: "#5EC4A6".into(),
+                    updated_at: "2026-12-15T00:00:00.000Z".into(),
+                },
+            ],
+            group_extras: HashMap::new(),
+            preserved_tunnels: vec![],
+            sync_passwords: false,
+            sync_private_keys: false,
+            doc_extra: Map::new(),
+        };
+
+        let conflict_res = three_way_merge(
+            &source,
+            Some(&base_doc),
+            Some(&remote_move),
+            &HashMap::new(),
+            "2026-12-16T00:01:00.000Z",
+        )
+        .unwrap();
+        let group_conflict = conflict_res
+            .conflicts
+            .iter()
+            .find(|c| c.id == "server:h-1:groupId")
+            .expect("expected host groupId conflict");
+        assert_eq!(group_conflict.local_display, "生产环境");
+        assert_eq!(group_conflict.remote_display, "测试环境(重命名)");
+
+        // Resolving to remote updates both host.group_id and renamed host.group!
+        let resolved = three_way_merge(
+            &source,
+            Some(&base_doc),
+            Some(&remote_move),
+            &HashMap::from([("server:h-1:groupId".to_string(), "remote".to_string())]),
+            "2026-12-16T00:01:00.000Z",
+        )
+        .unwrap();
+        assert!(resolved.conflicts.is_empty());
+        assert_eq!(
+            resolved.local_host_updates[0].host.group_id.as_deref(),
+            Some("g-test")
+        );
+        assert_eq!(
+            resolved.local_host_updates[0].host.group,
+            "测试环境(重命名)"
+        );
+
+        // 2. Concurrent delete of g-prod on remote while local moves h-1 into g-prod -> converges to null!
+        let remote_del_raw: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-16T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [{
+                "profile": {
+                    "id": "h-1",
+                    "name": "prod-api-01",
+                    "host": "10.0.0.10",
+                    "port": 22,
+                    "username": "root",
+                    "authType": "password",
+                    "hostFingerprint": "",
+                    "keepalive": 30,
+                    "groupId": null
+                }
+            }],
+            "tunnels": [],
+            "groups": [
+                { "id": "g-test", "name": "测试环境", "color": "#5EC4A6" }
+            ]
+        }))
+        .unwrap();
+        let remote_del = normalize_remote_document(&remote_del_raw, "2026-12-16T00:00:00.000Z");
+
+        let converged = three_way_merge(
+            &source,
+            Some(&base_doc),
+            Some(&remote_del),
+            &HashMap::new(),
+            "2026-12-16T00:02:00.000Z",
+        )
+        .unwrap();
+        assert!(converged.conflicts.is_empty());
+        assert_eq!(converged.merged.servers[0].profile.group_id, None);
+        assert_eq!(converged.local_host_updates[0].host.group_id, None);
+        assert_eq!(converged.local_host_updates[0].host.group, "");
+        assert!(validate_sync_document(&converged.merged).is_ok());
+    }
+
+    #[test]
+    fn validates_referential_integrity_and_normalizes_tunnel_types() {
+        let raw_with_relay: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 2,
+            "updatedAt": "2026-12-16T00:00:00.000Z",
+            "preferences": { "syncPasswords": false, "syncPrivateKeys": false },
+            "servers": [
+                {
+                    "profile": {
+                        "id": "h-1",
+                        "name": "jump",
+                        "host": "10.0.0.1",
+                        "port": 22,
+                        "username": "root",
+                        "authType": "agent",
+                        "hostFingerprint": "",
+                        "keepalive": 30,
+                        "groupId": "g-missing"
+                    }
+                },
+                {
+                    "profile": {
+                        "id": "h-2",
+                        "name": "target",
+                        "host": "10.0.0.2",
+                        "port": 22,
+                        "username": "root",
+                        "authType": "agent",
+                        "hostFingerprint": "",
+                        "keepalive": 30,
+                        "groupId": null
+                    }
+                }
+            ],
+            "tunnels": [
+                {
+                    "id": "t-1",
+                    "name": "Legacy L",
+                    "serverId": "h-1",
+                    "groupId": null,
+                    "type": "L",
+                    "listenHost": "127.0.0.1",
+                    "listenPort": 8080,
+                    "destHost": "127.0.0.1",
+                    "destPort": 80,
+                    "destServerId": "",
+                    "autoReconnect": true,
+                    "enabled": false
+                },
+                {
+                    "id": "t-relay",
+                    "name": "Relay Hop",
+                    "serverId": "h-1",
+                    "groupId": null,
+                    "type": "relay",
+                    "listenHost": "127.0.0.1",
+                    "listenPort": 9090,
+                    "destHost": "127.0.0.1",
+                    "destPort": 22,
+                    "destServerId": "h-2",
+                    "autoReconnect": true,
+                    "enabled": false
+                }
+            ],
+            "groups": []
+        }))
+        .unwrap();
+
+        let mut doc = normalize_remote_document(&raw_with_relay, "2026-12-16T00:00:00.000Z");
+        assert_eq!(doc.tunnels[0].tunnel_type, "local");
+        assert_eq!(doc.tunnels[1].tunnel_type, "relay");
+        // Dangling server.profile.groupId must fail strict validation
+        assert!(validate_sync_document(&doc).is_err());
+
+        doc.servers[0].profile.group_id = None;
+        assert!(validate_sync_document(&doc).is_ok());
+
+        // Relay tunnel with missing destServerId must fail validation
+        doc.tunnels[1].dest_server_id = "h-missing".into();
+        assert!(validate_sync_document(&doc).is_err());
     }
 }
