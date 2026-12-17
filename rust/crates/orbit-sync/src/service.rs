@@ -137,7 +137,27 @@ impl SyncService {
     }
 
     fn init_from_db(&self) {
-        let account = self.db.get_sync_account().ok().flatten();
+        let mut account = self.db.get_sync_account().ok().flatten();
+        let stale_supported_protection = account.as_ref().is_some_and(|acc| {
+            acc.read_only_remote_schema
+                && acc
+                    .remote_schema_version
+                    .is_some_and(|version| version <= SYNC_SCHEMA_VERSION)
+        });
+        if stale_supported_protection {
+            match self.db.clear_sync_read_only_schema() {
+                Ok(()) => {
+                    if let Some(acc) = account.as_mut() {
+                        acc.read_only_remote_schema = false;
+                        acc.remote_schema_version = None;
+                    }
+                }
+                Err(err) => self.diagnostics.write(
+                    "sync",
+                    &format!("failed to clear supported schema read-only protection: {err}"),
+                ),
+            }
+        }
         let mut st = self.state.lock();
         if st.vault_key.is_none() {
             if let Some(acc) = &account {
@@ -4509,5 +4529,55 @@ mod tests {
         assert_eq!(server_state.lock().revision, rev_before_v3);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn startup_reconciles_persisted_read_only_schema_with_current_support() {
+        for remote_version in [SYNC_SCHEMA_VERSION, SYNC_SCHEMA_VERSION + 1] {
+            let tmp = std::env::temp_dir().join(format!(
+                "orbit-sync-schema-migration-{}-{}",
+                remote_version,
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let db = Arc::new(
+                OrbitDb::open(&tmp.join("db.sqlite"), Arc::new(TestVault)).unwrap(),
+            );
+            db.upsert_sync_account(&SyncAccountPatch {
+                server_url: Some("https://sync.example.com".into()),
+                email: Some("upgraded@example.com".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            db.set_sync_read_only_schema(remote_version).unwrap();
+
+            let svc = SyncService::new(
+                Arc::clone(&db),
+                Arc::new(|_| {}),
+                Arc::new(DiagnosticLog::new(&tmp)),
+            );
+            let status = svc.get_status();
+            let should_protect = remote_version > SYNC_SCHEMA_VERSION;
+            assert_eq!(
+                status.read_only_remote_schema, should_protect,
+                "unexpected protection state for remote v{remote_version}"
+            );
+            assert_eq!(
+                status.remote_schema_version,
+                should_protect.then_some(remote_version)
+            );
+            assert_eq!(status.phase == "read-only-schema", should_protect);
+
+            let persisted = db.get_sync_account().unwrap().unwrap();
+            assert_eq!(persisted.read_only_remote_schema, should_protect);
+            assert_eq!(
+                persisted.remote_schema_version,
+                should_protect.then_some(remote_version)
+            );
+
+            drop(svc);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

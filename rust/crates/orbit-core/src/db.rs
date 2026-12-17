@@ -1028,6 +1028,15 @@ impl OrbitDb {
         Ok(())
     }
 
+    pub fn clear_sync_read_only_schema(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sync_account SET read_only_remote_schema = 0, remote_schema_version = NULL WHERE id = 1",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn record_sync_checkpoint(
         &self,
         revision: Option<&str>,
