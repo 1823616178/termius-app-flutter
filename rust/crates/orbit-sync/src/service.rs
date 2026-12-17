@@ -39,7 +39,7 @@ use crate::models::{
     SyncRevisionsPage, SyncRevisionsQuery, SyncRotateVaultInput, SyncRotateVaultResult,
     SyncServerMeta, SyncStatusSnapshot, SyncVaultCreateInput, SyncVaultCreateResult,
     SyncVaultRecoverInput, SyncVaultUnlockInput, VaultMetadataWire, WireTunnel,
-    SYNC_AES_ALGORITHM, SYNC_KEY_CAPABILITY_MESSAGE, SYNC_SCHEMA_VERSION,
+    SYNC_AES_ALGORITHM, SYNC_KEY_CAPABILITY_MESSAGE, SYNC_MIN_SCHEMA_VERSION, SYNC_SCHEMA_VERSION,
 };
 
 const REQUEST_TIMEOUT_SECS: u64 = 12;
@@ -140,9 +140,9 @@ impl SyncService {
         let mut account = self.db.get_sync_account().ok().flatten();
         let stale_supported_protection = account.as_ref().is_some_and(|acc| {
             acc.read_only_remote_schema
-                && acc
-                    .remote_schema_version
-                    .is_some_and(|version| version <= SYNC_SCHEMA_VERSION)
+                && acc.remote_schema_version.is_some_and(|version| {
+                    (SYNC_MIN_SCHEMA_VERSION..=SYNC_SCHEMA_VERSION).contains(&version)
+                })
         });
         if stale_supported_protection {
             match self.db.clear_sync_read_only_schema() {
@@ -1229,10 +1229,20 @@ impl SyncService {
         current_account_password: String,
     ) -> Result<String, SyncError> {
         let server_url = self.require_signed_in_server_url()?;
-        if self.state.lock().vault_key.is_none() {
-            return Err(SyncError::Validation(
-                "轮换保管库密钥前，请先解锁保管库".into(),
-            ));
+        let current_vault_key = self
+            .state
+            .lock()
+            .vault_key
+            .clone()
+            .ok_or_else(|| SyncError::Validation("轮换保管库密钥前，请先解锁保管库".into()))?;
+        if acc.read_only_remote_schema {
+            let remote_version = acc
+                .remote_schema_version
+                .map(|version| version.to_string())
+                .unwrap_or_else(|| "未知".into());
+            return Err(SyncError::Validation(format!(
+                "远端同步文档版本 v{remote_version} 处于只读保护，禁止轮换密钥或覆盖云端数据。"
+            )));
         }
         if master_password.len() < 8 {
             return Err(SyncError::Validation(
@@ -1278,6 +1288,21 @@ impl SyncService {
                 .map_err(|e| SyncError::Crypto(e.to_string()))?;
 
             let current_head = self.fetch_remote_document(&server_url).await?;
+            if let Some(remote) = current_head.as_ref() {
+                let decrypted =
+                    decrypt_sync_document(&current_vault_key, &vault_id, &remote.envelope)?;
+                if decrypted.read_only_schema {
+                    self.db
+                        .set_sync_read_only_schema(decrypted.schema_version)
+                        .map_err(map_db_err)?;
+                    self.state.lock().account =
+                        self.db.get_sync_account().map_err(map_db_err)?;
+                    return Err(SyncError::Validation(format!(
+                        "远端同步文档版本 v{} 高于当前支持版本 v{SYNC_SCHEMA_VERSION}，已进入只读保护，禁止轮换密钥。",
+                        decrypted.schema_version
+                    )));
+                }
+            }
             let base_rev = current_head
                 .as_ref()
                 .map(|r| r.revision.as_str())
@@ -4485,6 +4510,20 @@ mod tests {
         assert_eq!(after_restore.group_id, None);
         assert_eq!(after_restore.group, "");
 
+        svc.update_preferences(SyncPreferencesUpdate {
+            server_url: None,
+            allow_insecure_http: None,
+            remember_email: None,
+            keep_signed_in: None,
+            auto_sync: None,
+            write_mode: None,
+            sync_passwords: Some(true),
+            master_password: None,
+            current_account_password: None,
+        })
+        .await
+        .unwrap();
+
         // Future v3 cloud document triggers read-only-schema protection without overwriting
         let v3_plain = json!({
             "schemaVersion": 3,
@@ -4521,19 +4560,68 @@ mod tests {
             }));
             rev
         };
-        let status_v3 = svc.sync_now().await.unwrap();
+        let (doc_before_writes, vault_before_writes, revisions_before_writes) = {
+            let guard = server_state.lock();
+            (
+                guard.doc.clone(),
+                guard.vault.clone(),
+                guard.revisions.clone(),
+            )
+        };
+        let rotate_err = svc
+            .rotate_vault(SyncRotateVaultInput {
+                current_account_password: "AccountPass#12345".into(),
+                new_master_password: "NewVaultMaster#2027".into(),
+            })
+            .await
+            .expect_err("future-schema document must block vault rotation");
+        assert!(rotate_err.to_string().contains("只读保护"));
+        let status_v3 = svc.get_status();
         assert_eq!(status_v3.phase, "read-only-schema");
         assert!(status_v3.read_only_remote_schema);
         assert_eq!(status_v3.remote_schema_version, Some(3));
-        // Must NOT overwrite the v3 cloud document!
-        assert_eq!(server_state.lock().revision, rev_before_v3);
+        {
+            let guard = server_state.lock();
+            assert_eq!(guard.revision, rev_before_v3);
+            assert_eq!(guard.doc, doc_before_writes);
+            assert_eq!(guard.vault, vault_before_writes);
+            assert_eq!(guard.revisions, revisions_before_writes);
+        }
+
+        let disable_err = svc
+            .update_preferences(SyncPreferencesUpdate {
+                server_url: None,
+                allow_insecure_http: None,
+                remember_email: None,
+                keep_signed_in: None,
+                auto_sync: None,
+                write_mode: None,
+                sync_passwords: Some(false),
+                master_password: Some("VaultMaster#2026".into()),
+                current_account_password: Some("AccountPass#12345".into()),
+            })
+            .await
+            .expect_err("read-only schema must block password-sync rotation");
+        assert!(disable_err.to_string().contains("只读保护"));
+        {
+            let guard = server_state.lock();
+            assert_eq!(guard.revision, rev_before_v3);
+            assert_eq!(guard.doc, doc_before_writes);
+            assert_eq!(guard.vault, vault_before_writes);
+            assert_eq!(guard.revisions, revisions_before_writes);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn startup_reconciles_persisted_read_only_schema_with_current_support() {
-        for remote_version in [SYNC_SCHEMA_VERSION, SYNC_SCHEMA_VERSION + 1] {
+        for remote_version in [
+            0,
+            crate::models::SYNC_MIN_SCHEMA_VERSION,
+            SYNC_SCHEMA_VERSION,
+            SYNC_SCHEMA_VERSION + 1,
+        ] {
             let tmp = std::env::temp_dir().join(format!(
                 "orbit-sync-schema-migration-{}-{}",
                 remote_version,
@@ -4557,7 +4645,8 @@ mod tests {
                 Arc::new(DiagnosticLog::new(&tmp)),
             );
             let status = svc.get_status();
-            let should_protect = remote_version > SYNC_SCHEMA_VERSION;
+            let should_protect = !(crate::models::SYNC_MIN_SCHEMA_VERSION..=SYNC_SCHEMA_VERSION)
+                .contains(&remote_version);
             assert_eq!(
                 status.read_only_remote_schema, should_protect,
                 "unexpected protection state for remote v{remote_version}"
