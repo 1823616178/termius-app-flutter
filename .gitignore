@@ -12,6 +12,9 @@ app/windows/flutter/ephemeral/
 app/linux/flutter/ephemeral/
 app/macos/Flutter/ephemeral/
 
+# Local worktrees
+.worktrees/
+
 # Android build outputs
 app/android/.kotlin/
 app/android/app/src/main/jniLibs/
