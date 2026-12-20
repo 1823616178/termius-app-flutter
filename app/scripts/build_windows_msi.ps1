@@ -76,11 +76,17 @@ $buildDir = Join-Path $appDir 'build'
 $outputDir = Join-Path $buildDir 'installers'
 $target = 'x86_64-pc-windows-msvc'
 
-$versionEntry = Select-String -LiteralPath (Join-Path $appDir 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)(?:\+(\d+))?'
+$versionEntry = Select-String -LiteralPath (Join-Path $appDir 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)(?:\+(\d+))?\s*$'
+if (-not $versionEntry -and (Select-String -LiteralPath (Join-Path $appDir 'pubspec.yaml') -Pattern '^version:\s*')) {
+    throw 'pubspec version must use major.minor.patch or major.minor.patch+build with a numeric build.'
+}
 $buildNumber = if ($versionEntry -and $versionEntry.Matches[0].Groups[2].Success) {
     [int]$versionEntry.Matches[0].Groups[2].Value
 } else {
     0
+}
+if ($buildNumber -lt 0 -or $buildNumber -gt 65535) {
+    throw 'Windows executable build number must be between 0 and 65535.'
 }
 if (-not $Version) {
     if (-not $versionEntry) { throw 'Set version in pubspec.yaml or pass -Version major.minor.patch.' }

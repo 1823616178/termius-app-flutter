@@ -73,3 +73,13 @@ Run: `flutter test test/terminal_link_and_copy_test.dart test/clipboard_history_
 **最小修复：** 构建脚本从 pubspec 版本行解析可选 `+build`，缺失时使用 `0`；保留 `-Version` 和 MSI 三段版本逻辑，向 Flutter 增加 `--build-number`。Flutter 构建成功后立即读取 Release EXE 的数值四段版本，与 `$Version.$buildNumber` 不一致时终止脚本。
 
 **重新验证（实际）：** 提交脚本和文档后，使用 PowerShell 7 原样运行 `pwsh.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_msi.ps1 -FlutterSdk 'C:\tools\flutter'`，标准构建及脚本内 EXE 版本断言通过。独立读取 Release EXE 数值版本为 `2.1.3.6`，MSI 数据库 ProductVersion 为 `2.1.3`。新 MSI 大小为 `54,366,208 bytes`，SHA-256 为 `0a13e3dc43eb25c158dde78e17915d6490a41206d05362f084184035f75916e1`，独立 `Get-FileHash` 与 `.sha256` 完整校验行一致。`app/build` 下无 `.msi-*` 临时目录残留，生成物未进入提交。
+
+#### 质量复审：构建号完整性与范围
+
+**RED（实际）：** 使用内存版本行执行修复前解析逻辑，`version: 2.1.3+6-beta` 和 `version: 2.1.3+6.7` 均被静默解析为 `BuildNumber=6`，断言拒绝时以退出码 1 失败。`version: 2.1.3+65536` 被解析为 `65536` 并继续进入构建流程，未在预检阶段拒绝，范围断言同样以退出码 1 失败。未创建或修改真实 pubspec。
+
+**最小修复：** pubspec 版本正则增加行尾约束，完整接受 `major.minor.patch` 或 `major.minor.patch+纯数字`。版本行存在但不完整匹配时显式 throw，即使传入 `-Version` 也不跳过该校验。构建号转换为整数后，在 Rust/Flutter 构建前验证范围为 `0..65535`；`-Version` 继续覆盖 MSI 三段版本，pubspec 构建号继续作为 EXE 第四段。
+
+**预检 GREEN（实际）：** PowerShell 7 与 Windows PowerShell 5.1 的内存用例均通过：`2.1.3` 和 `2.1.3+6` 分别得到构建号 0 和 6；`2.1.3+6-beta`、`2.1.3+6.7` 因完整行校验被拒绝，`2.1.3+65536` 因范围校验被拒绝。额外验证 `-Version 2.2.0` 与 pubspec `2.1.3+6` 组合得到 MSI 三段版本 `2.2.0`、EXE 构建号 6。
+
+**MSI 重新验证（实际）：** 提交后再次原样运行 PowerShell 7 标准构建命令并成功完成。独立核验 Release EXE 和 MSI File 表 `OrbitExecutable` 均为 `2.1.3.6`，ProductVersion 为 `2.1.3`。新 MSI 大小为 `54,366,208 bytes`，SHA-256 为 `617e2d66b43c1a897a639a79829e3996ec25799de27d45f60a2bf816f451c43d`，独立 `Get-FileHash` 与 sidecar 完整校验行一致。`app/build` 下无 `.msi-*` 临时目录残留，生成物未进入提交。
