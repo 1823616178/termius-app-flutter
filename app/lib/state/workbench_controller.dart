@@ -1127,7 +1127,8 @@ class WorkbenchController extends ChangeNotifier {
         if (sid != null &&
             text != null &&
             text.isNotEmpty &&
-            _findPaneBySessionId(sid) != null) {
+            _findPaneBySessionId(sid) != null &&
+            preferences.terminalCopyMode == TerminalCopyMode.selectToCopy) {
           final writer = clipboardWriter;
           if (writer != null) {
             unawaited(

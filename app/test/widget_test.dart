@@ -4603,7 +4603,7 @@ void main() {
     },
   );
 
-  testWidgets('OSC 52 terminalClipboard event copies active session text and ignores unknown sessions', (
+  testWidgets('manual mode ignores OSC 52 and select-to-copy accepts it', (
     tester,
   ) async {
     _mockSupportDirectory();
@@ -4648,7 +4648,23 @@ void main() {
     await tester.pump();
     expect(copied, isEmpty);
 
-    // Active terminal session OSC 52 event writes to system clipboard and shows notice.
+    bridge._events.add({
+      'type': 'terminalClipboard',
+      'sessionId': activeSid,
+      'text': 'manual-mode-must-ignore',
+    });
+    await tester.pump();
+    await tester.pump();
+    expect(copied, isEmpty);
+    expect(controller.clipboardHistory, isEmpty);
+
+    await controller.updatePreferences(
+      controller.preferences.copyWith(
+        terminalCopyMode: TerminalCopyMode.selectToCopy,
+      ),
+    );
+
+    // Select-to-copy mode writes to the system clipboard and shows notice.
     bridge._events.add({
       'type': 'terminalClipboard',
       'sessionId': activeSid,

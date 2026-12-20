@@ -175,6 +175,11 @@ void main() {
         await tester.pumpAndSettle();
 
         // 1. Copy via OSC 52 terminal clipboard event.
+        await ctrl.updatePreferences(
+          ctrl.preferences.copyWith(
+            terminalCopyMode: TerminalCopyMode.selectToCopy,
+          ),
+        );
         bridge.emit({
           'type': 'terminalClipboard',
           'sessionId': sid,
