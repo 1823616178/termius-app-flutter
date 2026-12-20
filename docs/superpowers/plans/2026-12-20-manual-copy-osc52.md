@@ -65,3 +65,11 @@ Run: `flutter test test/terminal_link_and_copy_test.dart test/clipboard_history_
 #### Step 5: 检查并提交
 
 检查目标 diff 与 `git diff --check`，仅暂存上述四个文件，提交信息为 `fix: respect manual copy mode for OSC 52`。保留工作区已有生成插件文件修改，不纳入提交。
+
+### Task 3 追加：Windows EXE 构建号与 MSI 交付
+
+**RED（实际）：** 对现有 `build/windows/x64/runner/Release/graphite_orbit.exe` 读取 `VersionInfo` 的 `FileMajorPart`、`FileMinorPart`、`FileBuildPart`、`FilePrivatePart`，并断言四段为 `2.1.3.6`。实际版本为 `2.1.3.0`，断言以退出码 1 失败：`Expected EXE numeric version 2.1.3.6, got 2.1.3.0`。`pubspec.yaml` 为 `2.1.3+6`，构建脚本仅传 `--build-name`，未传构建号。
+
+**最小修复：** 构建脚本从 pubspec 版本行解析可选 `+build`，缺失时使用 `0`；保留 `-Version` 和 MSI 三段版本逻辑，向 Flutter 增加 `--build-number`。Flutter 构建成功后立即读取 Release EXE 的数值四段版本，与 `$Version.$buildNumber` 不一致时终止脚本。
+
+**重新验证（实际）：** 提交脚本和文档后，使用 PowerShell 7 原样运行 `pwsh.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_msi.ps1 -FlutterSdk 'C:\tools\flutter'`，标准构建及脚本内 EXE 版本断言通过。独立读取 Release EXE 数值版本为 `2.1.3.6`，MSI 数据库 ProductVersion 为 `2.1.3`。新 MSI 大小为 `54,366,208 bytes`，SHA-256 为 `0a13e3dc43eb25c158dde78e17915d6490a41206d05362f084184035f75916e1`，独立 `Get-FileHash` 与 `.sha256` 完整校验行一致。`app/build` 下无 `.msi-*` 临时目录残留，生成物未进入提交。

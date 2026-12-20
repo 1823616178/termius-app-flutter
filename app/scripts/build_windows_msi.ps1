@@ -76,8 +76,13 @@ $buildDir = Join-Path $appDir 'build'
 $outputDir = Join-Path $buildDir 'installers'
 $target = 'x86_64-pc-windows-msvc'
 
+$versionEntry = Select-String -LiteralPath (Join-Path $appDir 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)(?:\+(\d+))?'
+$buildNumber = if ($versionEntry -and $versionEntry.Matches[0].Groups[2].Success) {
+    [int]$versionEntry.Matches[0].Groups[2].Value
+} else {
+    0
+}
 if (-not $Version) {
-    $versionEntry = Select-String -LiteralPath (Join-Path $appDir 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)'
     if (-not $versionEntry) { throw 'Set version in pubspec.yaml or pass -Version major.minor.patch.' }
     $Version = $versionEntry.Matches[0].Groups[1].Value
 }
@@ -132,12 +137,19 @@ try {
     $flutterArgs = @(
         'build', 'windows', '--release',
         '--build-name', $Version,
+        '--build-number', $buildNumber,
         "--dart-define=ORBIT_APP_VERSION=$Version"
     )
     if ($resolvedUpdateRepo) {
         $flutterArgs += "--dart-define=ORBIT_UPDATE_REPO=$resolvedUpdateRepo"
     }
     Invoke-BuildCommand $flutter $flutterArgs
+    $expectedExeVersion = "$Version.$buildNumber"
+    $exeVersion = (Get-Item -LiteralPath (Join-Path $buildDir 'windows\x64\runner\Release\graphite_orbit.exe')).VersionInfo
+    $actualExeVersion = "$($exeVersion.FileMajorPart).$($exeVersion.FileMinorPart).$($exeVersion.FileBuildPart).$($exeVersion.FilePrivatePart)"
+    if ($actualExeVersion -ne $expectedExeVersion) {
+        throw "The Windows executable version does not match ${expectedExeVersion}: $actualExeVersion"
+    }
     Assert-DllHash (Join-Path $payload 'orbit_ffi.dll') $rustHash
 
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

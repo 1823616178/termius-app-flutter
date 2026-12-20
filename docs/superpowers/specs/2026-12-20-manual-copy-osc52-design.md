@@ -27,6 +27,6 @@
 1. OSC 52 目标测试及复制、剪贴板相关 Flutter 测试通过。
 2. 完整 `flutter test` 与 `flutter analyze` 通过。
 3. Rust 工作区测试通过，确认无跨层回归。
-4. 更新 `pubspec.yaml`、应用内默认版本和 Windows Runner 文件版本。
-5. 使用 `scripts/build_windows_msi.ps1` 构建并核验 `Graphite-Orbit-2.1.3-x64.msi` 及 SHA-256 文件。
+4. 更新 `pubspec.yaml` 和应用内默认版本；Windows Release EXE 数值四段版本应为 `2.1.3.6`，与 `2.1.3+6` 对应。
+5. 使用 `scripts/build_windows_msi.ps1` 构建并核验 `Graphite-Orbit-2.1.3-x64.msi` 及 SHA-256 文件；MSI ProductVersion 保持三段版本 `2.1.3`。
 6. 提交修复与发布版本变更，保留构建产物为本地交付文件。
