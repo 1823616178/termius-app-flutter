@@ -290,9 +290,9 @@ jobs:
           mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
           ((${#assets[@]} > 0)) || { echo 'No release artifacts were downloaded' >&2; exit 1; }
           if [[ -n "${RELEASE_NOTES:-}" ]]; then
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
+            gh release create --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" "${assets[@]}" \
               --title "剑来 $RELEASE_TAG" --notes "$RELEASE_NOTES"
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" \
+            gh release create --repo "$GITHUB_REPOSITORY" "$RELEASE_TAG" "${assets[@]}" \
               --title "剑来 $RELEASE_TAG" --generate-notes
           fi
