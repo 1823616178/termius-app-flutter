@@ -50,6 +50,8 @@ abstract final class OrbitMotion {
   static const Duration fast = Duration(milliseconds: 125);
   static const Duration normal = Duration(milliseconds: 200);
   static const Duration page = Duration(milliseconds: 230);
+  static const Duration mobilePage = Duration(milliseconds: 180);
+  static const Duration mobilePageReverse = Duration(milliseconds: 135);
   static const Duration modal = Duration(milliseconds: 200);
 
   /// Bounded ease-out for colors, opacity and short entrances.
@@ -74,16 +76,24 @@ abstract final class OrbitMotion {
       reduced(context) ? AnimationStyle.noAnimation : null;
 
   static AnimatedSwitcherLayoutBuilder switcherLayoutOf(BuildContext context) =>
-      reduced(context) ? _currentChildLayout : AnimatedSwitcher.defaultLayoutBuilder;
+      reduced(context)
+      ? _currentChildLayout
+      : AnimatedSwitcher.defaultLayoutBuilder;
 
   static Widget _currentChildLayout(Widget? current, List<Widget> _) =>
       AnimatedSwitcher.defaultLayoutBuilder(current, const []);
 
-  static AnimatedSwitcherTransitionBuilder fadeTransitionOf(BuildContext context) =>
-      reduced(context) ? _instantFadeTransition : AnimatedSwitcher.defaultTransitionBuilder;
+  static AnimatedSwitcherTransitionBuilder fadeTransitionOf(
+    BuildContext context,
+  ) => reduced(context)
+      ? _instantFadeTransition
+      : AnimatedSwitcher.defaultTransitionBuilder;
 
   static Widget _instantFadeTransition(Widget child, Animation<double> _) =>
-      AnimatedSwitcher.defaultTransitionBuilder(child, kAlwaysCompleteAnimation);
+      AnimatedSwitcher.defaultTransitionBuilder(
+        child,
+        kAlwaysCompleteAnimation,
+      );
 
   static void triggerHaptic(OrbitHaptic kind) {
     if (kind == OrbitHaptic.none) return;
@@ -110,17 +120,18 @@ class OrbitScrollBehavior extends MaterialScrollBehavior {
 
   @override
   Set<PointerDeviceKind> get dragDevices => const {
-        PointerDeviceKind.touch,
-        PointerDeviceKind.stylus,
-        PointerDeviceKind.invertedStylus,
-        PointerDeviceKind.trackpad,
-      };
+    PointerDeviceKind.touch,
+    PointerDeviceKind.stylus,
+    PointerDeviceKind.invertedStylus,
+    PointerDeviceKind.trackpad,
+  };
 
   @override
   ScrollPhysics getScrollPhysics(BuildContext context) {
     final platform = getPlatform(context);
     if (!OrbitMotion.reduced(context) &&
-        (platform == TargetPlatform.android || platform == TargetPlatform.iOS)) {
+        (platform == TargetPlatform.android ||
+            platform == TargetPlatform.iOS)) {
       return const BouncingScrollPhysics(
         decelerationRate: ScrollDecelerationRate.fast,
         parent: AlwaysScrollableScrollPhysics(),
@@ -147,7 +158,12 @@ class OrbitPressable extends StatefulWidget {
     this.behavior = HitTestBehavior.opaque,
   });
 
-  final Widget Function(BuildContext context, bool hovered, double pressProgress) builder;
+  final Widget Function(
+    BuildContext context,
+    bool hovered,
+    double pressProgress,
+  )
+  builder;
   final VoidCallback? onTap;
   final VoidCallback? onDoubleTap;
   final GestureTapDownCallback? onSecondaryTapDown;
@@ -246,12 +262,14 @@ class _OrbitPressableState extends State<OrbitPressable>
 
   @override
   Widget build(BuildContext context) {
-    final interactive = widget.enabled &&
+    final interactive =
+        widget.enabled &&
         (widget.onTap != null ||
             widget.onDoubleTap != null ||
             widget.onLongPress != null ||
             widget.onLongPressStart != null);
-    final effectiveCursor = widget.cursor ??
+    final effectiveCursor =
+        widget.cursor ??
         (interactive ? SystemMouseCursors.click : SystemMouseCursors.basic);
 
     return MouseRegion(
@@ -333,11 +351,7 @@ class _OrbitStaggeredItemState extends State<OrbitStaggeredItem>
     final delayMs = widget.index * 16;
     const itemMs = 200;
     final totalMs = delayMs + itemMs;
-    _curve = Interval(
-      delayMs / totalMs,
-      1.0,
-      curve: OrbitMotion.out,
-    );
+    _curve = Interval(delayMs / totalMs, 1.0, curve: OrbitMotion.out);
     // A keyed row can move outside the cap and return on a later filter change.
     // Keep the same ticker for its lifetime.
     final controller = _ctrl ??= AnimationController(vsync: this);
@@ -362,7 +376,8 @@ class _OrbitStaggeredItemState extends State<OrbitStaggeredItem>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.staggerKey != widget.staggerKey) {
       _playEntrance();
-    } else if (widget.index >= widget.maxIndex && oldWidget.index < oldWidget.maxIndex) {
+    } else if (widget.index >= widget.maxIndex &&
+        oldWidget.index < oldWidget.maxIndex) {
       // If an item is pushed past the animation cap while still entering, finish it visibly.
       _ctrl?.value = 1.0;
     }
@@ -548,7 +563,8 @@ class _OrbitReorderLayoutState extends State<_OrbitReorderLayout>
   @override
   void didUpdateWidget(covariant _OrbitReorderLayout oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.animationResetKey != widget.animationResetKey && !_ctrl.isCompleted) {
+    if (oldWidget.animationResetKey != widget.animationResetKey &&
+        !_ctrl.isCompleted) {
       _ctrl.value = 1.0;
     }
   }
@@ -576,10 +592,7 @@ class _OrbitReorderLayoutState extends State<_OrbitReorderLayout>
             child: child,
           )
         else
-          _OrbitReorderSlot(
-            itemKey: Object(),
-            child: child,
-          ),
+          _OrbitReorderSlot(itemKey: Object(), child: child),
     ];
 
     return _OrbitReorderRenderObjectWidget(
@@ -645,7 +658,10 @@ class _OrbitReorderRenderObjectWidget extends MultiChildRenderObjectWidget {
   }
 
   @override
-  void updateRenderObject(BuildContext context, _RenderOrbitReorderBox renderObject) {
+  void updateRenderObject(
+    BuildContext context,
+    _RenderOrbitReorderBox renderObject,
+  ) {
     renderObject
       ..animation = animation
       ..curve = curve
@@ -831,14 +847,20 @@ class _RenderOrbitReorderBox extends RenderBox
 
   Size _layoutChildren(List<Object> outKeys, Map<Object, Offset> outOffsets) {
     if (_isGrid) {
-      final crossAxisExtent = constraints.hasBoundedWidth ? constraints.maxWidth : _maxCrossAxisExtent!;
+      final crossAxisExtent = constraints.hasBoundedWidth
+          ? constraints.maxWidth
+          : _maxCrossAxisExtent!;
       final crossAxisCount = _gridCrossAxisCount(crossAxisExtent);
       final childWidth = math.max(
         0.0,
-        (crossAxisExtent - _crossAxisSpacing * (crossAxisCount - 1)) / crossAxisCount,
+        (crossAxisExtent - _crossAxisSpacing * (crossAxisCount - 1)) /
+            crossAxisCount,
       );
       final childHeight = _mainAxisExtent!;
-      final childConstraints = BoxConstraints.tightFor(width: childWidth, height: childHeight);
+      final childConstraints = BoxConstraints.tightFor(
+        width: childWidth,
+        height: childHeight,
+      );
 
       var index = 0;
       var child = firstChild;
@@ -859,14 +881,21 @@ class _RenderOrbitReorderBox extends RenderBox
         child = pd.nextSibling;
       }
 
-      final rows = index == 0 ? 0 : (index + crossAxisCount - 1) ~/ crossAxisCount;
-      final totalHeight = rows == 0 ? 0.0 : rows * childHeight + (rows - 1) * _spacing;
+      final rows = index == 0
+          ? 0
+          : (index + crossAxisCount - 1) ~/ crossAxisCount;
+      final totalHeight = rows == 0
+          ? 0.0
+          : rows * childHeight + (rows - 1) * _spacing;
       return Size(crossAxisExtent, totalHeight);
     }
 
     final boundedWidth = constraints.hasBoundedWidth;
     final childConstraints = boundedWidth
-        ? BoxConstraints(minWidth: constraints.maxWidth, maxWidth: constraints.maxWidth)
+        ? BoxConstraints(
+            minWidth: constraints.maxWidth,
+            maxWidth: constraints.maxWidth,
+          )
         : BoxConstraints(maxWidth: constraints.maxWidth);
 
     var y = 0.0;
@@ -894,16 +923,25 @@ class _RenderOrbitReorderBox extends RenderBox
   @override
   Size computeDryLayout(BoxConstraints constraints) {
     if (_isGrid) {
-      final crossAxisExtent = constraints.hasBoundedWidth ? constraints.maxWidth : _maxCrossAxisExtent!;
+      final crossAxisExtent = constraints.hasBoundedWidth
+          ? constraints.maxWidth
+          : _maxCrossAxisExtent!;
       final crossAxisCount = _gridCrossAxisCount(crossAxisExtent);
-      final rows = childCount == 0 ? 0 : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
-      final totalHeight = rows == 0 ? 0.0 : rows * _mainAxisExtent! + (rows - 1) * _spacing;
+      final rows = childCount == 0
+          ? 0
+          : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
+      final totalHeight = rows == 0
+          ? 0.0
+          : rows * _mainAxisExtent! + (rows - 1) * _spacing;
       return constraints.constrain(Size(crossAxisExtent, totalHeight));
     }
 
     final boundedWidth = constraints.hasBoundedWidth;
     final childConstraints = boundedWidth
-        ? BoxConstraints(minWidth: constraints.maxWidth, maxWidth: constraints.maxWidth)
+        ? BoxConstraints(
+            minWidth: constraints.maxWidth,
+            maxWidth: constraints.maxWidth,
+          )
         : BoxConstraints(maxWidth: constraints.maxWidth);
     var y = 0.0;
     var maxChildWidth = 0.0;
@@ -918,7 +956,9 @@ class _RenderOrbitReorderBox extends RenderBox
       index++;
       child = pd.nextSibling;
     }
-    return constraints.constrain(Size(boundedWidth ? constraints.maxWidth : maxChildWidth, y));
+    return constraints.constrain(
+      Size(boundedWidth ? constraints.maxWidth : maxChildWidth, y),
+    );
   }
 
   @override
@@ -949,7 +989,9 @@ class _RenderOrbitReorderBox extends RenderBox
   double computeMinIntrinsicHeight(double width) {
     if (_isGrid) {
       final crossAxisCount = _gridCrossAxisCount(width);
-      final rows = childCount == 0 ? 0 : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
+      final rows = childCount == 0
+          ? 0
+          : (childCount + crossAxisCount - 1) ~/ crossAxisCount;
       return rows == 0 ? 0.0 : rows * _mainAxisExtent! + (rows - 1) * _spacing;
     }
     var height = 0.0;
@@ -987,9 +1029,13 @@ class _RenderOrbitReorderBox extends RenderBox
   void performLayout() {
     _inPerformLayout = true;
     try {
-      final maxWidth = constraints.hasBoundedWidth ? constraints.maxWidth : null;
+      final maxWidth = constraints.hasBoundedWidth
+          ? constraints.maxWidth
+          : null;
       final widthChanged =
-          _lastMaxWidth != null && maxWidth != null && (maxWidth - _lastMaxWidth!).abs() > 0.5;
+          _lastMaxWidth != null &&
+          maxWidth != null &&
+          (maxWidth - _lastMaxWidth!).abs() > 0.5;
       _lastMaxWidth = maxWidth;
 
       final newKeys = <Object>[];
@@ -1127,7 +1173,8 @@ class _RenderOrbitReorderBox extends RenderBox
       }
       final indexDelta = _activeIndexDeltas[key] ?? 0;
       final isHero =
-          indexDelta.abs() == maxAbsIndexDelta && (indexDelta > 0 || !hasPositiveAtMax);
+          indexDelta.abs() == maxAbsIndexDelta &&
+          (indexDelta > 0 || !hasPositiveAtMax);
       if (isHero) {
         heroes.add(box);
         heroKeys.add(key);
@@ -1140,7 +1187,10 @@ class _RenderOrbitReorderBox extends RenderBox
   }
 
   void _paintElevatedBackdrop(Canvas canvas, Rect rect, double progress) {
-    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(_movingBackdropRadius));
+    final rrect = RRect.fromRectAndRadius(
+      rect,
+      Radius.circular(_movingBackdropRadius),
+    );
     final lift = math.sin(math.pi * progress).clamp(0.0, 1.0);
     if (lift > 0.001) {
       final shadowPaint = Paint()
@@ -1170,7 +1220,11 @@ class _RenderOrbitReorderBox extends RenderBox
       final key = pd.itemKey ?? box;
       final visualOrigin = offset + _visualOffsetForChild(box);
       if (heroKeys.contains(key)) {
-        _paintElevatedBackdrop(context.canvas, visualOrigin & box.size, progress);
+        _paintElevatedBackdrop(
+          context.canvas,
+          visualOrigin & box.size,
+          progress,
+        );
       }
       context.paintChild(box, visualOrigin);
     }
@@ -1282,14 +1336,12 @@ class _OrbitDirectionalEntranceState extends State<OrbitDirectionalEntrance>
       builder: (context, child) {
         final t = _curved.value;
         final shift = (1.0 - t) * widget.distance * _activeDir.sign;
-        final offset =
-            widget.axis == Axis.horizontal ? Offset(shift, 0) : Offset(0, shift);
+        final offset = widget.axis == Axis.horizontal
+            ? Offset(shift, 0)
+            : Offset(0, shift);
         return Opacity(
           opacity: ui.lerpDouble(0.90, 1.0, t)!,
-          child: Transform.translate(
-            offset: offset,
-            child: child,
-          ),
+          child: Transform.translate(offset: offset, child: child),
         );
       },
     );
@@ -1303,11 +1355,13 @@ class OrbitSharedAxisPageSwitcher extends StatefulWidget {
     required this.pageIndex,
     required this.child,
     this.axis = Axis.vertical,
+    this.compact = false,
   });
 
   final int pageIndex;
   final Widget child;
   final Axis axis;
+  final bool compact;
 
   @override
   State<OrbitSharedAxisPageSwitcher> createState() =>
@@ -1328,8 +1382,10 @@ class _OrbitSharedAxisPageSwitcherState
 
   Widget _transition(Widget child, Animation<double> animation) {
     // Each page keeps its entrance direction if navigation reverses mid-flight.
-    final shift = 8.0 * _direction;
-    final offset = widget.axis == Axis.vertical ? Offset(0, shift) : Offset(shift, 0);
+    final shift = (widget.compact ? 5.0 : 8.0) * _direction;
+    final offset = widget.axis == Axis.vertical
+        ? Offset(0, shift)
+        : Offset(shift, 0);
     return AnimatedBuilder(
       animation: animation,
       child: child,
@@ -1347,8 +1403,14 @@ class _OrbitSharedAxisPageSwitcherState
   Widget build(BuildContext context) {
     final reduced = OrbitMotion.reduced(context);
     return AnimatedSwitcher(
-      duration: reduced ? Duration.zero : OrbitMotion.page,
-      reverseDuration: reduced ? Duration.zero : const Duration(milliseconds: 145),
+      duration: reduced
+          ? Duration.zero
+          : (widget.compact ? OrbitMotion.mobilePage : OrbitMotion.page),
+      reverseDuration: reduced
+          ? Duration.zero
+          : (widget.compact
+                ? OrbitMotion.mobilePageReverse
+                : const Duration(milliseconds: 145)),
       switchInCurve: OrbitMotion.out,
       switchOutCurve: Curves.linear,
       layoutBuilder: (current, previous) => Stack(
@@ -1423,14 +1485,14 @@ class _OrbitFocusRingState extends State<OrbitFocusRing> {
                     ),
                   ]
                 : _hovered
-                    ? [
-                        BoxShadow(
-                          color: c.accentPrimary.withValues(alpha: 0.14),
-                          blurRadius: 0,
-                          spreadRadius: 1.0,
-                        ),
-                      ]
-                    : const [],
+                ? [
+                    BoxShadow(
+                      color: c.accentPrimary.withValues(alpha: 0.14),
+                      blurRadius: 0,
+                      spreadRadius: 1.0,
+                    ),
+                  ]
+                : const [],
           ),
           child: widget.child,
         ),
@@ -1503,9 +1565,9 @@ class _OrbitDropdownState<T> extends State<OrbitDropdown<T>> {
               ),
             ),
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: enabled ? c.textPrimary : c.textDisabled,
-                  fontSize: 12.5,
-                ),
+              color: enabled ? c.textPrimary : c.textDisabled,
+              fontSize: 12.5,
+            ),
           ),
         ),
       ),
@@ -1550,30 +1612,38 @@ class OrbitToolbarButton extends StatelessWidget {
         final fg = !enabled
             ? c.textDisabled
             : danger
-                ? (activeVisual ? Colors.white : c.error)
-                : active
-                    ? c.accentPrimaryHover
-                    : (activeVisual ? c.textPrimary : c.textSecondary);
+            ? (activeVisual ? Colors.white : c.error)
+            : active
+            ? c.accentPrimaryHover
+            : (activeVisual ? c.textPrimary : c.textSecondary);
 
         final bg = !enabled
             ? c.appBg.withValues(alpha: 0.4)
             : danger
-                ? Color.lerp(activeVisual ? c.seal : c.sealSoft, c.seal, press * 0.6)!
-                : active
-                    ? Color.lerp(c.accentPrimarySoft, c.accentPrimary.withValues(alpha: 0.28), press)!
-                    : Color.lerp(
-                        hovered ? c.surface2 : c.appBg.withValues(alpha: 0.55),
-                        c.accentPrimarySoft,
-                        press * 0.75,
-                      )!;
+            ? Color.lerp(
+                activeVisual ? c.seal : c.sealSoft,
+                c.seal,
+                press * 0.6,
+              )!
+            : active
+            ? Color.lerp(
+                c.accentPrimarySoft,
+                c.accentPrimary.withValues(alpha: 0.28),
+                press,
+              )!
+            : Color.lerp(
+                hovered ? c.surface2 : c.appBg.withValues(alpha: 0.55),
+                c.accentPrimarySoft,
+                press * 0.75,
+              )!;
 
         final borderColor = !enabled
             ? c.borderSubtle
             : danger
-                ? c.seal
-                : active
-                    ? c.accentPrimary
-                    : (activeVisual ? c.accentPrimaryRing : c.borderControl);
+            ? c.seal
+            : active
+            ? c.accentPrimary
+            : (activeVisual ? c.accentPrimaryRing : c.borderControl);
 
         return AnimatedContainer(
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
@@ -1647,20 +1717,26 @@ class OrbitIconAction extends StatelessWidget {
           final fg = danger
               ? (lit ? c.error : c.textSecondary)
               : active
-                  ? c.accentPrimary
-                  : (lit ? c.textPrimary : c.textSecondary);
+              ? c.accentPrimary
+              : (lit ? c.textPrimary : c.textSecondary);
           final bg = danger && lit
               ? Color.lerp(c.sealSoft, c.seal.withValues(alpha: 0.36), press)!
               : active
-                  ? Color.lerp(c.accentPrimarySoft, c.accentPrimary.withValues(alpha: 0.28), press)!
-                  : (lit
-                      ? Color.lerp(c.surface2, c.accentPrimarySoft, press * 0.65)!
-                      : Colors.transparent);
+              ? Color.lerp(
+                  c.accentPrimarySoft,
+                  c.accentPrimary.withValues(alpha: 0.28),
+                  press,
+                )!
+              : (lit
+                    ? Color.lerp(c.surface2, c.accentPrimarySoft, press * 0.65)!
+                    : Colors.transparent);
           final border = active
               ? c.accentPrimaryRing
               : (lit
-                  ? (danger ? c.seal.withValues(alpha: 0.65) : c.borderControl)
-                  : Colors.transparent);
+                    ? (danger
+                          ? c.seal.withValues(alpha: 0.65)
+                          : c.borderControl)
+                    : Colors.transparent);
 
           return AnimatedContainer(
             duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
@@ -1721,7 +1797,9 @@ class _OrbitInteractiveCardState extends State<OrbitInteractiveCard> {
     if (!interactive) {
       final bg = widget.selected
           ? c.accentPrimarySoft
-          : (_hovered ? (widget.hoverColor ?? c.surface2) : (widget.baseColor ?? c.surface1));
+          : (_hovered
+                ? (widget.hoverColor ?? c.surface2)
+                : (widget.baseColor ?? c.surface1));
       final border = widget.selected
           ? c.accentPrimary
           : (_hovered ? c.accentPrimaryRing : c.border);
@@ -1762,7 +1840,9 @@ class _OrbitInteractiveCardState extends State<OrbitInteractiveCard> {
         final bg = widget.selected
             ? c.accentPrimarySoft
             : Color.lerp(
-                lit ? (widget.hoverColor ?? c.surface2) : (widget.baseColor ?? c.surface1),
+                lit
+                    ? (widget.hoverColor ?? c.surface2)
+                    : (widget.baseColor ?? c.surface1),
                 c.accentPrimarySoft,
                 press * 0.45,
               )!;
@@ -1829,8 +1909,12 @@ class OrbitSegmentButton extends StatelessWidget {
             color: active
                 ? c.accentPrimarySoft
                 : (lit && enabled
-                    ? Color.lerp(c.surface2, c.accentPrimarySoft, press * 0.5)!
-                    : c.appBg),
+                      ? Color.lerp(
+                          c.surface2,
+                          c.accentPrimarySoft,
+                          press * 0.5,
+                        )!
+                      : c.appBg),
             borderRadius: BorderRadius.circular(5),
             border: Border.all(
               color: active
@@ -1857,8 +1941,8 @@ class OrbitSegmentButton extends StatelessWidget {
                   color: !enabled
                       ? c.textDisabled
                       : active
-                          ? c.accentPrimaryHover
-                          : (lit ? c.textPrimary : c.textSecondary),
+                      ? c.accentPrimaryHover
+                      : (lit ? c.textPrimary : c.textSecondary),
                   fontSize: 12,
                   fontWeight: active ? FontWeight.w600 : FontWeight.w500,
                 ),
@@ -1873,11 +1957,7 @@ class OrbitSegmentButton extends StatelessWidget {
 
 /// Compact circular clear button for input fields (search, filter, path, dialogs).
 class OrbitClearButton extends StatelessWidget {
-  const OrbitClearButton({
-    super.key,
-    required this.onTap,
-    this.tooltip = '清空',
-  });
+  const OrbitClearButton({super.key, required this.onTap, this.tooltip = '清空'});
 
   final VoidCallback onTap;
   final String tooltip;
@@ -1941,8 +2021,8 @@ Future<T?> showOrbitContextMenu<T>({
 
 double _contextMenuItemHeight(TargetPlatform platform) =>
     platform == TargetPlatform.android || platform == TargetPlatform.iOS
-        ? 34
-        : 28;
+    ? 34
+    : 28;
 
 /// Tactile Obsidian Gold popup/context menu row with rounded pill hover fill,
 /// leading icon, optional badge, plain shortcut, and selected checkmark.
@@ -1994,29 +2074,29 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
     final activeColor = widget.danger
         ? c.error
         : widget.accent || widget.selected
-            ? c.accentPrimaryHover
-            : c.textPrimary;
+        ? c.accentPrimaryHover
+        : c.textPrimary;
     final iconColor = !enabled
         ? c.textDisabled
         : widget.danger
-            ? c.error
-            : (widget.accent || widget.selected || _hovered)
-                ? c.accentPrimary
-                : c.textSecondary;
+        ? c.error
+        : (widget.accent || widget.selected || _hovered)
+        ? c.accentPrimary
+        : c.textSecondary;
     final bgColor = !enabled
         ? Colors.transparent
         : _hovered
-            ? (widget.danger ? c.sealSoft : c.accentPrimarySoft)
-            : widget.selected
-                ? c.accentPrimarySoft.withValues(alpha: 0.45)
-                : Colors.transparent;
+        ? (widget.danger ? c.sealSoft : c.accentPrimarySoft)
+        : widget.selected
+        ? c.accentPrimarySoft.withValues(alpha: 0.45)
+        : Colors.transparent;
     final borderColor = !enabled
         ? Colors.transparent
         : _hovered
-            ? (widget.danger
-                ? c.seal.withValues(alpha: 0.5)
-                : c.accentPrimaryRing.withValues(alpha: 0.65))
-            : Colors.transparent;
+        ? (widget.danger
+              ? c.seal.withValues(alpha: 0.5)
+              : c.accentPrimaryRing.withValues(alpha: 0.65))
+        : Colors.transparent;
 
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -2028,7 +2108,9 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
       },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: enabled ? () => Navigator.of(context).pop<T>(widget.value) : null,
+        onTap: enabled
+            ? () => Navigator.of(context).pop<T>(widget.value)
+            : null,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 1),
           child: AnimatedContainer(
@@ -2065,7 +2147,10 @@ class _OrbitPopupMenuItemState<T> extends State<OrbitPopupMenuItem<T>> {
                 if (widget.badge != null && widget.badge!.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5.5,
+                      vertical: 1.5,
+                    ),
                     decoration: BoxDecoration(
                       color: widget.danger ? c.sealSoft : c.surface1,
                       borderRadius: BorderRadius.circular(4),
@@ -2217,7 +2302,9 @@ class OrbitDialogShell extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     final accentBg = danger ? c.sealSoft : c.accentPrimarySoft;
-    final accentBorder = danger ? c.seal.withValues(alpha: 0.55) : c.accentPrimaryRing;
+    final accentBorder = danger
+        ? c.seal.withValues(alpha: 0.55)
+        : c.accentPrimaryRing;
     final accentFg = danger ? c.error : c.accentPrimary;
 
     return Dialog(
@@ -2277,7 +2364,8 @@ class OrbitDialogShell extends StatelessWidget {
                                 title,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
                                       fontSize: 15,
                                       fontWeight: FontWeight.w600,
                                     ),
@@ -2291,7 +2379,9 @@ class OrbitDialogShell extends StatelessWidget {
                                   style: TextStyle(
                                     color: c.textMuted,
                                     fontSize: 11.5,
-                                    fontFamily: subtitleMono ? 'JetBrains Mono' : null,
+                                    fontFamily: subtitleMono
+                                        ? 'JetBrains Mono'
+                                        : null,
                                   ),
                                 ),
                               ],
@@ -2330,7 +2420,9 @@ class OrbitDialogShell extends StatelessWidget {
                     ),
                     child: Row(
                       children: [
-                        if (footerHint != null && footerHint!.isNotEmpty && !compact)
+                        if (footerHint != null &&
+                            footerHint!.isNotEmpty &&
+                            !compact)
                           Expanded(
                             child: Text(
                               footerHint!,
@@ -2619,8 +2711,8 @@ class _OrbitCopyableLabelState extends State<OrbitCopyableLabel> {
                 final iconColor = _copied
                     ? c.accentSecondary
                     : (lit
-                        ? c.accentPrimary
-                        : c.textMuted.withValues(alpha: 0.72));
+                          ? c.accentPrimary
+                          : c.textMuted.withValues(alpha: 0.72));
 
                 return AnimatedContainer(
                   duration: OrbitMotion.durationOf(context, OrbitMotion.fast),

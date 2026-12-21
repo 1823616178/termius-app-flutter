@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SESSIONS: usize = 16;
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 pub const MAX_INPUT_BYTES_PER_SEC: usize = 1024 * 1024;
+/// Maximum size of one FFI terminal input request.  The streaming writer still
+/// applies the per-second budget after this request-level guard.
+pub const MAX_INPUT_BYTES_PER_REQUEST: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -474,6 +477,8 @@ pub struct BootstrapSnapshot {
     pub legacy_db_detected: bool,
     #[serde(default)]
     pub local_shells: Vec<LocalShellProfile>,
+    #[serde(default)]
+    pub terminal_adapters: Vec<crate::terminal::TerminalAdapterProfile>,
     #[serde(default)]
     pub tunnels: Vec<TunnelRule>,
     #[serde(default)]

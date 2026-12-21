@@ -20,6 +20,7 @@ use orbit_core::validation::{
     normalize_ssh_host, resolve_effective_keepalive_secs, MAX_KEEPALIVE_COUNT,
     MAX_KEEPALIVE_DURATION_MINUTES, MAX_KEEPALIVE_SECS,
 };
+use orbit_core::terminal::remote_adapter_command;
 use orbit_vt::stream::{frame_interval_ns, next_command, InputBudget, StreamPacer};
 use orbit_vt::{ClipboardStoreCallback, HeadlessTerminal};
 use parking_lot::Mutex;
@@ -1121,6 +1122,11 @@ pub struct ConnectParams {
     pub host: Host,
     pub password: Option<String>,
     pub mode: String, // "shell" | "sftp"
+    /// Optional built-in frontend started after the remote PTY is allocated.
+    /// The command is assembled from the shared adapter catalog and shell
+    /// quoted before it is sent to the remote shell.
+    pub terminal_adapter: Option<String>,
+    pub terminal_session: Option<String>,
     pub cols: u16,
     pub rows: u16,
     pub appearance: orbit_vt::themes::TerminalAppearance,
@@ -1369,6 +1375,28 @@ pub async fn connect_ssh_session(
         }));
     }
 
+    if params.terminal_adapter.is_some() && params.mode != "shell" {
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "invalid-terminal-adapter-mode", "en")
+            .await;
+        return Err(SshError::Channel(
+            "终端适配器只能用于交互式 shell 会话".into(),
+        ));
+    }
+    let startup_command = match params.terminal_adapter.as_deref() {
+        Some(adapter_id) if !adapter_id.trim().is_empty() => Some(
+            remote_adapter_command(
+                adapter_id,
+                &session_id,
+                params.terminal_session.as_deref(),
+            )
+            .ok_or_else(|| SshError::Channel(format!(
+                "未知或不支持远程启动的终端适配器: {adapter_id}"
+            )))?,
+        ),
+        _ => None,
+    };
+
     let channel_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(SshError::Cancelled),
@@ -1409,6 +1437,19 @@ pub async fn connect_ssh_session(
         }
     };
 
+    let (mut read_half, write_half) = channel.split();
+    if let Some(command) = startup_command {
+        let startup = format!("{command}\r");
+        if let Err(err) = write_half.data(startup.as_bytes()).await {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "adapter-start-failed", "en")
+                .await;
+            return Err(SshError::Channel(format!(
+                "启动终端适配器失败: {err}"
+            )));
+        }
+    }
+
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ShellCmd>(256);
     let (mut pacer, pty_reply, mut reply_rx) = StreamPacer::new(Arc::clone(&frame_interval_ns));
     let events_clipboard = Arc::clone(&events);
@@ -1432,8 +1473,6 @@ pub async fn connect_ssh_session(
         params.host.name, username, address, port
     );
     vt.advance(banner.as_bytes());
-
-    let (mut read_half, write_half) = channel.split();
 
     // Writer task with 1 MiB/s UTF-8 input rate guard.
     let cancel_writer = cancel.clone();
@@ -1760,6 +1799,8 @@ mod tests {
                 },
                 password: Some("secret".into()),
                 mode: "shell".into(),
+                terminal_adapter: None,
+                terminal_session: None,
                 cols: 80,
                 rows: 24,
                 appearance: orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),

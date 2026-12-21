@@ -16,7 +16,7 @@ use orbit_core::known_hosts::{
 use orbit_core::models::{
     AppPreferences, AuthKind, BootstrapSnapshot, CoreEvent, Host, HostGroupInput, HostInput,
     KnownHostEntry, LocalShellProfile, SftpConflictDecision, TunnelRuleInput, TunnelRuntimeState,
-    TunnelStatusEvent, TunnelType,
+    TunnelStatusEvent, TunnelType, MAX_INPUT_BYTES_PER_REQUEST,
 };
 use orbit_core::validation::{
     clamp_keepalive_preferences, normalize_ssh_host, validate_tunnel_input, MAX_KEEPALIVE_SECS,
@@ -24,7 +24,10 @@ use orbit_core::validation::{
 #[cfg(not(windows))]
 use orbit_core::vault::KeyedAesGcmVault;
 use orbit_core::vault::{SecretVault, SystemVault};
-use orbit_local::{detect_local_shells, open_local_session, LiveLocalSession, LocalConnectParams};
+use orbit_local::{
+    detect_local_shells, detect_terminal_adapters, open_local_session, LiveLocalSession,
+    LocalConnectParams,
+};
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
     connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
@@ -38,6 +41,7 @@ use orbit_sync::{
     SyncVaultUnlockInput,
 };
 use orbit_vt::{themes::TerminalAppearance, HeadlessTerminal, SearchQuery, SnapshotEncodeResult};
+use orbit_core::terminal::{local_adapter_command, terminal_adapter};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -622,7 +626,7 @@ pub unsafe extern "C" fn orbit_send_terminal_input(
     len: usize,
     flags: u8,
 ) -> i32 {
-    if session_id.is_null() || data.is_null() || len > 2 * 1024 * 1024 {
+    if session_id.is_null() || data.is_null() || len > MAX_INPUT_BYTES_PER_REQUEST {
         return -1;
     }
     let Ok(sid) = CStr::from_ptr(session_id).to_str() else { return -1 };
@@ -841,6 +845,9 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .await
                 .unwrap_or_default();
             *core.local_shells.lock() = Some(local_shells.clone());
+            let terminal_adapters = tokio::task::spawn_blocking(detect_terminal_adapters)
+                .await
+                .unwrap_or_default();
             let tunnels = core.db.list_tunnels()?;
             let tunnel_statuses = core.tunnels.list_statuses();
             let sync_resume = Arc::clone(&core.sync);
@@ -857,6 +864,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 agent_available: is_ssh_agent_available(),
                 legacy_db_detected,
                 local_shells,
+                terminal_adapters,
                 tunnels,
                 tunnel_statuses,
             };
@@ -882,6 +890,12 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 detected
             };
             Ok(serde_json::to_value(shells)?)
+        }
+        "listTerminalAdapters" => {
+            let adapters = tokio::task::spawn_blocking(detect_terminal_adapters)
+                .await
+                .unwrap_or_default();
+            Ok(serde_json::to_value(adapters)?)
         }
         "listHosts" => Ok(serde_json::to_value(core.db.list_hosts()?)?),
         "getHostPassword" => {
@@ -1285,6 +1299,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 username: Option<String>,
                 password: Option<String>,
                 mode: Option<String>,
+                terminal_adapter: Option<String>,
+                adapter_session: Option<String>,
                 cols: Option<u16>,
                 rows: Option<u16>,
             }
@@ -1346,6 +1362,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     host,
                     password: resolved_password,
                     mode: req.mode.unwrap_or_else(|| "shell".into()),
+                    terminal_adapter: req.terminal_adapter,
+                    terminal_session: req.adapter_session,
                     cols: req.cols.unwrap_or(120),
                     rows: req.rows.unwrap_or(36),
                     appearance: terminal_appearance(&prefs),
@@ -1410,6 +1428,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 env: Option<std::collections::BTreeMap<String, String>>,
                 cwd: Option<String>,
                 title: Option<String>,
+                adapter_id: Option<String>,
+                adapter_session: Option<String>,
                 cols: Option<u16>,
                 rows: Option<u16>,
             }
@@ -1429,7 +1449,39 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 }
             };
 
-            let mut profile = if let Some(pid) = req
+            let mut profile = if let Some(adapter_id) = req
+                .adapter_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let adapter = terminal_adapter(adapter_id)
+                    .filter(|adapter| adapter.local)
+                    .ok_or_else(|| anyhow!("未知或不支持本地启动的终端适配器: {adapter_id}"))?;
+                let (executable, args) = local_adapter_command(
+                    &adapter.id,
+                    req.session_id.as_deref().unwrap_or("local"),
+                    req.adapter_session.as_deref(),
+                )
+                .ok_or_else(|| anyhow!("无法构造终端适配器启动参数: {adapter_id}"))?;
+                LocalShellProfile {
+                    id: format!("adapter:{}", adapter.id),
+                    name: req
+                        .title
+                        .clone()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or(adapter.name),
+                    kind: adapter.kind,
+                    badge: adapter.badge,
+                    executable,
+                    args,
+                    env: std::collections::BTreeMap::new(),
+                    cwd: req.cwd.clone(),
+                    platform: std::env::consts::OS.to_string(),
+                    description: adapter.description,
+                    is_default: false,
+                }
+            } else if let Some(pid) = req
                 .profile_id
                 .as_deref()
                 .map(str::trim)
@@ -2248,6 +2300,9 @@ fn terminal_input_bytes(payload: &Value) -> Result<Vec<u8>> {
         let values = value
             .as_array()
             .ok_or_else(|| anyhow!("dataBytes 必须是字节数组"))?;
+        if values.len() > MAX_INPUT_BYTES_PER_REQUEST {
+            return Err(anyhow!("终端输入单次不能超过 2 MiB"));
+        }
         return values
             .iter()
             .map(|value| {
@@ -2258,7 +2313,11 @@ fn terminal_input_bytes(payload: &Value) -> Result<Vec<u8>> {
             })
             .collect();
     }
-    Ok(req_str(payload, "data")?.into_bytes())
+    let data = req_str(payload, "data")?.into_bytes();
+    if data.len() > MAX_INPUT_BYTES_PER_REQUEST {
+        return Err(anyhow!("终端输入单次不能超过 2 MiB"));
+    }
+    Ok(data)
 }
 
 fn get_session(core: &CoreState, id: &str) -> Result<LiveTerminalSession> {
@@ -2305,6 +2364,8 @@ mod tests {
         );
         assert!(terminal_input_bytes(&json!({"dataBytes": [256]})).is_err());
         assert!(terminal_input_bytes(&json!({"dataBytes": [-1]})).is_err());
+        let oversized = "x".repeat(MAX_INPUT_BYTES_PER_REQUEST + 1);
+        assert!(terminal_input_bytes(&json!({"data": oversized})).is_err());
     }
 
     #[test]

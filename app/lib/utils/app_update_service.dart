@@ -63,7 +63,8 @@ class AppReleaseAsset {
   final int size;
   final String? sha256;
 
-  factory AppReleaseAsset.fromGitHubJson(Map<String, dynamic> j) => AppReleaseAsset(
+  factory AppReleaseAsset.fromGitHubJson(Map<String, dynamic> j) =>
+      AppReleaseAsset(
         name: j['name'] as String? ?? '',
         downloadUrl: j['browser_download_url'] as String? ?? '',
         size: (j['size'] as num?)?.toInt() ?? 0,
@@ -102,7 +103,9 @@ class AppReleaseInfo {
     final tagName = (j['tag_name'] as String? ?? '').trim();
     final version = normalizeVersion(tagName);
     final rawName = (j['name'] as String? ?? '').trim();
-    final title = rawName.isNotEmpty ? rawName : (tagName.isNotEmpty ? tagName : 'v$version');
+    final title = rawName.isNotEmpty
+        ? rawName
+        : (tagName.isNotEmpty ? tagName : 'v$version');
     final notes = (j['body'] as String? ?? '').trim();
     final htmlUrl = (j['html_url'] as String? ?? '').trim();
     final publishedAt = (j['published_at'] as String? ?? '').trim();
@@ -126,7 +129,11 @@ class AppReleaseInfo {
           .where((a) => a.name.toLowerCase() == exactName)
           .firstOrNull;
       checksum ??= rawAssets
-          .where((a) => a.name.toLowerCase().endsWith('.sha256') || a.name.toLowerCase().contains('sha256sums'))
+          .where(
+            (a) =>
+                a.name.toLowerCase().endsWith('.sha256') ||
+                a.name.toLowerCase().contains('sha256sums'),
+          )
           .firstOrNull;
     }
 
@@ -204,21 +211,22 @@ class AppUpdateState {
     String? errorMessage,
     bool clearErrorMessage = false,
     DateTime? checkedAt,
-  }) =>
-      AppUpdateState(
-        currentVersion: currentVersion ?? this.currentVersion,
-        phase: phase ?? this.phase,
-        latestRelease:
-            clearLatestRelease ? null : (latestRelease ?? this.latestRelease),
-        downloadedPath: clearDownloadedPath
-            ? null
-            : (downloadedPath ?? this.downloadedPath),
-        downloadedBytes: downloadedBytes ?? this.downloadedBytes,
-        totalBytes: totalBytes ?? this.totalBytes,
-        errorMessage:
-            clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
-        checkedAt: checkedAt ?? this.checkedAt,
-      );
+  }) => AppUpdateState(
+    currentVersion: currentVersion ?? this.currentVersion,
+    phase: phase ?? this.phase,
+    latestRelease: clearLatestRelease
+        ? null
+        : (latestRelease ?? this.latestRelease),
+    downloadedPath: clearDownloadedPath
+        ? null
+        : (downloadedPath ?? this.downloadedPath),
+    downloadedBytes: downloadedBytes ?? this.downloadedBytes,
+    totalBytes: totalBytes ?? this.totalBytes,
+    errorMessage: clearErrorMessage
+        ? null
+        : (errorMessage ?? this.errorMessage),
+    checkedAt: checkedAt ?? this.checkedAt,
+  );
 }
 
 /// Strips a leading `v`/`V` prefix and whitespace from a release tag or version string.
@@ -237,7 +245,9 @@ int compareSemanticVersions(String a, String b) {
   final pa = _ParsedSemVer.parse(a);
   final pb = _ParsedSemVer.parse(b);
 
-  final maxLen = pa.core.length > pb.core.length ? pa.core.length : pb.core.length;
+  final maxLen = pa.core.length > pb.core.length
+      ? pa.core.length
+      : pb.core.length;
   for (var i = 0; i < maxLen; i++) {
     final va = i < pa.core.length ? pa.core[i] : 0;
     final vb = i < pb.core.length ? pb.core[i] : 0;
@@ -314,13 +324,16 @@ AppReleaseAsset? selectPlatformReleaseAsset(
   }
 
   if (os == 'linux') {
-    final isArm64 = Platform.version.toLowerCase().contains('arm64') ||
+    final isArm64 =
+        Platform.version.toLowerCase().contains('arm64') ||
         Platform.version.toLowerCase().contains('aarch64');
     bool matchesArch(AppReleaseAsset a) {
       final lower = a.name.toLowerCase();
       return isArm64
           ? (lower.contains('arm64') || lower.contains('aarch64'))
-          : (lower.contains('amd64') || lower.contains('x86_64') || lower.contains('x64'));
+          : (lower.contains('amd64') ||
+                lower.contains('x86_64') ||
+                lower.contains('x64'));
     }
 
     final debs = assets
@@ -348,9 +361,7 @@ AppReleaseAsset? selectPlatformReleaseAsset(
     return assets
             .where((a) => a.name.toLowerCase().endsWith('.dmg'))
             .firstOrNull ??
-        assets
-            .where((a) => a.name.toLowerCase().endsWith('.zip'))
-            .firstOrNull;
+        assets.where((a) => a.name.toLowerCase().endsWith('.zip')).firstOrNull;
   }
 
   return null;
@@ -397,19 +408,81 @@ Future<String> computeFileSha256(File file) async {
 
 class _Sha256Hasher {
   static const List<int> _k = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98,
+    0x71374491,
+    0xb5c0fbcf,
+    0xe9b5dba5,
+    0x3956c25b,
+    0x59f111f1,
+    0x923f82a4,
+    0xab1c5ed5,
+    0xd807aa98,
+    0x12835b01,
+    0x243185be,
+    0x550c7dc3,
+    0x72be5d74,
+    0x80deb1fe,
+    0x9bdc06a7,
+    0xc19bf174,
+    0xe49b69c1,
+    0xefbe4786,
+    0x0fc19dc6,
+    0x240ca1cc,
+    0x2de92c6f,
+    0x4a7484aa,
+    0x5cb0a9dc,
+    0x76f988da,
+    0x983e5152,
+    0xa831c66d,
+    0xb00327c8,
+    0xbf597fc7,
+    0xc6e00bf3,
+    0xd5a79147,
+    0x06ca6351,
+    0x14292967,
+    0x27b70a85,
+    0x2e1b2138,
+    0x4d2c6dfc,
+    0x53380d13,
+    0x650a7354,
+    0x766a0abb,
+    0x81c2c92e,
+    0x92722c85,
+    0xa2bfe8a1,
+    0xa81a664b,
+    0xc24b8b70,
+    0xc76c51a3,
+    0xd192e819,
+    0xd6990624,
+    0xf40e3585,
+    0x106aa070,
+    0x19a4c116,
+    0x1e376c08,
+    0x2748774c,
+    0x34b0bcb5,
+    0x391c0cb3,
+    0x4ed8aa4a,
+    0x5b9cca4f,
+    0x682e6ff3,
+    0x748f82ee,
+    0x78a5636f,
+    0x84c87814,
+    0x8cc70208,
+    0x90befffa,
+    0xa4506ceb,
+    0xbef9a3f7,
+    0xc67178f2,
   ];
 
   final Uint32List _h = Uint32List.fromList([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    0x6a09e667,
+    0xbb67ae85,
+    0x3c6ef372,
+    0xa54ff53a,
+    0x510e527f,
+    0x9b05688c,
+    0x1f83d9ab,
+    0x5be0cd19,
   ]);
   final Uint8List _block = Uint8List(64);
   final Uint32List _w = Uint32List(64);
@@ -480,14 +553,17 @@ class _Sha256Hasher {
   void _compress(List<int> src, int offset) {
     for (var i = 0; i < 16; i++) {
       final j = offset + i * 4;
-      _w[i] = ((src[j] & 0xff) << 24) |
+      _w[i] =
+          ((src[j] & 0xff) << 24) |
           ((src[j + 1] & 0xff) << 16) |
           ((src[j + 2] & 0xff) << 8) |
           (src[j + 3] & 0xff);
     }
     for (var i = 16; i < 64; i++) {
-      final s0 = _rotr(_w[i - 15], 7) ^ _rotr(_w[i - 15], 18) ^ (_w[i - 15] >>> 3);
-      final s1 = _rotr(_w[i - 2], 17) ^ _rotr(_w[i - 2], 19) ^ (_w[i - 2] >>> 10);
+      final s0 =
+          _rotr(_w[i - 15], 7) ^ _rotr(_w[i - 15], 18) ^ (_w[i - 15] >>> 3);
+      final s1 =
+          _rotr(_w[i - 2], 17) ^ _rotr(_w[i - 2], 19) ^ (_w[i - 2] >>> 10);
       _w[i] = (_w[i - 16] + s0 + _w[i - 7] + s1) & 0xffffffff;
     }
 
@@ -542,15 +618,15 @@ class AppUpdateService {
     UpdateHttpClientFactory? httpClientFactory,
     UpdateDirResolver? updatesDirResolver,
     UpdateInstallerLauncher? installerLauncher,
-  })  : repo = (repo ?? kUpdateRepo).trim().isNotEmpty
-            ? (repo ?? kUpdateRepo).trim()
-            : kDefaultUpdateRepo,
-        currentVersion = normalizeVersion(currentVersion ?? kAppVersion),
-        operatingSystem = operatingSystem ?? Platform.operatingSystem,
-        _latestReleaseEndpoint = latestReleaseEndpoint,
-        _httpClientFactory = httpClientFactory ?? HttpClient.new,
-        _updatesDirResolver = updatesDirResolver ?? _defaultUpdatesDir,
-        _installerLauncher = installerLauncher ?? _defaultLaunchInstaller;
+  }) : repo = (repo ?? kUpdateRepo).trim().isNotEmpty
+           ? (repo ?? kUpdateRepo).trim()
+           : kDefaultUpdateRepo,
+       currentVersion = normalizeVersion(currentVersion ?? kAppVersion),
+       operatingSystem = operatingSystem ?? Platform.operatingSystem,
+       _latestReleaseEndpoint = latestReleaseEndpoint,
+       _httpClientFactory = httpClientFactory ?? HttpClient.new,
+       _updatesDirResolver = updatesDirResolver ?? _defaultUpdatesDir,
+       _installerLauncher = installerLauncher ?? _defaultLaunchInstaller;
 
   final String repo;
   final String currentVersion;
@@ -574,9 +650,14 @@ class AppUpdateService {
           .getUrl(latestReleaseApiUri)
           .timeout(const Duration(seconds: 15));
       req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
-      req.headers.set(HttpHeaders.userAgentHeader, 'JianLai-Orbit/$currentVersion');
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'JianLai-Orbit/$currentVersion',
+      );
       final res = await req.close().timeout(const Duration(seconds: 15));
-      final body = await utf8.decodeStream(res).timeout(const Duration(seconds: 15));
+      final body = await utf8
+          .decodeStream(res)
+          .timeout(const Duration(seconds: 15));
 
       if (res.statusCode == 404) {
         return null;
@@ -638,8 +719,12 @@ class AppUpdateService {
             for (final key in manifestKeys) {
               final entry = decoded[key];
               if (entry is Map<String, dynamic>) {
-                final sha = (entry['sha256'] as String? ?? '').trim().toLowerCase();
-                final name = (entry['fileName'] as String? ?? '').trim().toLowerCase();
+                final sha = (entry['sha256'] as String? ?? '')
+                    .trim()
+                    .toLowerCase();
+                final name = (entry['fileName'] as String? ?? '')
+                    .trim()
+                    .toLowerCase();
                 if (sha.length == 64 &&
                     (name.isEmpty || name == asset.name.toLowerCase())) {
                   return sha;
@@ -662,7 +747,10 @@ class AppUpdateService {
     client.connectionTimeout = const Duration(seconds: 12);
     try {
       final req = await client.getUrl(uri).timeout(const Duration(seconds: 12));
-      req.headers.set(HttpHeaders.userAgentHeader, 'JianLai-Orbit/$currentVersion');
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'JianLai-Orbit/$currentVersion',
+      );
       final res = await req.close().timeout(const Duration(seconds: 12));
       if (res.statusCode < 200 || res.statusCode >= 300) return null;
       return await utf8.decodeStream(res).timeout(const Duration(seconds: 12));
@@ -715,7 +803,10 @@ class AppUpdateService {
     IOSink? sink;
     try {
       final req = await client.getUrl(uri).timeout(const Duration(seconds: 20));
-      req.headers.set(HttpHeaders.userAgentHeader, 'JianLai-Orbit/$currentVersion');
+      req.headers.set(
+        HttpHeaders.userAgentHeader,
+        'JianLai-Orbit/$currentVersion',
+      );
       final res = await req.close().timeout(const Duration(seconds: 30));
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw AppUpdateException('下载安装包失败（HTTP ${res.statusCode}）');
@@ -793,21 +884,19 @@ class AppUpdateService {
     if (trimmed.isEmpty || !File(trimmed).existsSync()) return false;
     try {
       if (Platform.isWindows && trimmed.toLowerCase().endsWith('.msi')) {
-        await Process.start(
-          'msiexec.exe',
-          ['/i', trimmed],
-          mode: ProcessStartMode.detached,
-        );
+        await Process.start('msiexec.exe', [
+          '/i',
+          trimmed,
+        ], mode: ProcessStartMode.detached);
         return true;
       }
       if (Platform.isLinux && trimmed.toLowerCase().endsWith('.appimage')) {
         await Process.run('chmod', ['+x', trimmed]);
-        await Process.start(
-          trimmed,
-          const [],
-          mode: ProcessStartMode.detached,
-        );
+        await Process.start(trimmed, const [], mode: ProcessStartMode.detached);
         return true;
+      }
+      if (Platform.isAndroid && trimmed.toLowerCase().endsWith('.apk')) {
+        return await openAndroidApkInstaller(trimmed);
       }
       return await openWithSystemDefaultApp(trimmed);
     } catch (_) {

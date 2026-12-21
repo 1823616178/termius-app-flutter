@@ -1,11 +1,14 @@
 package com.graphite.orbit.graphite_orbit
 
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.view.RoundedCorner
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -28,6 +31,15 @@ class MainActivity : FlutterActivity() {
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
         private const val MASTER_KEY_LEN = 32
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -59,6 +71,10 @@ class MainActivity : FlutterActivity() {
                         val url = call.argument<String>("url")
                         result.success(openExternalUrl(url))
                     }
+                    "installApk" -> {
+                        val path = call.argument<String>("path")
+                        result.success(installApk(path))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -80,6 +96,27 @@ class MainActivity : FlutterActivity() {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun installApk(rawPath: String?): Boolean {
+        val file = rawPath?.trim()?.let(::File) ?: return false
+        if (!file.isFile || !file.name.lowercase().endsWith(".apk")) return false
+        return try {
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${applicationContext.packageName}.fileprovider",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
             true

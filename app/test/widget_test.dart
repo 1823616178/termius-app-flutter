@@ -2007,6 +2007,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('ESC'), findsOneWidget);
     expect(find.text('CTRL'), findsOneWidget);
+    final escChip = find.ancestor(
+      of: find.text('ESC'),
+      matching: find.byType(AnimatedContainer),
+    ).first;
+    expect(tester.getSize(escChip).height, greaterThanOrEqualTo(40));
     expect(tester.takeException(), isNull);
 
     // Cycle through every page on 390x844 phone dimensions to catch any overflow

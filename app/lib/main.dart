@@ -37,6 +37,22 @@ import 'widgets/tunnels_page.dart';
 import 'widgets/workspace_drag.dart';
 import 'widgets/workspace_tabs.dart';
 
+Future<void> _configureMobileSystemUi() async {
+  if (Platform.isAndroid) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+  SystemChrome.setSystemUIOverlayStyle(
+    const SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      statusBarIconBrightness: Brightness.light,
+      statusBarBrightness: Brightness.dark,
+      systemNavigationBarColor: Colors.transparent,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarIconBrightness: Brightness.light,
+    ),
+  );
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (isDesktopPlatform) {
@@ -55,24 +71,13 @@ Future<void> main() async {
       await windowManager.focus();
     });
   } else {
-    SystemChrome.setSystemUIOverlayStyle(
-      const SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-        systemNavigationBarColor: Color(0xFF0E1311),
-        systemNavigationBarIconBrightness: Brightness.light,
-      ),
-    );
+    await _configureMobileSystemUi();
   }
 
   final bridge = OrbitBridge.open();
   final controller = WorkbenchController(bridge, fontBundle: OrbitFontBundle());
   runApp(
-    GraphiteOrbitApp(
-      controller: controller,
-      autoCheckUpdatesOnStartup: true,
-    ),
+    GraphiteOrbitApp(controller: controller, autoCheckUpdatesOnStartup: true),
   );
 }
 
@@ -92,10 +97,15 @@ class GraphiteOrbitApp extends StatefulWidget {
 
 class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     with WindowListener, TrayListener, WidgetsBindingObserver {
-  static const _androidDisplayChannel = MethodChannel('com.graphite.orbit/android_display');
-  static const _singleInstanceChannel = MethodChannel('com.graphite.orbit/single_instance');
+  static const _androidDisplayChannel = MethodChannel(
+    'com.graphite.orbit/android_display',
+  );
+  static const _singleInstanceChannel = MethodChannel(
+    'com.graphite.orbit/single_instance',
+  );
 
-  final GlobalKey<ScaffoldState> _mobileScaffoldKey = GlobalKey<ScaffoldState>();
+  final GlobalKey<ScaffoldState> _mobileScaffoldKey =
+      GlobalKey<ScaffoldState>();
   late final _workspaceDrag = WorkspaceDrag(widget.controller);
   bool _quitting = false;
   bool _trayReady = false;
@@ -117,13 +127,19 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       trayManager.addListener(this);
       _singleInstanceChannel.setMethodCallHandler(_handleSingleInstanceCall);
     } else if (Platform.isAndroid) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_refreshDisplayCornerInsets()));
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_refreshDisplayCornerInsets()),
+      );
     }
-    widget.controller.clipboardWriter ??=
-        (text) => Clipboard.setData(ClipboardData(text: text));
+    widget.controller.clipboardWriter ??= (text) =>
+        Clipboard.setData(ClipboardData(text: text));
     widget.controller.addListener(_onControllerChanged);
-    widget.controller.activeTransferCountListenable.addListener(_onTransferCountChanged);
-    widget.controller.activeTunnelCountListenable.addListener(_onTransferCountChanged);
+    widget.controller.activeTransferCountListenable.addListener(
+      _onTransferCountChanged,
+    );
+    widget.controller.activeTunnelCountListenable.addListener(
+      _onTransferCountChanged,
+    );
     unawaited(_initApp());
   }
 
@@ -137,9 +153,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   Future<void> _refreshDisplayCornerInsets() async {
     if (!Platform.isAndroid || !mounted) return;
     try {
-      final raw = await _androidDisplayChannel.invokeMethod<Map<dynamic, dynamic>>(
-        'getRoundedCornerInsets',
-      );
+      final raw = await _androidDisplayChannel
+          .invokeMethod<Map<dynamic, dynamic>>('getRoundedCornerInsets');
       if (raw == null || !mounted) return;
       final next = DisplayCornerInsets.fromMap(raw);
       if (next != _displayCornerInsets) {
@@ -153,9 +168,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!isDesktopPlatform) {
+      if (state == AppLifecycleState.resumed) {
+        unawaited(_configureMobileSystemUi());
+      }
       if (state != AppLifecycleState.resumed) _workspaceDrag.cancel();
       widget.controller.setWindowVisible(state == AppLifecycleState.resumed);
-      if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
+      if (state == AppLifecycleState.paused ||
+          state == AppLifecycleState.detached) {
         unawaited(widget.controller.flushPreferences());
       }
     }
@@ -197,10 +216,14 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               'macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png',
               'assets/icon.png',
             ];
-      final iconPath = candidates.where((c) => File(c).existsSync()).firstOrNull;
+      final iconPath = candidates
+          .where((c) => File(c).existsSync())
+          .firstOrNull;
       if (iconPath == null) return;
       iconRequested = true;
-      await trayManager.setIcon(Platform.isMacOS ? iconPath : File(iconPath).absolute.path);
+      await trayManager.setIcon(
+        Platform.isMacOS ? iconPath : File(iconPath).absolute.path,
+      );
       if (Platform.isWindows || Platform.isMacOS) {
         await trayManager.setToolTip('剑来');
       }
@@ -217,10 +240,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   }
 
   (int, int, int) get _activityCounts => (
-        widget.controller.activeSessionCount,
-        widget.controller.activeTransferCount,
-        widget.controller.activeTunnelCount,
-      );
+    widget.controller.activeSessionCount,
+    widget.controller.activeTransferCount,
+    widget.controller.activeTunnelCount,
+  );
 
   Future<void> _refreshTrayMenu() async {
     if (!_trayReady || _updatingTrayMenu || _quitting) return;
@@ -293,8 +316,12 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       trayManager.removeListener(this);
     }
     widget.controller.removeListener(_onControllerChanged);
-    widget.controller.activeTransferCountListenable.removeListener(_onTransferCountChanged);
-    widget.controller.activeTunnelCountListenable.removeListener(_onTransferCountChanged);
+    widget.controller.activeTransferCountListenable.removeListener(
+      _onTransferCountChanged,
+    );
+    widget.controller.activeTunnelCountListenable.removeListener(
+      _onTransferCountChanged,
+    );
     widget.controller.dispose();
     super.dispose();
   }
@@ -343,7 +370,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                 : '当前仍有 $activeSessions 个 SSH 会话和 $activeTransfers 个 SFTP 传输任务正在运行。',
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.of(ctx).pop('cancel'), child: const Text('取消')),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('cancel'),
+              child: const Text('取消'),
+            ),
             OutlinedButton(
               onPressed: () => Navigator.of(ctx).pop('minimize'),
               child: const Text('最小化到后台'),
@@ -533,7 +563,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         groups: widget.controller.groups,
         encryptionAvailable: widget.controller.encryptionAvailable,
         defaultKeepalive: widget.controller.preferences.sshKeepaliveInterval,
-        globalKeepaliveOverride: widget.controller.preferences.sshKeepaliveOverrideHost,
+        globalKeepaliveOverride:
+            widget.controller.preferences.sshKeepaliveOverrideHost,
         onSave: widget.controller.saveHost,
         onTestConnectivity: widget.controller.testHostConnectivity,
         onCancelTestConnectivity: widget.controller.cancelHostConnectivityTest,
@@ -568,7 +599,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         ctrl.selectManual(null);
         return;
       }
-      if (ctrl.page == OrbitPage.clipboard && ctrl.selectedClipboardEntryId != null) {
+      if (ctrl.page == OrbitPage.clipboard &&
+          ctrl.selectedClipboardEntryId != null) {
         ctrl.selectClipboardEntry(null);
         return;
       }
@@ -615,55 +647,55 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     final isWorkspace = ctrl.page == OrbitPage.workspace;
     final otherPage = switch (ctrl.page) {
       OrbitPage.workspace => const SizedBox.shrink(
-          key: ValueKey('page-workspace-placeholder'),
-        ),
+        key: ValueKey('page-workspace-placeholder'),
+      ),
       OrbitPage.hosts => KeyedSubtree(
-          key: const ValueKey(OrbitPage.hosts),
-          child: HostsPage(
-            controller: ctrl,
-            onNewHost: () => _openHostEditor(shellCtx),
-            onEditHost: (h) => _openHostEditor(shellCtx, host: h),
-          ),
+        key: const ValueKey(OrbitPage.hosts),
+        child: HostsPage(
+          controller: ctrl,
+          onNewHost: () => _openHostEditor(shellCtx),
+          onEditHost: (h) => _openHostEditor(shellCtx, host: h),
         ),
+      ),
       OrbitPage.sftp => KeyedSubtree(
-          key: const ValueKey(OrbitPage.sftp),
-          child: SftpPage(
-            controller: ctrl,
-            onNewHost: () => _openHostEditor(shellCtx),
-            onEditHost: (h) => _openHostEditor(shellCtx, host: h),
-          ),
+        key: const ValueKey(OrbitPage.sftp),
+        child: SftpPage(
+          controller: ctrl,
+          onNewHost: () => _openHostEditor(shellCtx),
+          onEditHost: (h) => _openHostEditor(shellCtx, host: h),
         ),
+      ),
       OrbitPage.tunnels => KeyedSubtree(
-          key: const ValueKey(OrbitPage.tunnels),
-          child: TunnelsPage(
-            controller: ctrl,
-            onNewHost: () => _openHostEditor(shellCtx),
-          ),
+        key: const ValueKey(OrbitPage.tunnels),
+        child: TunnelsPage(
+          controller: ctrl,
+          onNewHost: () => _openHostEditor(shellCtx),
         ),
+      ),
       OrbitPage.handbook => CommandHandbookPage(
-          key: const ValueKey(OrbitPage.handbook),
-          controller: ctrl,
-        ),
+        key: const ValueKey(OrbitPage.handbook),
+        controller: ctrl,
+      ),
       OrbitPage.clipboard => ClipboardHistoryPage(
-          key: const ValueKey(OrbitPage.clipboard),
-          controller: ctrl,
-        ),
+        key: const ValueKey(OrbitPage.clipboard),
+        controller: ctrl,
+      ),
       OrbitPage.identities => KeyedSubtree(
-          key: const ValueKey(OrbitPage.identities),
-          child: IdentitiesPage(controller: ctrl),
-        ),
+        key: const ValueKey(OrbitPage.identities),
+        child: IdentitiesPage(controller: ctrl),
+      ),
       OrbitPage.sync => KeyedSubtree(
-          key: const ValueKey(OrbitPage.sync),
-          child: SyncPage(controller: ctrl),
-        ),
+        key: const ValueKey(OrbitPage.sync),
+        child: SyncPage(controller: ctrl),
+      ),
       OrbitPage.settings => KeyedSubtree(
-          key: const ValueKey(OrbitPage.settings),
-          child: SettingsPage(
-            controller: ctrl,
-            onOpenUpdateDialog: () => unawaited(_openUpdateDialog(shellCtx)),
-            onQuitForUpdate: _quitApp,
-          ),
+        key: const ValueKey(OrbitPage.settings),
+        child: SettingsPage(
+          controller: ctrl,
+          onOpenUpdateDialog: () => unawaited(_openUpdateDialog(shellCtx)),
+          onQuitForUpdate: _quitApp,
         ),
+      ),
     };
     return Stack(
       fit: StackFit.expand,
@@ -675,10 +707,15 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
             child: ExcludeFocus(
               excluding: !isWorkspace,
               child: OrbitDirectionalEntrance(
-                contentKey: isWorkspace ? 'workspace-active' : 'workspace-hidden',
+                contentKey: isWorkspace
+                    ? 'workspace-active'
+                    : 'workspace-hidden',
                 direction: -1,
                 axis: horizontal ? Axis.horizontal : Axis.vertical,
-                distance: 8.0,
+                distance: horizontal ? 6.0 : 8.0,
+                duration: horizontal
+                    ? OrbitMotion.mobilePage
+                    : OrbitMotion.normal,
                 enabled: isWorkspace,
                 child: SplitWorkspaceView(
                   key: const ValueKey(OrbitPage.workspace),
@@ -699,6 +736,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
             child: OrbitSharedAxisPageSwitcher(
               pageIndex: ctrl.page.index,
               axis: horizontal ? Axis.horizontal : Axis.vertical,
+              compact: horizontal,
               child: otherPage,
             ),
           ),
@@ -707,11 +745,18 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     );
   }
 
-  Widget _buildModalScrim(BuildContext context, Widget dialog, {required Key key}) {
+  Widget _buildModalScrim(
+    BuildContext context,
+    Widget dialog, {
+    required Key key,
+  }) {
     final reduced = OrbitMotion.reduced(context);
     return AnimatedSwitcher(
       duration: OrbitMotion.durationOf(context, OrbitMotion.modal),
-      reverseDuration: OrbitMotion.durationOf(context, const Duration(milliseconds: 140)),
+      reverseDuration: OrbitMotion.durationOf(
+        context,
+        const Duration(milliseconds: 140),
+      ),
       layoutBuilder: OrbitMotion.switcherLayoutOf(context),
       switchInCurve: OrbitMotion.out,
       switchOutCurve: OrbitMotion.inCurve,
@@ -720,9 +765,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         return FadeTransition(
           opacity: progress,
           child: ScaleTransition(
-            scale: Tween<double>(begin: 0.95, end: 1.0)
-                .chain(CurveTween(curve: OrbitMotion.spring))
-                .animate(progress),
+            scale: Tween<double>(
+              begin: 0.95,
+              end: 1.0,
+            ).chain(CurveTween(curve: OrbitMotion.spring)).animate(progress),
             child: child,
           ),
         );
@@ -794,25 +840,39 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                 : Center(
                     key: ValueKey(ctrl.noticeMessage),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
                       decoration: BoxDecoration(
                         color: c.surface2,
                         borderRadius: BorderRadius.circular(6),
                         border: Border.all(color: c.accentPrimaryRing),
                         boxShadow: const [
-                          BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, 6)),
+                          BoxShadow(
+                            color: Colors.black54,
+                            blurRadius: 16,
+                            offset: Offset(0, 6),
+                          ),
                         ],
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(LucideIcons.sparkles, size: 13.5, color: c.accentPrimary),
+                          Icon(
+                            LucideIcons.sparkles,
+                            size: 13.5,
+                            color: c.accentPrimary,
+                          ),
                           const SizedBox(width: 8),
                           Flexible(
                             child: Text(
                               ctrl.noticeMessage!,
                               textAlign: TextAlign.center,
-                              style: TextStyle(color: c.textPrimary, fontSize: 12.5),
+                              style: TextStyle(
+                                color: c.textPrimary,
+                                fontSize: 12.5,
+                              ),
                             ),
                           ),
                         ],
@@ -830,7 +890,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     final media = MediaQuery.of(shellCtx);
     final keyboardVisible = media.viewInsets.bottom > 120;
     final hideBottomNav =
-        keyboardVisible && ctrl.page == OrbitPage.workspace && ctrl.activeTab != null;
+        keyboardVisible &&
+        ctrl.page == OrbitPage.workspace &&
+        ctrl.activeTab != null;
 
     return PopScope(
       canPop: false,
@@ -866,7 +928,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                       _openHostEditor(shellCtx, host: h);
                     },
                     onHostAction: () {
-                      if (_mobileScaffoldKey.currentState?.isDrawerOpen == true) {
+                      if (_mobileScaffoldKey.currentState?.isDrawerOpen ==
+                          true) {
                         Navigator.of(shellCtx).pop();
                       }
                     },
@@ -922,7 +985,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                   _MobileTopBar(
                     controller: ctrl,
                     drag: _workspaceDrag,
-                    onOpenDrawer: () => _mobileScaffoldKey.currentState?.openDrawer(),
+                    onOpenDrawer: () =>
+                        _mobileScaffoldKey.currentState?.openDrawer(),
                     onNewHost: () => _openHostEditor(shellCtx),
                   ),
                   Expanded(
@@ -938,14 +1002,14 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                             ),
                           )
                         : !ctrl.initialized
-                            ? const Center(
-                                child: Orbit3dLoadingIndicator(
-                                  key: ValueKey('app-init-loading-3d'),
-                                  size: 156,
-                                  label: '正在唤醒 剑来 内核...',
-                                ),
-                              )
-                            : _buildActivePage(shellCtx, horizontal: true),
+                        ? const Center(
+                            child: Orbit3dLoadingIndicator(
+                              key: ValueKey('app-init-loading-3d'),
+                              size: 156,
+                              label: '正在唤醒 剑来 内核...',
+                            ),
+                          )
+                        : _buildActivePage(shellCtx, horizontal: true),
                   ),
                 ],
               ),
@@ -971,7 +1035,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       debugShowCheckedModeBanner: false,
       title: '剑来',
       scrollBehavior: const OrbitScrollBehavior(),
-      themeAnimationDuration: OrbitMotion.durationOf(context, kThemeAnimationDuration),
+      themeAnimationDuration: OrbitMotion.durationOf(
+        context,
+        kThemeAnimationDuration,
+      ),
       theme: buildOrbitTheme(
         highContrast: ctrl.preferences.highContrast,
         typography: ctrl.preferences.panelTypography,
@@ -982,7 +1049,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         final media = MediaQuery.of(context);
         return MediaQuery(
           data: media.copyWith(
-            textScaler: TextScaler.linear(media.textScaler.scale(panel.size) / 13),
+            textScaler: TextScaler.linear(
+              media.textScaler.scale(panel.size) / 13,
+            ),
           ),
           child: child!,
         );
@@ -1011,8 +1080,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                             OrbitTitleBar(
                               controller: ctrl,
                               drag: _workspaceDrag,
-                              onMinimize: () => unawaited(_handleMinimizeButton()),
-                              onClose: () => unawaited(_handleCloseButton(shellCtx)),
+                              onMinimize: () =>
+                                  unawaited(_handleMinimizeButton()),
+                              onClose: () =>
+                                  unawaited(_handleCloseButton(shellCtx)),
                             ),
                             Expanded(
                               child: ctrl.initError != null
@@ -1023,143 +1094,188 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                       ),
                                     )
                                   : !ctrl.initialized
-                                      ? const Center(
-                                          child: Orbit3dLoadingIndicator(
-                                            key: ValueKey('app-init-loading-3d'),
-                                            size: 184,
-                                            label: '正在唤醒 剑来 内核...',
-                                          ),
-                                        )
-                                      : () {
-                                          final sidebarVisible =
-                                              ctrl.sidebarOpen && ctrl.page != OrbitPage.sftp;
-                                          if (!sidebarVisible) _resizingSidebar = false;
-                                          const sidebarHandleWidth = 4.0;
-                                          final maxSidebarForWindow = math.max(
-                                            WorkbenchController.minSidebarWidth,
-                                            math.min(
-                                              WorkbenchController.maxSidebarWidth,
-                                              constraints.maxWidth - 420.0,
-                                            ),
-                                          );
-                                          final sidebarTargetWidth = ctrl.sidebarWidth.clamp(
+                                  ? const Center(
+                                      child: Orbit3dLoadingIndicator(
+                                        key: ValueKey('app-init-loading-3d'),
+                                        size: 184,
+                                        label: '正在唤醒 剑来 内核...',
+                                      ),
+                                    )
+                                  : () {
+                                      final sidebarVisible =
+                                          ctrl.sidebarOpen &&
+                                          ctrl.page != OrbitPage.sftp;
+                                      if (!sidebarVisible) {
+                                        _resizingSidebar = false;
+                                      }
+                                      const sidebarHandleWidth = 4.0;
+                                      final maxSidebarForWindow = math.max(
+                                        WorkbenchController.minSidebarWidth,
+                                        math.min(
+                                          WorkbenchController.maxSidebarWidth,
+                                          constraints.maxWidth - 420.0,
+                                        ),
+                                      );
+                                      final sidebarTargetWidth = ctrl
+                                          .sidebarWidth
+                                          .clamp(
                                             WorkbenchController.minSidebarWidth,
                                             maxSidebarForWindow,
                                           );
-                                          final sidebarExtent = sidebarTargetWidth;
-                                          final targetExtent = sidebarVisible ? sidebarExtent : 0.0;
-                                          final sidebarDuration =
-                                              OrbitMotion.durationOf(shellCtx, OrbitMotion.normal);
-                                          final maxRowExtent =
-                                              math.max(0.0, constraints.maxWidth - 320.0);
+                                      final sidebarExtent = sidebarTargetWidth;
+                                      final targetExtent = sidebarVisible
+                                          ? sidebarExtent
+                                          : 0.0;
+                                      final sidebarDuration =
+                                          OrbitMotion.durationOf(
+                                            shellCtx,
+                                            OrbitMotion.normal,
+                                          );
+                                      final maxRowExtent = math.max(
+                                        0.0,
+                                        constraints.maxWidth - 320.0,
+                                      );
 
-                                          return Row(
-                                            children: [
-                                              OrbitNavRail(controller: ctrl),
-                                              Expanded(
-                                                child: TweenAnimationBuilder<double>(
-                                                  tween: Tween(end: targetExtent),
-                                                  duration: _resizingSidebar
-                                                      ? Duration.zero
-                                                      : sidebarDuration,
-                                                  curve: OrbitMotion.out,
-                                                  builder: (context, width, child) {
-                                                    final rawExtent =
-                                                        sidebarDuration == Duration.zero ||
-                                                                _resizingSidebar
-                                                            ? targetExtent
-                                                            : width;
-                                                    final extent =
-                                                        rawExtent.clamp(0.0, maxRowExtent);
-                                                    final settledTarget =
-                                                        targetExtent.clamp(0.0, maxRowExtent);
-                                                    final sidebarAnimating = !_resizingSidebar &&
-                                                        sidebarDuration > Duration.zero &&
-                                                        (extent - settledTarget).abs() > 0.5;
-                                                    return Row(
-                                                      children: [
-                                                        if (extent > 0.0 || sidebarVisible)
-                                                          SizedBox(
-                                                            width: extent,
-                                                            child: ClipRect(
-                                                              child: OverflowBox(
-                                                                minWidth: sidebarExtent,
-                                                                maxWidth: sidebarExtent,
-                                                                alignment: Alignment.centerRight,
-                                                                child: IgnorePointer(
-                                                                  ignoring: !sidebarVisible,
-                                                                  child: ExcludeFocus(
-                                                                    excluding: !sidebarVisible,
-                                                                    child: child!,
-                                                                  ),
-                                                                ),
+                                      return Row(
+                                        children: [
+                                          OrbitNavRail(controller: ctrl),
+                                          Expanded(
+                                            child: TweenAnimationBuilder<double>(
+                                              tween: Tween(end: targetExtent),
+                                              duration: _resizingSidebar
+                                                  ? Duration.zero
+                                                  : sidebarDuration,
+                                              curve: OrbitMotion.out,
+                                              builder: (context, width, child) {
+                                                final rawExtent =
+                                                    sidebarDuration ==
+                                                            Duration.zero ||
+                                                        _resizingSidebar
+                                                    ? targetExtent
+                                                    : width;
+                                                final extent = rawExtent.clamp(
+                                                  0.0,
+                                                  maxRowExtent,
+                                                );
+                                                final settledTarget =
+                                                    targetExtent.clamp(
+                                                      0.0,
+                                                      maxRowExtent,
+                                                    );
+                                                final sidebarAnimating =
+                                                    !_resizingSidebar &&
+                                                    sidebarDuration >
+                                                        Duration.zero &&
+                                                    (extent - settledTarget)
+                                                            .abs() >
+                                                        0.5;
+                                                return Row(
+                                                  children: [
+                                                    if (extent > 0.0 ||
+                                                        sidebarVisible)
+                                                      SizedBox(
+                                                        width: extent,
+                                                        child: ClipRect(
+                                                          child: OverflowBox(
+                                                            minWidth:
+                                                                sidebarExtent,
+                                                            maxWidth:
+                                                                sidebarExtent,
+                                                            alignment: Alignment
+                                                                .centerRight,
+                                                            child: IgnorePointer(
+                                                              ignoring:
+                                                                  !sidebarVisible,
+                                                              child: ExcludeFocus(
+                                                                excluding:
+                                                                    !sidebarVisible,
+                                                                child: child!,
                                                               ),
                                                             ),
                                                           ),
-                                                        Expanded(
-                                                          child: _buildActivePage(
-                                                            shellCtx,
-                                                            workspaceResizePaused:
-                                                                sidebarAnimating,
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    );
-                                                  },
-                                                  child: Row(
-                                                    children: [
-                                                      Expanded(
-                                                        child: HostSidebar(
-                                                          controller: ctrl,
-                                                          width: double.infinity,
-                                                          showRightBorder: false,
-                                                          onNewHost: () =>
-                                                              _openHostEditor(shellCtx),
-                                                          onEditHost: (h) =>
-                                                              _openHostEditor(shellCtx, host: h),
                                                         ),
                                                       ),
-                                                      _SidebarResizeHandle(
-                                                        key: const ValueKey(
-                                                          'sidebar-resize-handle',
-                                                        ),
-                                                        width: sidebarHandleWidth,
-                                                        onDragStateChanged: (dragging) {
-                                                          if (_resizingSidebar != dragging) {
-                                                            setState(
-                                                              () => _resizingSidebar = dragging,
-                                                            );
-                                                          }
-                                                        },
-                                                        onDelta: (dx) {
-                                                          final current = ctrl.sidebarWidth.clamp(
-                                                            WorkbenchController.minSidebarWidth,
+                                                    Expanded(
+                                                      child: _buildActivePage(
+                                                        shellCtx,
+                                                        workspaceResizePaused:
+                                                            sidebarAnimating,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                );
+                                              },
+                                              child: Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: HostSidebar(
+                                                      controller: ctrl,
+                                                      width: double.infinity,
+                                                      showRightBorder: false,
+                                                      onNewHost: () =>
+                                                          _openHostEditor(
+                                                            shellCtx,
+                                                          ),
+                                                      onEditHost: (h) =>
+                                                          _openHostEditor(
+                                                            shellCtx,
+                                                            host: h,
+                                                          ),
+                                                    ),
+                                                  ),
+                                                  _SidebarResizeHandle(
+                                                    key: const ValueKey(
+                                                      'sidebar-resize-handle',
+                                                    ),
+                                                    width: sidebarHandleWidth,
+                                                    onDragStateChanged: (dragging) {
+                                                      if (_resizingSidebar !=
+                                                          dragging) {
+                                                        setState(
+                                                          () =>
+                                                              _resizingSidebar =
+                                                                  dragging,
+                                                        );
+                                                      }
+                                                    },
+                                                    onDelta: (dx) {
+                                                      final current = ctrl
+                                                          .sidebarWidth
+                                                          .clamp(
+                                                            WorkbenchController
+                                                                .minSidebarWidth,
                                                             maxSidebarForWindow,
                                                           );
-                                                          ctrl.setSidebarWidth(
-                                                            (current + dx).clamp(
-                                                              WorkbenchController.minSidebarWidth,
-                                                              maxSidebarForWindow,
-                                                            ),
-                                                          );
-                                                        },
-                                                        onDoubleTap: ctrl.resetSidebarWidth,
-                                                      ),
-                                                    ],
+                                                      ctrl.setSidebarWidth(
+                                                        (current + dx).clamp(
+                                                          WorkbenchController
+                                                              .minSidebarWidth,
+                                                          maxSidebarForWindow,
+                                                        ),
+                                                      );
+                                                    },
+                                                    onDoubleTap:
+                                                        ctrl.resetSidebarWidth,
                                                   ),
-                                                ),
+                                                ],
                                               ),
-                                            ],
-                                          );
-                                        }(),
+                                            ),
+                                          ),
+                                        ],
+                                      );
+                                    }(),
                             ),
                             // StatusBar (26px)
                             Container(
                               height: 26,
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
                               decoration: BoxDecoration(
                                 color: c.surfaceChrome,
-                                border: Border(top: BorderSide(color: c.border)),
+                                border: Border(
+                                  top: BorderSide(color: c.border),
+                                ),
                               ),
                               child: Row(
                                 children: [
@@ -1175,12 +1291,18 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                     ctrl.activeLocalSessionCount > 0
                                         ? '已连接 ${ctrl.activeSshSessionCount} 个 SSH · ${ctrl.activeLocalSessionCount} 个本地终端'
                                         : '已连接 ${ctrl.activeSessionCount} 个 SSH 会话',
-                                    style: TextStyle(color: c.textSecondary, fontSize: 11),
+                                    style: TextStyle(
+                                      color: c.textSecondary,
+                                      fontSize: 11,
+                                    ),
                                   ),
                                   const SizedBox(width: 16),
                                   Text(
                                     'Rust Headless VT · UTF-8',
-                                    style: TextStyle(color: c.textMuted, fontSize: 11),
+                                    style: TextStyle(
+                                      color: c.textMuted,
+                                      fontSize: 11,
+                                    ),
                                   ),
                                   const SizedBox(width: 16),
                                   InkWell(
@@ -1191,19 +1313,25 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                         Icon(
                                           LucideIcons.cloud,
                                           size: 11,
-                                          color: ctrl.syncStatus.phase == 'synced'
+                                          color:
+                                              ctrl.syncStatus.phase == 'synced'
                                               ? c.success
-                                              : ctrl.syncStatus.phase == 'conflict' ||
-                                                      ctrl.syncStatus.phase == 'error'
-                                                  ? c.error
-                                                  : ctrl.syncStatus.signedIn
-                                                      ? c.warning
-                                                      : c.textMuted,
+                                              : ctrl.syncStatus.phase ==
+                                                        'conflict' ||
+                                                    ctrl.syncStatus.phase ==
+                                                        'error'
+                                              ? c.error
+                                              : ctrl.syncStatus.signedIn
+                                              ? c.warning
+                                              : c.textMuted,
                                         ),
                                         const SizedBox(width: 5),
                                         Text(
                                           _statusBarSyncText(ctrl.syncStatus),
-                                          style: TextStyle(color: c.textSecondary, fontSize: 11),
+                                          style: TextStyle(
+                                            color: c.textSecondary,
+                                            fontSize: 11,
+                                          ),
                                         ),
                                       ],
                                     ),
@@ -1211,7 +1339,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                   const Spacer(),
                                   if (ctrl.activeTunnelCount > 0) ...[
                                     InkWell(
-                                      onTap: () => ctrl.setPage(OrbitPage.tunnels),
+                                      onTap: () =>
+                                          ctrl.setPage(OrbitPage.tunnels),
                                       borderRadius: BorderRadius.circular(4),
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
@@ -1238,7 +1367,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                     listenable: ctrl.transferUpdates,
                                     builder: (context, child) {
                                       final count = ctrl.activeTransferCount;
-                                      if (count == 0) return const SizedBox.shrink();
+                                      if (count == 0) {
+                                        return const SizedBox.shrink();
+                                      }
                                       return Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
@@ -1261,9 +1392,12 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                     },
                                   ),
                                   if (ctrl.hasUnignoredUpdate &&
-                                      ctrl.updateState.latestRelease != null) ...[
+                                      ctrl.updateState.latestRelease !=
+                                          null) ...[
                                     InkWell(
-                                      onTap: () => unawaited(_openUpdateDialog(shellCtx)),
+                                      onTap: () => unawaited(
+                                        _openUpdateDialog(shellCtx),
+                                      ),
                                       borderRadius: BorderRadius.circular(4),
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(
@@ -1272,15 +1406,20 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                         ),
                                         decoration: BoxDecoration(
                                           color: c.accentPrimarySoft,
-                                          borderRadius: BorderRadius.circular(4),
-                                          border: Border.all(color: c.accentPrimaryRing),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
+                                          border: Border.all(
+                                            color: c.accentPrimaryRing,
+                                          ),
                                         ),
                                         child: Row(
                                           mainAxisSize: MainAxisSize.min,
                                           children: [
                                             Icon(
                                               ctrl.updateState.phase ==
-                                                      AppUpdatePhase.readyToInstall
+                                                      AppUpdatePhase
+                                                          .readyToInstall
                                                   ? LucideIcons.rocket
                                                   : LucideIcons.arrowUpCircle,
                                               size: 11,
@@ -1328,18 +1467,34 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               : shell;
           final workbench = CallbackShortcuts(
             bindings: {
-              const SingleActivator(LogicalKeyboardKey.keyT, control: true, shift: true): () {
+              const SingleActivator(
+                LogicalKeyboardKey.keyT,
+                control: true,
+                shift: true,
+              ): () {
                 unawaited(ctrl.openDefaultLocalTerminal());
               },
-              const SingleActivator(LogicalKeyboardKey.keyE, control: true, shift: true): () {
+              const SingleActivator(
+                LogicalKeyboardKey.keyE,
+                control: true,
+                shift: true,
+              ): () {
                 unawaited(ctrl.toggleSftpDrawer());
               },
-              const SingleActivator(LogicalKeyboardKey.keyU, control: true, shift: true): () {
+              const SingleActivator(
+                LogicalKeyboardKey.keyU,
+                control: true,
+                shift: true,
+              ): () {
                 ctrl.toggleTunnelDrawer();
               },
-              const SingleActivator(LogicalKeyboardKey.tab, control: true): ctrl.cycleTab,
-              const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
-                  ctrl.cyclePreviousTab,
+              const SingleActivator(LogicalKeyboardKey.tab, control: true):
+                  ctrl.cycleTab,
+              const SingleActivator(
+                LogicalKeyboardKey.tab,
+                control: true,
+                shift: true,
+              ): ctrl.cyclePreviousTab,
             },
             child: framedShell,
           );
@@ -1357,7 +1512,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               }
             },
             child: SelectionArea(
-              onSelectionChanged: (selection) => _panelSelection = selection?.plainText,
+              onSelectionChanged: (selection) =>
+                  _panelSelection = selection?.plainText,
               child: workbench,
             ),
           );
@@ -1365,6 +1521,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       ),
     );
   }
+
   Widget _wrapLinuxWindowFrame(Widget child, OrbitColorTokens c) {
     final resizable = !_windowMaximized && !_windowFullScreen;
     final bordered = resizable
@@ -1416,77 +1573,143 @@ class _MobileTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    final showTabs = controller.page == OrbitPage.workspace && controller.tabs.isNotEmpty;
+    final showTabs =
+        controller.page == OrbitPage.workspace && controller.tabs.isNotEmpty;
+
+    Widget actionButton({
+      required IconData icon,
+      required String tooltip,
+      required VoidCallback onPressed,
+      Color? color,
+    }) {
+      return SizedBox(
+        width: 40,
+        height: 40,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: c.surface2.withValues(alpha: 0.72),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: c.borderSubtle),
+          ),
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+            iconSize: 19,
+            splashRadius: 20,
+            tooltip: tooltip,
+            color: color ?? c.textSecondary,
+            icon: Icon(icon),
+            onPressed: onPressed,
+          ),
+        ),
+      );
+    }
 
     return Container(
       height: 44,
-      padding: const EdgeInsets.symmetric(horizontal: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
-        color: c.surfaceChrome,
-        border: Border(bottom: BorderSide(color: c.border)),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [c.surfaceChrome, c.surface1.withValues(alpha: 0.96)],
+        ),
+        border: Border(bottom: BorderSide(color: c.borderSubtle)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.18),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Row(
         children: [
-          IconButton(
-            icon: Icon(LucideIcons.menu, size: 18, color: c.textSecondary),
-            visualDensity: VisualDensity.compact,
+          actionButton(
+            icon: LucideIcons.menu,
             tooltip: '主机列表',
             onPressed: onOpenDrawer,
           ),
+          const SizedBox(width: 8),
           if (showTabs)
             Expanded(
-              child: WorkspaceTabStrip(controller: controller, drag: drag, compact: true),
+              child: WorkspaceTabStrip(
+                controller: controller,
+                drag: drag,
+                compact: true,
+              ),
             )
           else
             Expanded(
-              child: Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: c.accentPrimary,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      _pageTitle(controller),
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: c.textPrimary,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  if (controller.activeSessionCount > 0) ...[
-                    const SizedBox(width: 8),
+              child: AnimatedSwitcher(
+                duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                switchInCurve: OrbitMotion.out,
+                switchOutCurve: OrbitMotion.inCurve,
+                layoutBuilder: OrbitMotion.switcherLayoutOf(context),
+                child: Row(
+                  key: ValueKey(controller.page),
+                  children: [
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      width: 9,
+                      height: 9,
                       decoration: BoxDecoration(
-                        color: c.accentSecondarySoft,
-                        borderRadius: BorderRadius.circular(999),
+                        shape: BoxShape.circle,
+                        color: c.accentPrimary,
+                        boxShadow: [
+                          BoxShadow(
+                            color: c.accentPrimary.withValues(alpha: 0.42),
+                            blurRadius: 9,
+                          ),
+                        ],
                       ),
+                    ),
+                    const SizedBox(width: 9),
+                    Flexible(
                       child: Text(
-                        '${controller.activeSessionCount} SSH',
+                        _pageTitle(controller),
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: c.accentSecondary,
-                          fontSize: 10.5,
+                          color: c.textPrimary,
+                          fontSize: 14.5,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),
+                    if (controller.activeSessionCount > 0) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.accentSecondarySoft,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: c.accentSecondary.withValues(alpha: 0.28),
+                          ),
+                        ),
+                        child: Text(
+                          '${controller.activeSessionCount} SSH',
+                          style: TextStyle(
+                            color: c.accentSecondary,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
+          const SizedBox(width: 4),
           LocalShellQuickButton(controller: controller, compact: true),
-          IconButton(
-            icon: Icon(LucideIcons.plus, size: 18, color: c.accentPrimary),
-            visualDensity: VisualDensity.compact,
+          const SizedBox(width: 6),
+          actionButton(
+            icon: LucideIcons.plus,
             tooltip: '新建主机',
+            color: c.accentPrimary,
             onPressed: onNewHost,
           ),
         ],
@@ -1527,82 +1750,122 @@ class MobileBottomNav extends StatelessWidget {
       (OrbitPage.settings, LucideIcons.settings, '设置'),
     ];
 
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surfaceChrome,
-        border: Border(top: BorderSide(color: c.border)),
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10 + safePadding.left,
+        2,
+        10 + safePadding.right,
+        safePadding.bottom + 2,
       ),
-      child: Padding(
-        padding: safePadding,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [c.surfaceChrome, c.surface1],
+          ),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: c.border),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.28),
+              blurRadius: 18,
+              offset: const Offset(0, 7),
+            ),
+          ],
+        ),
         child: SizedBox(
-          height: 54,
+          height: 50,
           child: Row(
             children: [
               for (final (target, icon, label) in items)
                 Expanded(
-                  child: OrbitPressable(
-                    pressScale: 0.91,
-                    haptic: OrbitHaptic.selection,
-                    onTap: () {
-                      controller.setPage(target);
-                      if (target == OrbitPage.sync && controller.syncStatus.signedIn) {
-                        unawaited(controller.loadSyncManageData());
-                      }
-                    },
-                    builder: (context, hovered, press) {
-                      final active = controller.page == target;
-                      return AnimatedContainer(
-                        duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                        curve: OrbitMotion.out,
-                        margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: active
-                              ? c.accentPrimarySoft
-                              : (press > 0.1
-                                  ? c.surface2.withValues(alpha: 0.8)
-                                  : Colors.transparent),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: active
-                                ? c.accentPrimaryRing
-                                : (hovered ? c.borderControl : Colors.transparent),
-                          ),
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            AnimatedSlide(
-                              duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                              curve: OrbitMotion.spring,
-                              offset: active && !OrbitMotion.reduced(context)
-                                  ? const Offset(0, -0.05)
-                                  : Offset.zero,
-                              child: Icon(
-                                icon,
-                                size: 17.5,
-                                color: active ? c.accentPrimaryHover : c.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              label,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: active ? c.accentPrimaryHover : c.textMuted,
-                                fontSize: 10.5,
-                                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
+                  child: _MobileNavItem(
+                    controller: controller,
+                    target: target,
+                    icon: icon,
+                    label: label,
                   ),
                 ),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _MobileNavItem extends StatelessWidget {
+  const _MobileNavItem({
+    required this.controller,
+    required this.target,
+    required this.icon,
+    required this.label,
+  });
+
+  final WorkbenchController controller;
+  final OrbitPage target;
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return OrbitPressable(
+      pressScale: 0.965,
+      haptic: OrbitHaptic.selection,
+      onTap: () {
+        controller.setPage(target);
+        if (target == OrbitPage.sync && controller.syncStatus.signedIn) {
+          unawaited(controller.loadSyncManageData());
+        }
+      },
+      builder: (context, hovered, press) {
+        final active = controller.page == target;
+        final fast = OrbitMotion.durationOf(context, OrbitMotion.fast);
+        return AnimatedContainer(
+          duration: fast,
+          curve: OrbitMotion.out,
+          margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          decoration: BoxDecoration(
+            color: active
+                ? c.accentPrimarySoft
+                : (hovered || press > 0.1
+                      ? c.surface2.withValues(alpha: 0.72)
+                      : Colors.transparent),
+            borderRadius: BorderRadius.circular(15),
+            border: Border.all(
+              color: active ? c.accentPrimaryRing : Colors.transparent,
+            ),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AnimatedScale(
+                scale: active ? 1.08 : 1.0,
+                duration: fast,
+                curve: Curves.easeOutCubic,
+                child: Icon(
+                  icon,
+                  size: 18,
+                  color: active ? c.accentPrimaryHover : c.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: active ? c.accentPrimaryHover : c.textMuted,
+                  fontSize: 10.5,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -1690,8 +1953,8 @@ class _SidebarResizeHandleState extends State<_SidebarResizeHandle> {
                       color: _dragging
                           ? c.accentPrimary.withValues(alpha: 0.78)
                           : (_hovered
-                              ? c.accentPrimaryRing.withValues(alpha: 0.65)
-                              : c.surface1),
+                                ? c.accentPrimaryRing.withValues(alpha: 0.65)
+                                : c.surface1),
                       border: Border(
                         right: BorderSide(
                           color: active ? Colors.transparent : c.border,

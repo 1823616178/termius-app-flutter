@@ -110,19 +110,19 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
     TerminalPaneState pane, {
     required bool tabActive,
     required bool resizeActive,
-  }) =>
-      TerminalPaneWidget(
-        controller: widget.controller,
-        drag: widget.drag,
-        tab: tab,
-        pane: pane,
-        focused: widget.controller.page == OrbitPage.workspace &&
-            tabActive &&
-            tab.focusedPane == pane,
-        canClosePane: !tab.canAddPane,
-        showExtraKeysBar: isMobilePlatform || widget.compactShell,
-        resizeActive: resizeActive && tabActive,
-      );
+  }) => TerminalPaneWidget(
+    controller: widget.controller,
+    drag: widget.drag,
+    tab: tab,
+    pane: pane,
+    focused:
+        widget.controller.page == OrbitPage.workspace &&
+        tabActive &&
+        tab.focusedPane == pane,
+    canClosePane: !tab.canAddPane,
+    showExtraKeysBar: isMobilePlatform || widget.compactShell,
+    resizeActive: resizeActive && tabActive,
+  );
 
   Widget _panes(
     BuildContext context,
@@ -142,7 +142,12 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         Expanded(
           key: ValueKey(firstPane.paneId),
           flex: first,
-          child: _pane(tab, firstPane, tabActive: tabActive, resizeActive: resizeActive),
+          child: _pane(
+            tab,
+            firstPane,
+            tabActive: tabActive,
+            resizeActive: resizeActive,
+          ),
         ),
         if (!tab.canAddPane) ...[
           _ResizeHandle(
@@ -159,7 +164,12 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
           Expanded(
             key: ValueKey(tab.panes[1].paneId),
             flex: _totalFlex - first,
-            child: _pane(tab, tab.panes[1], tabActive: tabActive, resizeActive: resizeActive),
+            child: _pane(
+              tab,
+              tab.panes[1],
+              tabActive: tabActive,
+              resizeActive: resizeActive,
+            ),
           ),
         ],
       ],
@@ -204,67 +214,72 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
     WorkspaceTabState tab, {
     required bool isActive,
     required bool resizeActive,
-  }) =>
-      DragTarget<TerminalDragData>(
-        onMove: (details) => _setDropSpot(_spotAt(tab, details)),
-        onLeave: (_) => _setDropSpot(null),
-        onAcceptWithDetails: (details) {
-          final spot = _spotAt(tab, details);
-          _setDropSpot(null);
-          if (spot != null) {
-            widget.drag.dropIntoSplit(
-              details.data,
-              tab,
-              spot.side,
-              targetPaneId: spot.paneId,
-            );
-          }
-        },
-        builder: (context, _, _) {
-          if (isActive) {
-            widget.drag.workspaceContext = context;
-          }
-          return LayoutBuilder(
-            builder: (context, constraints) => ListenableBuilder(
-              listenable: widget.drag,
-              child: _panes(
-                context,
-                tab,
-                constraints.biggest,
-                tabActive: isActive,
-                resizeActive: resizeActive,
-              ),
-              builder: (context, child) {
-                final spot = _dropSpot;
-                final data = widget.drag.active;
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    child!,
-                    if (isActive && spot != null && spot.tabId == tab.tabId && data != null)
-                      AnimatedPositioned.fromRect(
-                        rect: _previewBounds(
-                          constraints.biggest,
-                          tab,
-                          data,
-                          spot.side,
-                        ),
-                        duration: OrbitMotion.durationOf(context, const Duration(milliseconds: 150)),
-                        curve: OrbitMotion.out,
-                        child: _SplitDropPreview(
-                          side: spot.side,
-                          label: widget.controller.strings.t(
-                            'terminal.${data.tabId == tab.tabId ? 'dropMove' : 'dropDock'}.${spot.side.name}',
-                          ),
-                        ),
+  }) => DragTarget<TerminalDragData>(
+    onMove: (details) => _setDropSpot(_spotAt(tab, details)),
+    onLeave: (_) => _setDropSpot(null),
+    onAcceptWithDetails: (details) {
+      final spot = _spotAt(tab, details);
+      _setDropSpot(null);
+      if (spot != null) {
+        widget.drag.dropIntoSplit(
+          details.data,
+          tab,
+          spot.side,
+          targetPaneId: spot.paneId,
+        );
+      }
+    },
+    builder: (context, _, _) {
+      if (isActive) {
+        widget.drag.workspaceContext = context;
+      }
+      return LayoutBuilder(
+        builder: (context, constraints) => ListenableBuilder(
+          listenable: widget.drag,
+          child: _panes(
+            context,
+            tab,
+            constraints.biggest,
+            tabActive: isActive,
+            resizeActive: resizeActive,
+          ),
+          builder: (context, child) {
+            final spot = _dropSpot;
+            final data = widget.drag.active;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                child!,
+                if (isActive &&
+                    spot != null &&
+                    spot.tabId == tab.tabId &&
+                    data != null)
+                  AnimatedPositioned.fromRect(
+                    rect: _previewBounds(
+                      constraints.biggest,
+                      tab,
+                      data,
+                      spot.side,
+                    ),
+                    duration: OrbitMotion.durationOf(
+                      context,
+                      const Duration(milliseconds: 150),
+                    ),
+                    curve: OrbitMotion.out,
+                    child: _SplitDropPreview(
+                      side: spot.side,
+                      label: widget.controller.strings.t(
+                        'terminal.${data.tabId == tab.tabId ? 'dropMove' : 'dropDock'}.${spot.side.name}',
                       ),
-                  ],
-                );
-              },
-            ),
-          );
-        },
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       );
+    },
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -277,7 +292,9 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
       _lastActiveTabIndex = 0;
     } else {
       final nextIdx = controller.tabs.indexOf(activeTab);
-      if (_lastActiveTabId != null && _lastActiveTabId != activeTab.tabId && nextIdx >= 0) {
+      if (_lastActiveTabId != null &&
+          _lastActiveTabId != activeTab.tabId &&
+          nextIdx >= 0) {
         _tabSwitchDirection = nextIdx >= _lastActiveTabIndex ? 1 : -1;
       }
       _lastActiveTabId = activeTab.tabId;
@@ -336,7 +353,10 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         final showTunnelDrawer = !showSftpDrawer && controller.tunnelDrawerOpen;
         final drawerOpen = showSftpDrawer || showTunnelDrawer;
         if (compactDrawer || !drawerOpen) _resizingDrawer = false;
-        final drawerDuration = OrbitMotion.durationOf(context, OrbitMotion.modal);
+        final drawerDuration = OrbitMotion.durationOf(
+          context,
+          OrbitMotion.modal,
+        );
         final drawerLayout = OrbitMotion.switcherLayoutOf(context);
         final configuredWidth = showTunnelDrawer
             ? controller.tunnelDrawerWidth
@@ -347,7 +367,9 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         );
         const handleWidth = 4.0;
         final drawerExtent = drawerTargetWidth + handleWidth;
-        final targetExtent = (!compactDrawer && drawerOpen) ? drawerExtent : 0.0;
+        final targetExtent = (!compactDrawer && drawerOpen)
+            ? drawerExtent
+            : 0.0;
         final baseResizeActive =
             !widget.resizePaused && controller.page == OrbitPage.workspace;
         final Widget drawerBody = showTunnelDrawer
@@ -367,13 +389,19 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
           children: [
             TweenAnimationBuilder<double>(
               tween: Tween(end: targetExtent),
-              duration: (compactDrawer || _resizingDrawer) ? Duration.zero : drawerDuration,
+              duration: (compactDrawer || _resizingDrawer)
+                  ? Duration.zero
+                  : drawerDuration,
               curve: OrbitMotion.out,
               builder: (context, width, child) {
-                final extent = (compactDrawer || drawerDuration == Duration.zero || _resizingDrawer)
+                final extent =
+                    (compactDrawer ||
+                        drawerDuration == Duration.zero ||
+                        _resizingDrawer)
                     ? targetExtent
                     : width;
-                final drawerAnimating = !compactDrawer &&
+                final drawerAnimating =
+                    !compactDrawer &&
                     !_resizingDrawer &&
                     drawerDuration > Duration.zero &&
                     (extent - targetExtent).abs() > 0.5;
@@ -394,7 +422,10 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                             alignment: Alignment.centerLeft,
                             child: IgnorePointer(
                               ignoring: !drawerOpen,
-                              child: ExcludeFocus(excluding: !drawerOpen, child: child!),
+                              child: ExcludeFocus(
+                                excluding: !drawerOpen,
+                                child: child!,
+                              ),
                             ),
                           ),
                         ),
@@ -414,9 +445,13 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                     },
                     onDelta: (dx) {
                       if (showTunnelDrawer) {
-                        controller.setTunnelDrawerWidth(controller.tunnelDrawerWidth - dx);
+                        controller.setTunnelDrawerWidth(
+                          controller.tunnelDrawerWidth - dx,
+                        );
                       } else {
-                        controller.setSftpDrawerWidth(controller.sftpDrawerWidth - dx);
+                        controller.setSftpDrawerWidth(
+                          controller.sftpDrawerWidth - dx,
+                        );
                       }
                     },
                   ),
@@ -435,7 +470,9 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                     transitionBuilder: OrbitMotion.fadeTransitionOf(context),
                     child: drawerOpen
                         ? GestureDetector(
-                            key: ValueKey(showTunnelDrawer ? 'tunnel-scrim' : 'sftp-scrim'),
+                            key: ValueKey(
+                              showTunnelDrawer ? 'tunnel-scrim' : 'sftp-scrim',
+                            ),
                             onTap: closeActiveDrawer,
                             child: const ColoredBox(color: Colors.black54),
                           )
@@ -467,7 +504,10 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                             begin: const Offset(1.0, 0.0),
                             end: Offset.zero,
                           ).animate(progress),
-                          child: FadeTransition(opacity: progress, child: child),
+                          child: FadeTransition(
+                            opacity: progress,
+                            child: child,
+                          ),
                         );
                       },
                       child: drawerOpen
@@ -478,9 +518,14 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                                     : 'sftp-drawer-compact',
                               ),
                               decoration: BoxDecoration(
-                                border: Border(left: BorderSide(color: c.border)),
+                                border: Border(
+                                  left: BorderSide(color: c.border),
+                                ),
                                 boxShadow: const [
-                                  BoxShadow(color: Colors.black54, blurRadius: 16),
+                                  BoxShadow(
+                                    color: Colors.black54,
+                                    blurRadius: 16,
+                                  ),
                                 ],
                               ),
                               child: drawerBody,
@@ -590,7 +635,10 @@ class _SplitDropPreview extends StatelessWidget {
     return IgnorePointer(
       child: TweenAnimationBuilder<double>(
         tween: Tween(begin: 0, end: 1),
-        duration: OrbitMotion.durationOf(context, const Duration(milliseconds: 150)),
+        duration: OrbitMotion.durationOf(
+          context,
+          const Duration(milliseconds: 150),
+        ),
         builder: (_, opacity, child) => Opacity(opacity: opacity, child: child),
         child: DecoratedBox(
           decoration: BoxDecoration(

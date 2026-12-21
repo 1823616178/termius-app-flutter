@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub use detect::{detect_local_shells, parse_wsl_distro_output};
+pub use detect::{detect_local_shells, detect_terminal_adapters, parse_wsl_distro_output};
 
 #[cfg(unix)]
 use pty_unix::NativePty;

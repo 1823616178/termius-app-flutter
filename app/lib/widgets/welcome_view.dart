@@ -62,15 +62,25 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
       }
     }
     setState(() => _quickError = null);
-    widget.controller.openQuickConnect(username: user, address: address, port: port);
+    widget.controller.openQuickConnect(
+      username: user,
+      address: address,
+      port: port,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
     final s = widget.controller.strings;
-    final recents = widget.controller.hosts.where((h) => h.lastUsedAt != null).take(6).toList();
-    final favorites = widget.controller.hosts.where((h) => h.favorite).take(6).toList();
+    final recents = widget.controller.hosts
+        .where((h) => h.lastUsedAt != null)
+        .take(6)
+        .toList();
+    final favorites = widget.controller.hosts
+        .where((h) => h.favorite)
+        .take(6)
+        .toList();
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -81,7 +91,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
           child: SingleChildScrollView(
             padding: EdgeInsets.symmetric(
               horizontal: compact ? 14 : 40,
-              vertical: compact ? 16 : 32,
+              vertical: compact ? 14 : 32,
             ),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 820),
@@ -91,24 +101,29 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                   Row(
                     children: [
                       Container(
-                        width: 42,
-                        height: 42,
+                        width: compact ? 48 : 42,
+                        height: compact ? 48 : 42,
                         decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(compact ? 14 : 8),
                           gradient: LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
-                            colors: [c.surface2, c.surface1],
+                            colors: [c.surface2, c.surfaceChrome],
                           ),
                           border: Border.all(color: c.accentPrimaryRing),
                           boxShadow: [
                             BoxShadow(
                               color: c.accentPrimary.withValues(alpha: 0.14),
-                              blurRadius: 12,
+                              blurRadius: compact ? 18 : 12,
+                              offset: const Offset(0, 5),
                             ),
                           ],
                         ),
-                        child: Icon(LucideIcons.terminal, color: c.accentPrimary, size: 22),
+                        child: Icon(
+                          LucideIcons.terminal,
+                          color: c.accentPrimary,
+                          size: compact ? 24 : 22,
+                        ),
                       ),
                       const SizedBox(width: 14),
                       Expanded(
@@ -117,25 +132,44 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                           children: [
                             Text(
                               s.t('app.name'),
-                              style: Theme.of(context).textTheme.titleLarge?.copyWith(fontSize: 22),
+                              style: Theme.of(context).textTheme.titleLarge
+                                  ?.copyWith(fontSize: compact ? 23 : 22),
                             ),
                             Text(
                               s.t('welcome.subtitle'),
-                              style: TextStyle(color: c.textMuted, fontSize: 12.5),
+                              style: TextStyle(
+                                color: c.textMuted,
+                                fontSize: 12.5,
+                              ),
                             ),
                           ],
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 20),
+                  SizedBox(height: compact ? 16 : 20),
                   // Quick Connect Bar
                   Container(
-                    padding: const EdgeInsets.all(14),
+                    padding: EdgeInsets.all(compact ? 12 : 14),
                     decoration: BoxDecoration(
-                      color: c.surface1,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: c.border),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [c.surface1, c.surfaceChrome],
+                      ),
+                      borderRadius: BorderRadius.circular(compact ? 16 : 6),
+                      border: Border.all(
+                        color: compact ? c.borderControl : c.border,
+                      ),
+                      boxShadow: compact
+                          ? [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.16),
+                                blurRadius: 16,
+                                offset: const Offset(0, 6),
+                              ),
+                            ]
+                          : null,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -174,8 +208,10 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                       size: 15,
                                       color: c.accentPrimary,
                                     ),
-                                    prefixIconConstraints:
-                                        const BoxConstraints(minWidth: 36, minHeight: 36),
+                                    prefixIconConstraints: const BoxConstraints(
+                                      minWidth: 36,
+                                      minHeight: 36,
+                                    ),
                                     suffixIcon: _quickCtrl.text.isEmpty
                                         ? null
                                         : Center(
@@ -183,12 +219,16 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                             child: OrbitClearButton(
                                               onTap: () {
                                                 _quickCtrl.clear();
-                                                setState(() => _quickError = null);
+                                                setState(
+                                                  () => _quickError = null,
+                                                );
                                               },
                                             ),
                                           ),
-                                    suffixIconConstraints:
-                                        const BoxConstraints(minWidth: 32, minHeight: 36),
+                                    suffixIconConstraints: const BoxConstraints(
+                                      minWidth: 32,
+                                      minHeight: 36,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -196,10 +236,13 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                             const SizedBox(width: 8),
                             ElevatedButton.icon(
                               onPressed: _submitQuickConnect,
-                              icon: const Icon(LucideIcons.arrowRight, size: 15),
+                              icon: const Icon(
+                                LucideIcons.arrowRight,
+                                size: 15,
+                              ),
                               label: Text(s.t('welcome.connect')),
                               style: ElevatedButton.styleFrom(
-                                minimumSize: const Size(0, 36),
+                                minimumSize: Size(0, compact ? 42 : 36),
                                 padding: EdgeInsets.symmetric(
                                   horizontal: compact ? 12 : 16,
                                 ),
@@ -208,7 +251,10 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                           ],
                         ),
                         AnimatedSize(
-                          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                          duration: OrbitMotion.durationOf(
+                            context,
+                            OrbitMotion.fast,
+                          ),
                           curve: OrbitMotion.out,
                           alignment: Alignment.topLeft,
                           child: _quickError == null
@@ -217,12 +263,19 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                   padding: const EdgeInsets.only(top: 8),
                                   child: Row(
                                     children: [
-                                      Icon(LucideIcons.alertCircle, size: 13, color: c.error),
+                                      Icon(
+                                        LucideIcons.alertCircle,
+                                        size: 13,
+                                        color: c.error,
+                                      ),
                                       const SizedBox(width: 6),
                                       Expanded(
                                         child: Text(
                                           _quickError!,
-                                          style: TextStyle(color: c.error, fontSize: 12),
+                                          style: TextStyle(
+                                            color: c.error,
+                                            fontSize: 12,
+                                          ),
                                         ),
                                       ),
                                     ],
@@ -234,10 +287,10 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                   ),
                   if (widget.controller.localShells.isNotEmpty ||
                       widget.controller.localShellsLoading) ...[
-                    const SizedBox(height: 16),
+                    SizedBox(height: compact ? 12 : 16),
                     LocalShellEnvironmentsCard(controller: widget.controller),
                   ],
-                  const SizedBox(height: 20),
+                  SizedBox(height: compact ? 16 : 20),
                   if (compact) ...[
                     _HostCardSection(
                       title: s.t('welcome.recents'),
@@ -245,6 +298,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                       hosts: recents,
                       emptyText: s.t('welcome.noRecents'),
                       controller: widget.controller,
+                      compact: true,
                     ),
                     const SizedBox(height: 14),
                     _HostCardSection(
@@ -253,6 +307,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                       hosts: favorites,
                       emptyText: '标记主机为收藏后会固定显示在此处',
                       controller: widget.controller,
+                      compact: true,
                       trailing: OrbitToolbarButton(
                         icon: LucideIcons.plus,
                         label: s.t('hosts.new'),
@@ -293,19 +348,26 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                         ),
                       ],
                     ),
-                  const SizedBox(height: 20),
+                  SizedBox(height: compact ? 16 : 20),
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
                     decoration: BoxDecoration(
-                      color: c.surface1,
-                      borderRadius: BorderRadius.circular(5),
+                      color: compact
+                          ? c.surface1.withValues(alpha: 0.86)
+                          : c.surface1,
+                      borderRadius: BorderRadius.circular(compact ? 12 : 5),
                       border: Border.all(color: c.borderSubtle),
                     ),
                     child: Row(
                       children: [
                         Icon(
-                          isMobilePlatform ? LucideIcons.smartphone : LucideIcons.keyboard,
+                          isMobilePlatform
+                              ? LucideIcons.smartphone
+                              : LucideIcons.keyboard,
                           size: 14,
                           color: c.accentPrimary,
                         ),
@@ -338,6 +400,7 @@ class _HostCardSection extends StatelessWidget {
     required this.hosts,
     required this.emptyText,
     required this.controller,
+    this.compact = false,
     this.trailing,
   });
 
@@ -346,17 +409,35 @@ class _HostCardSection extends StatelessWidget {
   final List<HostModel> hosts;
   final String emptyText;
   final WorkbenchController controller;
+  final bool compact;
   final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
+    final radius = compact ? 14.0 : 6.0;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: c.surface1,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: c.border),
+        gradient: compact
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [c.surface1, c.surfaceChrome],
+              )
+            : null,
+        color: compact ? null : c.surface1,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: compact ? c.borderControl : c.border),
+        boxShadow: compact
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.14),
+                  blurRadius: 14,
+                  offset: const Offset(0, 5),
+                ),
+              ]
+            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -364,21 +445,25 @@ class _HostCardSection extends StatelessWidget {
           Row(
             children: [
               Container(
-                width: 24,
-                height: 24,
+                width: compact ? 28 : 24,
+                height: compact ? 28 : 24,
                 decoration: BoxDecoration(
                   color: c.accentPrimarySoft,
-                  borderRadius: BorderRadius.circular(5),
+                  borderRadius: BorderRadius.circular(compact ? 9 : 5),
                   border: Border.all(color: c.accentPrimaryRing),
                 ),
-                child: Icon(icon, size: 13, color: c.accentPrimary),
+                child: Icon(
+                  icon,
+                  size: compact ? 15 : 13,
+                  color: c.accentPrimary,
+                ),
               ),
               const SizedBox(width: 8),
               Text(
                 title,
                 style: TextStyle(
                   color: c.textPrimary,
-                  fontSize: 13.5,
+                  fontSize: compact ? 14 : 13.5,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -390,13 +475,16 @@ class _HostCardSection extends StatelessWidget {
           if (hosts.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 18),
-              child: Text(emptyText, style: TextStyle(color: c.textMuted, fontSize: 12)),
+              child: Text(
+                emptyText,
+                style: TextStyle(color: c.textMuted, fontSize: 12),
+              ),
             )
           else
             OrbitAnimatedReorderList(
-              spacing: 6,
+              spacing: compact ? 8 : 6,
               movingBackdropColor: c.surface1,
-              movingBackdropRadius: 5,
+              movingBackdropRadius: compact ? 10 : 5,
               children: [
                 for (final (i, host) in hosts.indexed)
                   OrbitStaggeredItem(
@@ -408,6 +496,7 @@ class _HostCardSection extends StatelessWidget {
                       host: host,
                       onConnect: () => controller.openHostTab(host),
                       onOpenSftp: () => controller.openSftpHostTab(host),
+                      compact: compact,
                     ),
                   ),
               ],
@@ -423,15 +512,18 @@ class _WelcomeHostRow extends StatelessWidget {
     required this.host,
     required this.onConnect,
     required this.onOpenSftp,
+    this.compact = false,
   });
 
   final HostModel host;
   final VoidCallback onConnect;
   final VoidCallback onOpenSftp;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
+    final radius = compact ? 10.0 : 5.0;
     return OrbitPressable(
       pressScale: 0.98,
       haptic: OrbitHaptic.light,
@@ -441,12 +533,19 @@ class _WelcomeHostRow extends StatelessWidget {
         return AnimatedContainer(
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
           curve: OrbitMotion.out,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          padding: EdgeInsets.symmetric(
+            horizontal: 11,
+            vertical: compact ? 10 : 8,
+          ),
           decoration: BoxDecoration(
             color: lit
-                ? Color.lerp(c.accentPrimarySoft, c.accentPrimary.withValues(alpha: 0.26), press)!
+                ? Color.lerp(
+                    c.accentPrimarySoft,
+                    c.accentPrimary.withValues(alpha: 0.26),
+                    press,
+                  )!
                 : c.surface2,
-            borderRadius: BorderRadius.circular(5),
+            borderRadius: BorderRadius.circular(radius),
             border: Border.all(
               color: lit ? c.accentPrimaryRing : c.borderSubtle,
             ),

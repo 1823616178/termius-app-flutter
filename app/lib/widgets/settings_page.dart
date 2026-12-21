@@ -96,7 +96,9 @@ class SettingsPage extends StatelessWidget {
                         trailing: Switch(
                           value: p.terminalGpuRendering,
                           onChanged: (value) => controller.updatePreferences(
-                            controller.preferences.copyWith(terminalGpuRendering: value),
+                            controller.preferences.copyWith(
+                              terminalGpuRendering: value,
+                            ),
                           ),
                         ),
                       ),
@@ -109,9 +111,18 @@ class SettingsPage extends StatelessWidget {
                             DropdownMenuItem(value: 30, child: Text('30 FPS')),
                             DropdownMenuItem(value: 60, child: Text('60 FPS')),
                             DropdownMenuItem(value: 90, child: Text('90 FPS')),
-                            DropdownMenuItem(value: 120, child: Text('120 FPS')),
-                            DropdownMenuItem(value: 144, child: Text('144 FPS')),
-                            DropdownMenuItem(value: 240, child: Text('240 FPS')),
+                            DropdownMenuItem(
+                              value: 120,
+                              child: Text('120 FPS'),
+                            ),
+                            DropdownMenuItem(
+                              value: 144,
+                              child: Text('144 FPS'),
+                            ),
+                            DropdownMenuItem(
+                              value: 240,
+                              child: Text('240 FPS'),
+                            ),
                           ],
                           onChanged: (v) {
                             if (v != null) {
@@ -124,7 +135,8 @@ class SettingsPage extends StatelessWidget {
                       ),
                       _RowSetting(
                         label: s.t('settings.terminalCopyMode'),
-                        description: p.terminalCopyMode == TerminalCopyMode.selectToCopy
+                        description:
+                            p.terminalCopyMode == TerminalCopyMode.selectToCopy
                             ? s.t('settings.terminalCopyModeHint.selectToCopy')
                             : s.t('settings.terminalCopyModeHint.manual'),
                         trailing: OrbitDropdown<TerminalCopyMode>(
@@ -132,17 +144,23 @@ class SettingsPage extends StatelessWidget {
                           items: [
                             DropdownMenuItem(
                               value: TerminalCopyMode.manual,
-                              child: Text(s.t('settings.terminalCopyMode.manual')),
+                              child: Text(
+                                s.t('settings.terminalCopyMode.manual'),
+                              ),
                             ),
                             DropdownMenuItem(
                               value: TerminalCopyMode.selectToCopy,
-                              child: Text(s.t('settings.terminalCopyMode.selectToCopy')),
+                              child: Text(
+                                s.t('settings.terminalCopyMode.selectToCopy'),
+                              ),
                             ),
                           ],
                           onChanged: (mode) {
                             if (mode != null) {
                               controller.updatePreferences(
-                                controller.preferences.copyWith(terminalCopyMode: mode),
+                                controller.preferences.copyWith(
+                                  terminalCopyMode: mode,
+                                ),
                               );
                             }
                           },
@@ -154,7 +172,9 @@ class SettingsPage extends StatelessWidget {
                         trailing: Switch(
                           value: p.confirmMultilinePaste,
                           onChanged: (v) => controller.updatePreferences(
-                            controller.preferences.copyWith(confirmMultilinePaste: v),
+                            controller.preferences.copyWith(
+                              confirmMultilinePaste: v,
+                            ),
                           ),
                         ),
                       ),
@@ -164,7 +184,9 @@ class SettingsPage extends StatelessWidget {
                         trailing: Switch(
                           value: p.terminalLinkSniffing,
                           onChanged: (v) => controller.updatePreferences(
-                            controller.preferences.copyWith(terminalLinkSniffing: v),
+                            controller.preferences.copyWith(
+                              terminalLinkSniffing: v,
+                            ),
                           ),
                         ),
                       ),
@@ -229,13 +251,24 @@ class SettingsPage extends StatelessWidget {
                       _RowSetting(
                         label: s.t('settings.sftpConcurrency'),
                         trailing: OrbitDropdown<int>(
-                          value: const {1, 2, 4, 6, 8, 12}.contains(p.sftpConcurrency)
+                          value:
+                              const {
+                                1,
+                                2,
+                                4,
+                                6,
+                                8,
+                                12,
+                              }.contains(p.sftpConcurrency)
                               ? p.sftpConcurrency
                               : 4,
                           items: const [
                             DropdownMenuItem(value: 1, child: Text('1 路 (串行)')),
                             DropdownMenuItem(value: 2, child: Text('2 路并发')),
-                            DropdownMenuItem(value: 4, child: Text('4 路并发（推荐）')),
+                            DropdownMenuItem(
+                              value: 4,
+                              child: Text('4 路并发（推荐）'),
+                            ),
                             DropdownMenuItem(value: 6, child: Text('6 路并发')),
                             DropdownMenuItem(value: 8, child: Text('8 路并发')),
                             DropdownMenuItem(value: 12, child: Text('12 路并发')),
@@ -252,14 +285,15 @@ class SettingsPage extends StatelessWidget {
                       _RowSetting(
                         label: '全局传输限速（0 = 不限速，支持传输中实时生效）',
                         trailing: OrbitDropdown<int>(
-                          value: const {
-                            0,
-                            1024 * 1024,
-                            5 * 1024 * 1024,
-                            20 * 1024 * 1024,
-                            50 * 1024 * 1024,
-                            100 * 1024 * 1024,
-                          }.contains(p.sftpSpeedLimitBps)
+                          value:
+                              const {
+                                0,
+                                1024 * 1024,
+                                5 * 1024 * 1024,
+                                20 * 1024 * 1024,
+                                50 * 1024 * 1024,
+                                100 * 1024 * 1024,
+                              }.contains(p.sftpSpeedLimitBps)
                               ? p.sftpSpeedLimitBps
                               : 0,
                           items: const [
@@ -303,9 +337,12 @@ class SettingsPage extends StatelessWidget {
                       children: [
                         _RowSetting(
                           label: '点击标题栏关闭按钮行为',
-                          description: '最小化与后台驻留会保留底部任务栏运行状态与系统托盘图标，并自动启用后台零积压静默运行。',
+                          description:
+                              '最小化与后台驻留会保留底部任务栏运行状态与系统托盘图标，并自动启用后台零积压静默运行。',
                           trailing: OrbitDropdown<String>(
-                            value: p.tray.closeAction == 'quit' ? 'quit' : 'minimize',
+                            value: p.tray.closeAction == 'quit'
+                                ? 'quit'
+                                : 'minimize',
                             items: const [
                               DropdownMenuItem(
                                 value: 'quit',
@@ -380,7 +417,9 @@ class SettingsPage extends StatelessWidget {
       }
       return isEn ? 'Stop after ${hours}h idle' : '空闲 $hours 小时后停止';
     }
-    return isEn ? 'Stop after ${hours}h ${rem}m idle' : '空闲 $hours 小时 $rem 分钟后停止';
+    return isEn
+        ? 'Stop after ${hours}h ${rem}m idle'
+        : '空闲 $hours 小时 $rem 分钟后停止';
   }
 
   Widget _buildSshKeepaliveSection(BuildContext context) {
@@ -393,11 +432,19 @@ class SettingsPage extends StatelessWidget {
         ? p.sshKeepaliveMaxCount
         : 3;
 
-    final intervalLabel = _formatKeepaliveSecondsSummary(p.sshKeepaliveInterval, isEn);
+    final intervalLabel = _formatKeepaliveSecondsSummary(
+      p.sshKeepaliveInterval,
+      isEn,
+    );
     final retryLabel = p.sshKeepaliveMaxCount == 0
         ? (isEn ? 'Never auto-disconnect' : '仅发心跳不断开')
-        : (isEn ? '${p.sshKeepaliveMaxCount} missed -> disconnect' : '连续 ${p.sshKeepaliveMaxCount} 次无响应断开');
-    final durationLabel = _formatKeepaliveMinutesSummary(p.sshKeepaliveMaxDurationMinutes, isEn);
+        : (isEn
+              ? '${p.sshKeepaliveMaxCount} missed -> disconnect'
+              : '连续 ${p.sshKeepaliveMaxCount} 次无响应断开');
+    final durationLabel = _formatKeepaliveMinutesSummary(
+      p.sshKeepaliveMaxDurationMinutes,
+      isEn,
+    );
     final scopeLabel = p.sshKeepaliveOverrideHost
         ? (isEn ? 'Overrides all hosts' : '已统一覆盖全部主机')
         : (isEn ? 'Default for new & quick connect' : '作用于新建主机与快速连接');
@@ -407,11 +454,14 @@ class SettingsPage extends StatelessWidget {
       if (p.sshKeepaliveInterval > 0 || !p.sshKeepaliveOverrideHost) ...[
         retryLabel,
         durationLabel,
-        if (p.sshKeepaliveAntiIdleNul) (isEn ? 'Anti-TMOUT NUL on' : '防 TMOUT 已开启'),
+        if (p.sshKeepaliveAntiIdleNul)
+          (isEn ? 'Anti-TMOUT NUL on' : '防 TMOUT 已开启'),
       ],
       scopeLabel,
       if (activeSsh > 0)
-        (isEn ? 'Live on $activeSsh SSH session(s)' : '已实时同步 $activeSsh 个活动 SSH 会话'),
+        (isEn
+            ? 'Live on $activeSsh SSH session(s)'
+            : '已实时同步 $activeSsh 个活动 SSH 会话'),
     ].join(' · ');
 
     return _SectionCard(
@@ -423,10 +473,14 @@ class SettingsPage extends StatelessWidget {
           margin: const EdgeInsets.only(bottom: 6),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           decoration: BoxDecoration(
-            color: p.sshKeepaliveInterval > 0 ? c.accentPrimarySoft : c.surface2,
+            color: p.sshKeepaliveInterval > 0
+                ? c.accentPrimarySoft
+                : c.surface2,
             borderRadius: BorderRadius.circular(5),
             border: Border.all(
-              color: p.sshKeepaliveInterval > 0 ? c.accentPrimaryRing : c.borderSubtle,
+              color: p.sshKeepaliveInterval > 0
+                  ? c.accentPrimaryRing
+                  : c.borderSubtle,
             ),
           ),
           child: Row(
@@ -434,7 +488,9 @@ class SettingsPage extends StatelessWidget {
               Icon(
                 LucideIcons.activity,
                 size: 13.5,
-                color: p.sshKeepaliveInterval > 0 ? c.accentPrimary : c.textMuted,
+                color: p.sshKeepaliveInterval > 0
+                    ? c.accentPrimary
+                    : c.textMuted,
               ),
               const SizedBox(width: 8),
               Expanded(
@@ -442,7 +498,9 @@ class SettingsPage extends StatelessWidget {
                   summaryText,
                   key: const ValueKey('ssh-keepalive-summary'),
                   style: TextStyle(
-                    color: p.sshKeepaliveInterval > 0 ? c.textPrimary : c.textSecondary,
+                    color: p.sshKeepaliveInterval > 0
+                        ? c.textPrimary
+                        : c.textSecondary,
                     fontSize: 11.5,
                   ),
                 ),
@@ -496,9 +554,18 @@ class SettingsPage extends StatelessWidget {
                 value: 3,
                 child: Text(isEn ? '3 misses (default)' : '3 次（推荐）'),
               ),
-              DropdownMenuItem(value: 5, child: Text(isEn ? '5 misses' : '5 次')),
-              DropdownMenuItem(value: 10, child: Text(isEn ? '10 misses' : '10 次')),
-              DropdownMenuItem(value: 20, child: Text(isEn ? '20 misses' : '20 次')),
+              DropdownMenuItem(
+                value: 5,
+                child: Text(isEn ? '5 misses' : '5 次'),
+              ),
+              DropdownMenuItem(
+                value: 10,
+                child: Text(isEn ? '10 misses' : '10 次'),
+              ),
+              DropdownMenuItem(
+                value: 20,
+                child: Text(isEn ? '20 misses' : '20 次'),
+              ),
             ],
             onChanged: (v) {
               if (v != null) {
@@ -525,7 +592,9 @@ class SettingsPage extends StatelessWidget {
             (value: 1440, label: isEn ? '24h' : '24 小时'),
           ],
           onCommit: (next) => controller.updatePreferences(
-            controller.preferences.copyWith(sshKeepaliveMaxDurationMinutes: next),
+            controller.preferences.copyWith(
+              sshKeepaliveMaxDurationMinutes: next,
+            ),
           ),
         ),
         _RowSetting(
@@ -550,21 +619,27 @@ class SettingsPage extends StatelessWidget {
     final state = controller.updateState;
     final release = state.latestRelease;
     final asset = release?.installerAsset;
-    final isWindowsMsi = Platform.isWindows &&
+    final isWindowsMsi =
+        Platform.isWindows &&
         (asset?.name.toLowerCase().endsWith('.msi') ?? false);
+    final isAndroidApk =
+        Platform.isAndroid &&
+        (asset?.name.toLowerCase().endsWith('.apk') ?? false);
 
     final statusDescription = switch (state.phase) {
       AppUpdatePhase.checking => s.t('updates.checking'),
       AppUpdatePhase.upToDate => s.t('updates.upToDate'),
       AppUpdatePhase.available =>
         '${s.t('updates.foundTitle')} v${release?.version ?? ''}',
-      AppUpdatePhase.downloading => state.totalBytes > 0
-          ? '${s.t('updates.downloading')} ${((state.progress ?? 0) * 100).round()}% (${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)})'
-          : '${s.t('updates.downloading')} ${formatBytes(state.downloadedBytes)}',
+      AppUpdatePhase.downloading =>
+        state.totalBytes > 0
+            ? '${s.t('updates.downloading')} ${((state.progress ?? 0) * 100).round()}% (${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)})'
+            : '${s.t('updates.downloading')} ${formatBytes(state.downloadedBytes)}',
       AppUpdatePhase.readyToInstall =>
         'v${release?.version ?? ''} · ${s.t('updates.readyToInstall')}',
       AppUpdatePhase.error => state.errorMessage ?? s.t('updates.upToDate'),
-      AppUpdatePhase.idle => 'GitHub Releases · ${controller.updateReleasesUrl.replaceFirst('https://github.com/', '')}',
+      AppUpdatePhase.idle =>
+        'GitHub Releases · ${controller.updateReleasesUrl.replaceFirst('https://github.com/', '')}',
     };
 
     void openDialog() {
@@ -602,24 +677,27 @@ class SettingsPage extends StatelessWidget {
                 )
               else if (state.phase == AppUpdatePhase.readyToInstall) ...[
                 OutlinedButton(
-                  onPressed: () => unawaited(controller.revealDownloadedUpdateFolder()),
+                  onPressed: () =>
+                      unawaited(controller.revealDownloadedUpdateFolder()),
                   child: Text(s.t('updates.openFolder')),
                 ),
                 ElevatedButton.icon(
                   onPressed: () async {
-                    final ok = await controller.launchDownloadedUpdateInstaller();
+                    final ok = await controller
+                        .launchDownloadedUpdateInstaller();
                     if (ok && isWindowsMsi && onQuitForUpdate != null) {
                       await onQuitForUpdate!();
                     }
                   },
                   icon: const Icon(LucideIcons.rocket, size: 14),
                   label: Text(
-                    isWindowsMsi
+                    isWindowsMsi || isAndroidApk
                         ? s.t('updates.installNow')
                         : s.t('updates.openInstaller'),
                   ),
                 ),
-              ] else if (state.phase == AppUpdatePhase.available && release != null) ...[
+              ] else if (state.phase == AppUpdatePhase.available &&
+                  release != null) ...[
                 OutlinedButton(
                   onPressed: openDialog,
                   child: Text(s.t('updates.viewDetails')),
@@ -697,8 +775,9 @@ class SettingsPage extends StatelessWidget {
     void save(PanelTypography value) => controller.updatePreferences(
       controller.preferences.copyWith(panelTypography: value),
     );
-    final effectiveHeadingLatin =
-        p.heading.id == 'follow-panel' ? p.body : p.heading;
+    final effectiveHeadingLatin = p.heading.id == 'follow-panel'
+        ? p.body
+        : p.heading;
     return [
       _fontSetting(
         context,
@@ -1197,7 +1276,8 @@ class _CustomValueDialogState extends State<_CustomValueDialog> {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    final parsedColor = widget.color && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)
+    final parsedColor =
+        widget.color && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)
         ? typographyColor(_draft)
         : null;
     return OrbitDialogShell(
@@ -1235,7 +1315,10 @@ class _CustomValueDialogState extends State<_CustomValueDialog> {
                       ),
                     )
                   : const Icon(LucideIcons.type, size: 14.5),
-              prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              prefixIconConstraints: const BoxConstraints(
+                minWidth: 36,
+                minHeight: 36,
+              ),
               suffixIcon: _ctrl.text.isNotEmpty
                   ? Center(
                       widthFactor: 1.0,
@@ -1247,12 +1330,16 @@ class _CustomValueDialogState extends State<_CustomValueDialog> {
                       ),
                     )
                   : null,
-              suffixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 36),
+              suffixIconConstraints: const BoxConstraints(
+                minWidth: 32,
+                minHeight: 36,
+              ),
             ),
             onChanged: (text) => setState(() => _draft = text.trim()),
             onFieldSubmitted: (_) => _submit(),
             validator: (text) {
-              if (widget.color && !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)) {
+              if (widget.color &&
+                  !RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(_draft)) {
                 return widget.invalidColorText;
               }
               return null;
@@ -1265,10 +1352,7 @@ class _CustomValueDialogState extends State<_CustomValueDialog> {
           onPressed: () => Navigator.pop(context),
           child: Text(widget.cancelText),
         ),
-        ElevatedButton(
-          onPressed: _submit,
-          child: Text(widget.applyText),
-        ),
+        ElevatedButton(onPressed: _submit, child: Text(widget.applyText)),
       ],
     );
   }
@@ -1345,12 +1429,14 @@ class _KeepaliveNumberSetting extends StatefulWidget {
   final ValueChanged<int> onCommit;
 
   @override
-  State<_KeepaliveNumberSetting> createState() => _KeepaliveNumberSettingState();
+  State<_KeepaliveNumberSetting> createState() =>
+      _KeepaliveNumberSettingState();
 }
 
 class _KeepaliveNumberSettingState extends State<_KeepaliveNumberSetting> {
-  late final TextEditingController _ctrl =
-      TextEditingController(text: '${widget.value}');
+  late final TextEditingController _ctrl = TextEditingController(
+    text: '${widget.value}',
+  );
   late final FocusNode _focusNode = FocusNode()..addListener(_onFocusChange);
 
   @override
@@ -1450,7 +1536,10 @@ class _KeepaliveNumberSettingState extends State<_KeepaliveNumberSetting> {
                         vertical: 6,
                       ),
                       suffixText: ' ${widget.unit}',
-                      suffixStyle: TextStyle(color: c.textMuted, fontSize: 11.5),
+                      suffixStyle: TextStyle(
+                        color: c.textMuted,
+                        fontSize: 11.5,
+                      ),
                     ),
                     onSubmitted: _commitText,
                   ),
@@ -1471,7 +1560,9 @@ class _KeepaliveNumberSettingState extends State<_KeepaliveNumberSetting> {
                     final canonical = '${preset.value}';
                     _ctrl.value = TextEditingValue(
                       text: canonical,
-                      selection: TextSelection.collapsed(offset: canonical.length),
+                      selection: TextSelection.collapsed(
+                        offset: canonical.length,
+                      ),
                     );
                     if (preset.value != widget.value) {
                       widget.onCommit(preset.value);
@@ -1565,7 +1656,10 @@ class _SectionCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+                child: Text(
+                  title,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
               ),
             ],
           ),
@@ -1578,7 +1672,11 @@ class _SectionCard extends StatelessWidget {
 }
 
 class _RowSetting extends StatelessWidget {
-  const _RowSetting({required this.label, this.description, required this.trailing});
+  const _RowSetting({
+    required this.label,
+    this.description,
+    required this.trailing,
+  });
 
   final String label;
   final String? description;
@@ -1587,7 +1685,10 @@ class _RowSetting extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.orbit;
-    final heading = Text(label, style: TextStyle(color: c.textSecondary, fontSize: 13));
+    final heading = Text(
+      label,
+      style: TextStyle(color: c.textSecondary, fontSize: 13),
+    );
     final hint = description;
     final text = hint == null
         ? heading

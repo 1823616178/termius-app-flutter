@@ -1,0 +1,293 @@
+name: Release Linux, Android & Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'Optional release notes. GitHub generated notes are used when empty.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: graphite-orbit-release
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: 3.50.1
+  ANDROID_NDK_VERSION: 28.2.13676358
+
+jobs:
+  prepare:
+    name: Advance version and create tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      tag: ${{ steps.version.outputs.tag }}
+      reuse_existing: ${{ steps.version.outputs.reuse_existing }}
+
+    steps:
+      - name: Check out release branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Advance pubspec version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          current_output="$(mktemp)"
+          trap 'rm -f "$current_output"' EXIT
+          python3 app/scripts/bump_version.py --pubspec app/pubspec.yaml --current --github-output "$current_output"
+          current_version="$(sed -n 's/^version=//p' "$current_output")"
+          current_tag="v$current_version"
+          tag_exists=false
+          if git ls-remote --exit-code --tags origin "refs/tags/$current_tag" >/dev/null 2>&1; then
+            tag_exists=true
+          fi
+          last_commit="$(git log -1 --format=%s)"
+          if [[ "$tag_exists" == true || "$last_commit" == "release: $current_tag [skip ci]" ]]; then
+            if gh release view "$current_tag" >/dev/null 2>&1; then
+              release_exists=true
+            else
+              release_exists=false
+            fi
+          else
+            release_exists=true
+          fi
+          if [[ "$release_exists" == false ]]; then
+            cat "$current_output" >> "$GITHUB_OUTPUT"
+            echo 'reuse_existing=true' >> "$GITHUB_OUTPUT"
+            echo "Reusing tagged version $current_tag because its GitHub Release is incomplete."
+          else
+            python3 app/scripts/bump_version.py --pubspec app/pubspec.yaml --apply --github-output "$GITHUB_OUTPUT"
+            echo 'reuse_existing=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit version and create tag
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          REUSE_EXISTING: ${{ steps.version.outputs.reuse_existing }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$REUSE_EXISTING" == true ]]; then
+            echo "Using existing tag $RELEASE_TAG without changing the release branch."
+            exit 0
+          fi
+          if [[ "${GITHUB_REF_TYPE}" != "branch" ]]; then
+            echo "Releases must be started from a branch, got ${GITHUB_REF_TYPE}/${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Tag $RELEASE_TAG already exists. The release version must be advanced before retrying." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/pubspec.yaml
+          git diff --cached --quiet && {
+            echo 'Version bump did not change app/pubspec.yaml' >&2
+            exit 1
+          }
+          git commit -m "release: $RELEASE_TAG [skip ci]"
+          git tag --annotate "$RELEASE_TAG" --message "Release $RELEASE_TAG"
+          git push origin "HEAD:$GITHUB_REF_NAME" "$RELEASE_TAG"
+
+  linux:
+    name: Build Linux DEB
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang \
+            cmake \
+            dpkg-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            liblzma-dev \
+            libssl-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build and verify DEB
+        working-directory: app
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_REPO: ${{ github.repository }}
+        run: bash scripts/build_linux_deb.sh --flutter-sdk "$FLUTTER_ROOT" --version "$BUILD_VERSION" --update-repo "$BUILD_REPO"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphite-orbit-linux-${{ needs.prepare.outputs.version }}
+          path: |
+            app/build/installers/*.deb
+            app/build/installers/*.deb.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Build Android APK & App Bundle
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Install Android SDK and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo '::error::Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD before publishing an Android release.'
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/android/app/release.keystore
+          cat > app/android/key.properties <<EOF
+          storeFile=release.keystore
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+
+      - name: Build Rust FFI for Android arm64 and x86_64
+        working-directory: app
+        run: bash scripts/build_android_rust.sh --abis arm64-v8a,x86_64 --profile release --clean-jni
+
+      - name: Build Android APK and App Bundle
+        working-directory: app
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          flutter build apk --release --target-platform android-arm64,android-x64 \
+            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER"
+          flutter build appbundle --release \
+            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER"
+          mkdir -p build/release-packages
+          cp build/app/outputs/flutter-apk/app-release.apk \
+            "build/release-packages/Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.apk"
+          cp build/app/outputs/bundle/release/app-release.aab \
+            "build/release-packages/Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.aab"
+          (cd build/release-packages && sha256sum ./* > "Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.sha256")
+
+      - name: Upload Android packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphite-orbit-android-${{ needs.prepare.outputs.version }}
+          path: app/build/release-packages/*
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Build Windows MSI
+    needs: prepare
+    uses: ./.github/workflows/build-windows.yml
+    with:
+      checkout_ref: ${{ needs.prepare.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
+      publish_release: false
+    secrets: inherit
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, linux, android, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -Eeuo pipefail
+          mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
+          ((${#assets[@]} > 0)) || { echo 'No release artifacts were downloaded' >&2; exit 1; }
+          if [[ -n "${RELEASE_NOTES:-}" ]]; then
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --title "剑来 $RELEASE_TAG" --notes "$RELEASE_NOTES"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --title "剑来 $RELEASE_TAG" --generate-notes
+          fi

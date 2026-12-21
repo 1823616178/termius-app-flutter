@@ -78,14 +78,17 @@ Future<List<String>> pickSftpUploadFiles() async {
 /// Removes a staged mobile upload file (and its empty batch directory) once a
 /// transfer finishes or is cancelled.
 Future<void> cleanupStagedUploadFile(String localPath) async {
-  if (localPath.isEmpty || !localPath.contains(_uploadStagingFolderName)) return;
+  if (localPath.isEmpty || !localPath.contains(_uploadStagingFolderName)) {
+    return;
+  }
   try {
     final f = File(localPath);
     if (await f.exists()) {
       await f.delete();
     }
     final parent = f.parent;
-    if (parent.path.contains(_uploadStagingFolderName) && await parent.exists()) {
+    if (parent.path.contains(_uploadStagingFolderName) &&
+        await parent.exists()) {
       final remaining = await parent.list().isEmpty;
       if (remaining) {
         await parent.delete();
@@ -97,7 +100,9 @@ Future<void> cleanupStagedUploadFile(String localPath) async {
 }
 
 /// Sweeps stale SFTP staging & external-edit temporary directories on startup.
-Future<void> cleanupStaleSftpTempDirs({Duration maxAge = const Duration(hours: 6)}) async {
+Future<void> cleanupStaleSftpTempDirs({
+  Duration maxAge = const Duration(hours: 6),
+}) async {
   try {
     final tempRoot = await getTemporaryDirectory();
     final cutoff = DateTime.now().subtract(maxAge);
@@ -119,7 +124,10 @@ Future<void> cleanupStaleSftpTempDirs({Duration maxAge = const Duration(hours: 6
 }
 
 /// Creates an isolated local file path for desktop "Edit in External Editor".
-Future<File> allocateExternalEditTempFile(String sessionTag, String remoteName) async {
+Future<File> allocateExternalEditTempFile(
+  String sessionTag,
+  String remoteName,
+) async {
   final tempRoot = await getTemporaryDirectory();
   final safeSession = _sanitizeFileName(sessionTag, fallback: 'session');
   final dir = Directory(
@@ -156,21 +164,18 @@ Future<bool> _revealLinuxFileManagerDbus(String filePath) async {
   try {
     // Percent-encode single quotes so the URI cannot break GVariant literal syntax.
     final uri = Uri.file(filePath).toString().replaceAll("'", '%27');
-    final result = await Process.run(
-      'gdbus',
-      [
-        'call',
-        '--session',
-        '--dest',
-        'org.freedesktop.FileManager1',
-        '--object-path',
-        '/org/freedesktop/FileManager1',
-        '--method',
-        'org.freedesktop.FileManager1.ShowItems',
-        "['$uri']",
-        '',
-      ],
-    ).timeout(const Duration(seconds: 2));
+    final result = await Process.run('gdbus', [
+      'call',
+      '--session',
+      '--dest',
+      'org.freedesktop.FileManager1',
+      '--object-path',
+      '/org/freedesktop/FileManager1',
+      '--method',
+      'org.freedesktop.FileManager1.ShowItems',
+      "['$uri']",
+      '',
+    ]).timeout(const Duration(seconds: 2));
     return result.exitCode == 0;
   } catch (_) {
     return false;
@@ -182,11 +187,10 @@ Future<bool> openWithSystemDefaultApp(String filePath) async {
   if (!isDesktopPlatform || filePath.isEmpty) return false;
   try {
     if (Platform.isWindows) {
-      await Process.start(
-        'rundll32.exe',
-        ['url.dll,FileProtocolHandler', filePath],
-        mode: ProcessStartMode.detached,
-      );
+      await Process.start('rundll32.exe', [
+        'url.dll,FileProtocolHandler',
+        filePath,
+      ], mode: ProcessStartMode.detached);
       return true;
     } else if (Platform.isMacOS) {
       await Process.start('open', [filePath], mode: ProcessStartMode.detached);
@@ -246,24 +250,31 @@ Future<LocalFolderTarget?> resolveRevealLocalTarget(String localPath) async {
 
 bool _revealWindowsNativeSync(String filePath) {
   final ole32 = DynamicLibrary.open('ole32.dll');
-  final coInitializeEx = ole32.lookupFunction<
-      Int32 Function(Pointer<Void>, Uint32),
-      int Function(Pointer<Void>, int)>('CoInitializeEx');
-  final coUninitialize =
-      ole32.lookupFunction<Void Function(), void Function()>('CoUninitialize');
+  final coInitializeEx = ole32
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Uint32),
+        int Function(Pointer<Void>, int)
+      >('CoInitializeEx');
+  final coUninitialize = ole32.lookupFunction<Void Function(), void Function()>(
+    'CoUninitialize',
+  );
 
   final shell32 = DynamicLibrary.open('shell32.dll');
-  final ilCreateFromPathW = shell32.lookupFunction<
-      Pointer<Void> Function(Pointer<Utf16>),
-      Pointer<Void> Function(Pointer<Utf16>)>('ILCreateFromPathW');
-  final shOpenFolderAndSelectItems = shell32.lookupFunction<
-      Int32 Function(Pointer<Void>, Uint32, Pointer<Void>, Uint32),
-      int Function(Pointer<Void>, int, Pointer<Void>, int)>(
-    'SHOpenFolderAndSelectItems',
-  );
-  final ilFree = shell32.lookupFunction<
-      Void Function(Pointer<Void>),
-      void Function(Pointer<Void>)>('ILFree');
+  final ilCreateFromPathW = shell32
+      .lookupFunction<
+        Pointer<Void> Function(Pointer<Utf16>),
+        Pointer<Void> Function(Pointer<Utf16>)
+      >('ILCreateFromPathW');
+  final shOpenFolderAndSelectItems = shell32
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Uint32, Pointer<Void>, Uint32),
+        int Function(Pointer<Void>, int, Pointer<Void>, int)
+      >('SHOpenFolderAndSelectItems');
+  final ilFree = shell32
+      .lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('ILFree');
 
   const coInitApartmentThreaded = 0x2;
   final coHr = coInitializeEx(nullptr, coInitApartmentThreaded);
@@ -287,7 +298,8 @@ bool _revealWindowsNativeSync(String filePath) {
 /// when supported). On mobile platforms, copies [localPath] to the clipboard.
 Future<LocalFolderRevealResult> revealLocalPathInFolder(
   String localPath, {
-  Future<bool> Function(String executable, List<String> arguments)? processStarter,
+  Future<bool> Function(String executable, List<String> arguments)?
+  processStarter,
 }) async {
   final trimmed = localPath.trim();
   if (trimmed.isEmpty) return LocalFolderRevealResult.notFound;
@@ -300,7 +312,8 @@ Future<LocalFolderRevealResult> revealLocalPathInFolder(
   final target = await resolveRevealLocalTarget(trimmed);
   if (target == null) return LocalFolderRevealResult.notFound;
 
-  final start = processStarter ??
+  final start =
+      processStarter ??
       (executable, arguments) async {
         await Process.start(
           executable,
@@ -315,7 +328,9 @@ Future<LocalFolderRevealResult> revealLocalPathInFolder(
       if (target.selectTarget) {
         if (processStarter == null) {
           try {
-            if (await Isolate.run(() => _revealWindowsNativeSync(target.path))) {
+            if (await Isolate.run(
+              () => _revealWindowsNativeSync(target.path),
+            )) {
               return LocalFolderRevealResult.opened;
             }
           } catch (_) {
@@ -343,8 +358,9 @@ Future<LocalFolderRevealResult> revealLocalPathInFolder(
           return LocalFolderRevealResult.opened;
         }
       }
-      final folderPath =
-          target.selectTarget ? p.dirname(target.path) : target.path;
+      final folderPath = target.selectTarget
+          ? p.dirname(target.path)
+          : target.path;
       if (processStarter == null) {
         final ok = await _startFirstAvailableDetached([
           ('xdg-open', [folderPath]),
@@ -365,30 +381,47 @@ Future<LocalFolderRevealResult> revealLocalPathInFolder(
   return LocalFolderRevealResult.failed;
 }
 
-const _androidSystemChannel = MethodChannel('com.graphite.orbit/android_system');
+const _androidSystemChannel = MethodChannel(
+  'com.graphite.orbit/android_system',
+);
 
-typedef _ShellExecuteWNative = IntPtr Function(
-  IntPtr hwnd,
-  Pointer<Utf16> lpOperation,
-  Pointer<Utf16> lpFile,
-  Pointer<Utf16> lpParameters,
-  Pointer<Utf16> lpDirectory,
-  Int32 nShowCmd,
-);
-typedef _ShellExecuteWDart = int Function(
-  int hwnd,
-  Pointer<Utf16> lpOperation,
-  Pointer<Utf16> lpFile,
-  Pointer<Utf16> lpParameters,
-  Pointer<Utf16> lpDirectory,
-  int nShowCmd,
-);
+Future<bool> openAndroidApkInstaller(String filePath) async {
+  if (!Platform.isAndroid || filePath.trim().isEmpty) return false;
+  try {
+    final ok = await _androidSystemChannel.invokeMethod<bool>('installApk', {
+      'path': filePath.trim(),
+    });
+    return ok == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+typedef _ShellExecuteWNative =
+    IntPtr Function(
+      IntPtr hwnd,
+      Pointer<Utf16> lpOperation,
+      Pointer<Utf16> lpFile,
+      Pointer<Utf16> lpParameters,
+      Pointer<Utf16> lpDirectory,
+      Int32 nShowCmd,
+    );
+typedef _ShellExecuteWDart =
+    int Function(
+      int hwnd,
+      Pointer<Utf16> lpOperation,
+      Pointer<Utf16> lpFile,
+      Pointer<Utf16> lpParameters,
+      Pointer<Utf16> lpDirectory,
+      int nShowCmd,
+    );
 
 _ShellExecuteWDart? _shellExecuteWFn;
 
 bool _openUrlWindowsNative(String safeUrl) {
-  final fn = _shellExecuteWFn ??= DynamicLibrary.open('shell32.dll')
-      .lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>('ShellExecuteW');
+  final fn = _shellExecuteWFn ??= DynamicLibrary.open(
+    'shell32.dll',
+  ).lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>('ShellExecuteW');
   final opPtr = 'open'.toNativeUtf16();
   final urlPtr = safeUrl.toNativeUtf16();
   try {
@@ -411,11 +444,10 @@ Future<bool> openExternalUrl(String rawUrl) async {
       } catch (_) {
         // Fall back to rundll32 if ShellExecuteW lookup fails.
       }
-      await Process.start(
-        'rundll32.exe',
-        ['url.dll,FileProtocolHandler', safeUrl],
-        mode: ProcessStartMode.detached,
-      );
+      await Process.start('rundll32.exe', [
+        'url.dll,FileProtocolHandler',
+        safeUrl,
+      ], mode: ProcessStartMode.detached);
       return true;
     } else if (Platform.isMacOS) {
       await Process.start('open', [safeUrl], mode: ProcessStartMode.detached);
@@ -427,10 +459,9 @@ Future<bool> openExternalUrl(String rawUrl) async {
         ('wslview', [safeUrl]),
       ]);
     } else if (Platform.isAndroid) {
-      final ok = await _androidSystemChannel.invokeMethod<bool>(
-        'openUrl',
-        {'url': safeUrl},
-      );
+      final ok = await _androidSystemChannel.invokeMethod<bool>('openUrl', {
+        'url': safeUrl,
+      });
       return ok == true;
     }
   } catch (_) {}
@@ -484,8 +515,9 @@ List<String> windowsDriveRoots() {
   ];
 }
 
-final _getLogicalDrives = DynamicLibrary.open('kernel32.dll')
-    .lookupFunction<Uint32 Function(), int Function()>('GetLogicalDrives');
+final _getLogicalDrives = DynamicLibrary.open(
+  'kernel32.dll',
+).lookupFunction<Uint32 Function(), int Function()>('GetLogicalDrives');
 
 /// Common quick-jump directories shown in the POSIX local file explorer.
 List<({String label, String path})> posixQuickJumpRoots() {
@@ -516,8 +548,10 @@ Future<String> resolveDefaultLocalExplorerPath() async {
   try {
     if (isDesktopPlatform) {
       final home = Platform.isWindows
-          ? (Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'])
-          : (Platform.environment['HOME'] ?? Platform.environment['USERPROFILE']);
+          ? (Platform.environment['USERPROFILE'] ??
+                Platform.environment['HOME'])
+          : (Platform.environment['HOME'] ??
+                Platform.environment['USERPROFILE']);
       if (home != null && home.isNotEmpty && await Directory(home).exists()) {
         return home;
       }

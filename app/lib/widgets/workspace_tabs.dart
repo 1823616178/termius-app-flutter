@@ -107,8 +107,12 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
 
   void _syncIndicator() {
     final controller = widget.controller;
-    final id = controller.page == OrbitPage.workspace ? controller.activeTabId : null;
-    final index = id == null ? -1 : controller.tabs.indexWhere((tab) => tab.tabId == id);
+    final id = controller.page == OrbitPage.workspace
+        ? controller.activeTabId
+        : null;
+    final index = id == null
+        ? -1
+        : controller.tabs.indexWhere((tab) => tab.tabId == id);
     final snap = OrbitMotion.reduced(context) || widget.drag.active != null;
     if (!snap && index == _selectedIndex && id == _selectedId) return;
     if (!snap && index >= 0 && _selectedIndex >= 0 && id != _selectedId) {
@@ -261,7 +265,10 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
     final c = context.orbit;
     final detachLabel = widget.controller.strings.t('terminal.detachDrop');
     final area = AnimatedContainer(
-      duration: OrbitMotion.durationOf(context, const Duration(milliseconds: 120)),
+      duration: OrbitMotion.durationOf(
+        context,
+        const Duration(milliseconds: 120),
+      ),
       padding: const EdgeInsets.symmetric(horizontal: 6),
       height: double.infinity,
       alignment: widget.compact ? Alignment.center : Alignment.centerLeft,
@@ -376,7 +383,10 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                 itemBuilder: (context, index) {
                                   final tab = tabs[index];
                                   return Stack(
-                                    key: _tabKeys.putIfAbsent(tab, GlobalKey.new),
+                                    key: _tabKeys.putIfAbsent(
+                                      tab,
+                                      GlobalKey.new,
+                                    ),
                                     fit: StackFit.passthrough,
                                     children: [
                                       _TabChip(
@@ -396,23 +406,37 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                             child: ClipRect(
                                               child: AnimatedBuilder(
                                                 animation: _indicator,
-                                                child: ColoredBox(color: c.accentPrimary),
-                                                builder: (context, child) => FractionalTranslation(
-                                                  translation: Offset(
-                                                    (_indicator.value - index) *
-                                                        (Directionality.of(context) == TextDirection.rtl ? -1 : 1),
-                                                    0,
-                                                  ),
-                                                  child: child,
+                                                child: ColoredBox(
+                                                  color: c.accentPrimary,
                                                 ),
+                                                builder: (context, child) =>
+                                                    FractionalTranslation(
+                                                      translation: Offset(
+                                                        (_indicator.value -
+                                                                index) *
+                                                            (Directionality.of(
+                                                                      context,
+                                                                    ) ==
+                                                                    TextDirection
+                                                                        .rtl
+                                                                ? -1
+                                                                : 1),
+                                                        0,
+                                                      ),
+                                                      child: child,
+                                                    ),
                                               ),
                                             ),
                                           ),
                                         ),
                                       if (spot != null && spot.tab == tab)
                                         Positioned(
-                                          left: movingPane || !spot.after ? 0 : null,
-                                          right: movingPane || spot.after ? 0 : null,
+                                          left: movingPane || !spot.after
+                                              ? 0
+                                              : null,
+                                          right: movingPane || spot.after
+                                              ? 0
+                                              : null,
                                           top: 0,
                                           bottom: 0,
                                           width: movingPane ? null : 2,
@@ -423,7 +447,9 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                                     ? c.accentPrimarySoft
                                                     : c.accentPrimary,
                                                 border: movingPane
-                                                    ? Border.all(color: c.accentPrimary)
+                                                    ? Border.all(
+                                                        color: c.accentPrimary,
+                                                      )
                                                     : null,
                                               ),
                                             ),
@@ -440,7 +466,9 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                   bottom: 0,
                                   width: leftFadeWidth,
                                   child: _TabEdgeFade(
-                                    key: const ValueKey('workspace-tab-fade-left'),
+                                    key: const ValueKey(
+                                      'workspace-tab-fade-left',
+                                    ),
                                     visible: _hasLeftOverflow,
                                     trailing: false,
                                   ),
@@ -452,7 +480,9 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                                   bottom: 0,
                                   width: rightFadeWidth,
                                   child: _TabEdgeFade(
-                                    key: const ValueKey('workspace-tab-fade-right'),
+                                    key: const ValueKey(
+                                      'workspace-tab-fade-right',
+                                    ),
                                     visible: _hasRightOverflow,
                                     trailing: true,
                                   ),
@@ -514,7 +544,9 @@ class _TabChipState extends State<_TabChip> {
       (p) => p.state == 'connecting' || p.state == 'authenticating',
     );
     final tabConnecting = connectingPanes.isNotEmpty;
-    final tabAuthenticating = connectingPanes.any((p) => p.state == 'authenticating');
+    final tabAuthenticating = connectingPanes.any(
+      (p) => p.state == 'authenticating',
+    );
     final dotColor = switch (tab.panes.first.state) {
       'running' => c.accentSecondary,
       'error' => c.error,
@@ -546,7 +578,10 @@ class _TabChipState extends State<_TabChip> {
           if (_pressed) setState(() => _pressed = false);
         },
         child: AnimatedScale(
-          scale: _pressed && widget.drag.active == null && !OrbitMotion.reduced(context)
+          scale:
+              _pressed &&
+                  widget.drag.active == null &&
+                  !OrbitMotion.reduced(context)
               ? 0.99
               : 1.0,
           duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
@@ -555,7 +590,7 @@ class _TabChipState extends State<_TabChip> {
             duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
             curve: OrbitMotion.out,
             margin: compact ? const EdgeInsets.only(right: 6) : null,
-            constraints: BoxConstraints(maxWidth: compact ? 168 : 210),
+            constraints: BoxConstraints(maxWidth: compact ? 132 : 210),
             decoration: BoxDecoration(
               color: active
                   ? (compact ? c.accentPrimarySoft : c.surface1)
@@ -611,17 +646,23 @@ class _TabChipState extends State<_TabChip> {
                                   )
                                 else
                                   AnimatedContainer(
-                                    duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+                                    duration: OrbitMotion.durationOf(
+                                      context,
+                                      OrbitMotion.normal,
+                                    ),
                                     curve: OrbitMotion.out,
                                     width: 7,
                                     height: 7,
                                     decoration: BoxDecoration(
                                       color: dotColor,
                                       shape: BoxShape.circle,
-                                      boxShadow: tab.panes.first.state == 'running' && active
+                                      boxShadow:
+                                          tab.panes.first.state == 'running' &&
+                                              active
                                           ? [
                                               BoxShadow(
-                                                color: c.accentSecondary.withValues(alpha: 0.55),
+                                                color: c.accentSecondary
+                                                    .withValues(alpha: 0.55),
                                                 blurRadius: 6,
                                               ),
                                             ]
@@ -631,14 +672,22 @@ class _TabChipState extends State<_TabChip> {
                                 const SizedBox(width: 7),
                                 Flexible(
                                   child: AnimatedDefaultTextStyle(
-                                    duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                                    curve: OrbitMotion.out,
-                                    style: Theme.of(context).textTheme.bodySmall!.copyWith(
-                                      color: active
-                                          ? c.textPrimary
-                                          : (_hovered ? c.textPrimary : c.textSecondary),
-                                      fontWeight: FontWeight.w500,
+                                    duration: OrbitMotion.durationOf(
+                                      context,
+                                      OrbitMotion.fast,
                                     ),
+                                    curve: OrbitMotion.out,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall!
+                                        .copyWith(
+                                          color: active
+                                              ? c.textPrimary
+                                              : (_hovered
+                                                    ? c.textPrimary
+                                                    : c.textSecondary),
+                                          fontWeight: FontWeight.w500,
+                                        ),
                                     child: Text(
                                       label,
                                       maxLines: 1,
@@ -664,7 +713,10 @@ class _TabChipState extends State<_TabChip> {
                       haptic: OrbitHaptic.selection,
                       onTap: () => controller.closeTab(tab.tabId),
                       builder: (context, hovered, press) => AnimatedContainer(
-                        duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                        duration: OrbitMotion.durationOf(
+                          context,
+                          OrbitMotion.fast,
+                        ),
                         padding: const EdgeInsets.all(3),
                         decoration: BoxDecoration(
                           color: (_closeHovered || hovered || press > 0.1)
@@ -675,7 +727,9 @@ class _TabChipState extends State<_TabChip> {
                         child: Icon(
                           LucideIcons.x,
                           size: 12,
-                          color: (_closeHovered || hovered) ? c.error : c.textMuted,
+                          color: (_closeHovered || hovered)
+                              ? c.error
+                              : c.textMuted,
                         ),
                       ),
                     ),

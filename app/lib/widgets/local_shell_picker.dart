@@ -6,38 +6,40 @@ import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/flutter_material.dart';
 import '../theme/orbit_theme.dart';
+import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
 import 'ssh_connecting_3d.dart';
 
 /// Semantic icon matching each auto-detected local shell environment kind.
 IconData localShellIcon(String kind) => switch (kind) {
-      'wsl' => LucideIcons.layers,
-      'git-bash' || 'git-cmd' => LucideIcons.gitBranch,
-      'cmd' => LucideIcons.squareTerminal,
-      'powershell' => LucideIcons.terminal,
-      'msys2' => LucideIcons.box,
-      'nushell' => LucideIcons.sparkles,
-      _ => LucideIcons.terminal,
-    };
+  'wsl' => LucideIcons.layers,
+  'git-bash' || 'git-cmd' => LucideIcons.gitBranch,
+  'cmd' => LucideIcons.squareTerminal,
+  'powershell' => LucideIcons.terminal,
+  'msys2' => LucideIcons.box,
+  'nushell' => LucideIcons.sparkles,
+  _ => LucideIcons.terminal,
+};
 
 /// Theme-harmonized accent color for a local shell badge.
 Color localShellAccent(OrbitColorTokens c, String kind) => switch (kind) {
-      'wsl' => c.accentSecondary,
-      'git-bash' || 'git-cmd' => c.seal,
-      'powershell' => c.accentPrimaryHover,
-      'msys2' || 'nushell' => c.accentSecondary,
-      _ => c.accentPrimary,
-    };
+  'wsl' => c.accentSecondary,
+  'git-bash' || 'git-cmd' => c.seal,
+  'powershell' => c.accentPrimaryHover,
+  'msys2' || 'nushell' => c.accentSecondary,
+  'agent' || 'multiplexer' => c.seal,
+  _ => c.accentPrimary,
+};
 
 /// Human-readable OS / device platform name.
 String platformDisplayName(String platform) => switch (platform.toLowerCase()) {
-      'windows' => 'Windows',
-      'macos' => 'macOS',
-      'linux' => 'Linux',
-      'android' => 'Android',
-      'ios' => 'iOS',
-      _ => platform.isEmpty ? 'Local' : platform,
-    };
+  'windows' => 'Windows',
+  'macos' => 'macOS',
+  'linux' => 'Linux',
+  'android' => 'Android',
+  'ios' => 'iOS',
+  _ => platform.isEmpty ? 'Local' : platform,
+};
 
 /// Compact local terminal quick-launch split button placed in the desktop title
 /// bar and mobile top bar. Left side opens the default auto-detected shell;
@@ -57,8 +59,11 @@ class LocalShellQuickButton extends StatelessWidget {
     final s = controller.strings;
     final renderBox = context.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
-    final bottomLeft = renderBox.localToGlobal(Offset(0, renderBox.size.height + 4));
+    final bottomLeft = renderBox.localToGlobal(
+      Offset(0, renderBox.size.height + 4),
+    );
     final shells = controller.localShells;
+    final adapters = controller.terminalAdapters;
     final osName = platformDisplayName(controller.hostPlatform);
 
     final items = <PopupMenuEntry<String>>[
@@ -80,6 +85,21 @@ class LocalShellQuickButton extends StatelessWidget {
           label: s.t('local.empty'),
           enabled: false,
         ),
+      if (adapters.isNotEmpty) ...[
+        const OrbitPopupMenuDivider(),
+        OrbitPopupMenuHeader('终端适配器'),
+        for (final adapter in adapters)
+          OrbitPopupMenuItem<String>(
+            value: 'adapter:${adapter.id}',
+            icon: adapter.kind == 'multiplexer'
+                ? LucideIcons.layers
+                : LucideIcons.sparkles,
+            label: adapter.name,
+            badge: adapter.available ? adapter.badge : '未安装',
+            enabled: adapter.available,
+            accent: adapter.available,
+          ),
+      ],
       const OrbitPopupMenuDivider(),
       OrbitPopupMenuItem<String>(
         value: 'rescan',
@@ -103,9 +123,19 @@ class LocalShellQuickButton extends StatelessWidget {
     }
     if (choice.startsWith('shell:')) {
       final id = choice.substring('shell:'.length);
-      final target = controller.localShells.where((e) => e.id == id).firstOrNull;
+      final target = controller.localShells
+          .where((e) => e.id == id)
+          .firstOrNull;
       if (target != null) {
         unawaited(controller.openLocalShellTab(target));
+      }
+    } else if (choice.startsWith('adapter:')) {
+      final id = choice.substring('adapter:'.length);
+      final target = controller.terminalAdapters
+          .where((e) => e.id == id)
+          .firstOrNull;
+      if (target != null && target.available) {
+        unawaited(controller.openTerminalAdapterTab(target));
       }
     }
   }
@@ -117,14 +147,32 @@ class LocalShellQuickButton extends StatelessWidget {
     final def = controller.defaultLocalShell;
 
     if (compact) {
-      return IconButton(
-        key: const ValueKey('mobile-local-shell-btn'),
-        icon: controller.localShellsLoading
-            ? OrbitMini3dIndicator(size: 15, color: c.accentSecondary)
-            : Icon(LucideIcons.terminal, size: 17, color: c.accentSecondary),
-        visualDensity: VisualDensity.compact,
-        tooltip: s.t('local.chooseEnv'),
-        onPressed: () => unawaited(_openMenu(context)),
+      return SizedBox(
+        width: 40,
+        height: 40,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: c.accentSecondarySoft.withValues(alpha: 0.72),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: c.accentSecondary.withValues(alpha: 0.32),
+            ),
+          ),
+          child: IconButton(
+            key: const ValueKey('mobile-local-shell-btn'),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+            icon: controller.localShellsLoading
+                ? OrbitMini3dIndicator(size: 15, color: c.accentSecondary)
+                : Icon(
+                    LucideIcons.terminal,
+                    size: 17,
+                    color: c.accentSecondary,
+                  ),
+            tooltip: s.t('local.chooseEnv'),
+            onPressed: () => unawaited(_openMenu(context)),
+          ),
+        ),
       );
     }
 
@@ -153,7 +201,9 @@ class LocalShellQuickButton extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   decoration: BoxDecoration(
                     color: hovered ? c.surface2 : Colors.transparent,
-                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(4)),
+                    borderRadius: const BorderRadius.horizontal(
+                      left: Radius.circular(4),
+                    ),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -164,7 +214,9 @@ class LocalShellQuickButton extends StatelessWidget {
                         Icon(
                           LucideIcons.terminal,
                           size: 13,
-                          color: hovered ? c.accentPrimaryHover : c.accentPrimary,
+                          color: hovered
+                              ? c.accentPrimaryHover
+                              : c.accentPrimary,
                         ),
                       const SizedBox(width: 5),
                       Text(
@@ -194,7 +246,9 @@ class LocalShellQuickButton extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 5),
                     decoration: BoxDecoration(
                       color: hovered ? c.surface2 : Colors.transparent,
-                      borderRadius: const BorderRadius.horizontal(right: Radius.circular(4)),
+                      borderRadius: const BorderRadius.horizontal(
+                        right: Radius.circular(4),
+                      ),
                     ),
                     child: Icon(
                       LucideIcons.chevronDown,
@@ -215,10 +269,7 @@ class LocalShellQuickButton extends StatelessWidget {
 /// Welcome view card showcasing all auto-sniffed local terminal environments
 /// with one-click launch and on-demand environment rescanning.
 class LocalShellEnvironmentsCard extends StatelessWidget {
-  const LocalShellEnvironmentsCard({
-    super.key,
-    required this.controller,
-  });
+  const LocalShellEnvironmentsCard({super.key, required this.controller});
 
   final WorkbenchController controller;
 
@@ -229,15 +280,32 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
     final shells = controller.localShells;
     final loading = controller.localShellsLoading;
     final osName = platformDisplayName(controller.hostPlatform);
+    final mobile = isMobilePlatform;
 
     return Container(
       key: const ValueKey('welcome-local-shells-card'),
       width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: c.surface1,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: c.border),
+        gradient: mobile
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [c.surface1, c.surfaceChrome],
+              )
+            : null,
+        color: mobile ? null : c.surface1,
+        borderRadius: BorderRadius.circular(mobile ? 14 : 6),
+        border: Border.all(color: mobile ? c.borderControl : c.border),
+        boxShadow: mobile
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.14),
+                  blurRadius: 14,
+                  offset: const Offset(0, 5),
+                ),
+              ]
+            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -250,9 +318,15 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
                 decoration: BoxDecoration(
                   color: c.accentSecondarySoft,
                   borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: c.accentSecondary.withValues(alpha: 0.45)),
+                  border: Border.all(
+                    color: c.accentSecondary.withValues(alpha: 0.45),
+                  ),
                 ),
-                child: Icon(LucideIcons.squareTerminal, size: 13, color: c.accentSecondary),
+                child: Icon(
+                  LucideIcons.squareTerminal,
+                  size: 13,
+                  color: c.accentSecondary,
+                ),
               ),
               const SizedBox(width: 8),
               Flexible(
@@ -270,7 +344,10 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
                     const SizedBox(width: 8),
                     Flexible(
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
                         decoration: BoxDecoration(
                           color: c.surface2,
                           borderRadius: BorderRadius.circular(999),
@@ -300,7 +377,9 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
                 label: loading ? s.t('local.scanning') : s.t('local.rescan'),
                 height: 27,
                 enabled: !loading,
-                onTap: () => unawaited(controller.refreshLocalShells(showNoticeOnComplete: true)),
+                onTap: () => unawaited(
+                  controller.refreshLocalShells(showNoticeOnComplete: true),
+                ),
               ),
             ],
           ),
@@ -350,7 +429,9 @@ class _LocalShellChipCard extends StatelessWidget {
     final c = context.orbit;
     final accent = localShellAccent(c, shell.kind);
     return Tooltip(
-      message: shell.description.isNotEmpty ? shell.description : shell.executable,
+      message: shell.description.isNotEmpty
+          ? shell.description
+          : shell.executable,
       waitDuration: const Duration(milliseconds: 420),
       child: OrbitPressable(
         key: ValueKey('welcome-local-shell-${shell.id}'),
@@ -365,7 +446,7 @@ class _LocalShellChipCard extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
             decoration: BoxDecoration(
               color: lit ? accent.withValues(alpha: 0.13) : c.surface2,
-              borderRadius: BorderRadius.circular(5),
+              borderRadius: BorderRadius.circular(isMobilePlatform ? 10 : 5),
               border: Border.all(
                 color: lit
                     ? accent.withValues(alpha: 0.55)
@@ -382,7 +463,10 @@ class _LocalShellChipCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 7),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4.5,
+                    vertical: 1,
+                  ),
                   decoration: BoxDecoration(
                     color: accent.withValues(alpha: 0.16),
                     borderRadius: BorderRadius.circular(3),
@@ -414,7 +498,10 @@ class _LocalShellChipCard extends StatelessWidget {
                 if (shell.isDefault) ...[
                   const SizedBox(width: 6),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 1),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4.5,
+                      vertical: 1,
+                    ),
                     decoration: BoxDecoration(
                       color: c.accentPrimarySoft,
                       borderRadius: BorderRadius.circular(3),
@@ -451,7 +538,8 @@ class SidebarLocalShellsSection extends StatefulWidget {
   final VoidCallback? onLaunched;
 
   @override
-  State<SidebarLocalShellsSection> createState() => _SidebarLocalShellsSectionState();
+  State<SidebarLocalShellsSection> createState() =>
+      _SidebarLocalShellsSectionState();
 }
 
 class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
@@ -486,12 +574,18 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
                   builder: (context, hovered, press) => Row(
                     children: [
                       Icon(
-                        _expanded ? LucideIcons.chevronDown : LucideIcons.chevronRight,
+                        _expanded
+                            ? LucideIcons.chevronDown
+                            : LucideIcons.chevronRight,
                         size: 12.5,
                         color: hovered ? c.textPrimary : c.textMuted,
                       ),
                       const SizedBox(width: 4),
-                      Icon(LucideIcons.squareTerminal, size: 12.5, color: c.accentSecondary),
+                      Icon(
+                        LucideIcons.squareTerminal,
+                        size: 12.5,
+                        color: c.accentSecondary,
+                      ),
                       const SizedBox(width: 5),
                       Flexible(
                         child: Text(
@@ -520,7 +614,9 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
                   tooltip: s.t('local.rescan'),
                   size: 12,
                   padding: 3,
-                  onTap: () => unawaited(ctrl.refreshLocalShells(showNoticeOnComplete: true)),
+                  onTap: () => unawaited(
+                    ctrl.refreshLocalShells(showNoticeOnComplete: true),
+                  ),
                 ),
             ],
           ),
@@ -528,14 +624,19 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
             const SizedBox(height: 6),
             LayoutBuilder(
               builder: (context, constraints) {
-                final chipTextMaxWidth = (constraints.maxWidth - 62).clamp(64.0, 260.0);
+                final chipTextMaxWidth = (constraints.maxWidth - 62).clamp(
+                  64.0,
+                  260.0,
+                );
                 return Wrap(
                   spacing: 5,
                   runSpacing: 5,
                   children: [
                     for (final shell in shells)
                       Tooltip(
-                        message: shell.description.isNotEmpty ? shell.description : shell.executable,
+                        message: shell.description.isNotEmpty
+                            ? shell.description
+                            : shell.executable,
                         waitDuration: const Duration(milliseconds: 450),
                         child: OrbitPressable(
                           key: ValueKey('sidebar-local-shell-${shell.id}'),
@@ -548,13 +649,23 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
                             final accent = localShellAccent(c, shell.kind);
                             final lit = hovered || press > 0.12;
                             return AnimatedContainer(
-                              duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                              duration: OrbitMotion.durationOf(
+                                context,
+                                OrbitMotion.fast,
+                              ),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 4,
+                              ),
                               decoration: BoxDecoration(
-                                color: lit ? accent.withValues(alpha: 0.16) : c.surface2,
+                                color: lit
+                                    ? accent.withValues(alpha: 0.16)
+                                    : c.surface2,
                                 borderRadius: BorderRadius.circular(4),
                                 border: Border.all(
-                                  color: lit ? accent.withValues(alpha: 0.55) : c.borderSubtle,
+                                  color: lit
+                                      ? accent.withValues(alpha: 0.55)
+                                      : c.borderSubtle,
                                 ),
                               ),
                               child: Row(
@@ -571,13 +682,17 @@ class _SidebarLocalShellsSectionState extends State<SidebarLocalShellsSection> {
                                   ),
                                   const SizedBox(width: 5),
                                   ConstrainedBox(
-                                    constraints: BoxConstraints(maxWidth: chipTextMaxWidth),
+                                    constraints: BoxConstraints(
+                                      maxWidth: chipTextMaxWidth,
+                                    ),
                                     child: Text(
                                       shell.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        color: lit ? c.textPrimary : c.textSecondary,
+                                        color: lit
+                                            ? c.textPrimary
+                                            : c.textSecondary,
                                         fontSize: 11,
                                       ),
                                     ),

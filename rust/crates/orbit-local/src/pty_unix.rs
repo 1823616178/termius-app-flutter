@@ -27,11 +27,16 @@ pub struct PtyReader {
 
 impl PtyReader {
     pub fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.master_read.read(buf) {
-            Ok(n) => Ok(n),
-            // On Linux/Android, reading from PTY master after slave closes returns EIO.
-            Err(err) if err.raw_os_error() == Some(libc::EIO) => Ok(0),
-            Err(err) => Err(err),
+        loop {
+            match self.master_read.read(buf) {
+                Ok(n) => return Ok(n),
+                // On Linux/Android, reading from PTY master after slave closes returns EIO.
+                Err(err) if err.raw_os_error() == Some(libc::EIO) => return Ok(0),
+                // A signal delivered to the host must not turn a healthy PTY
+                // into an artificial EOF.
+                Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(err) => return Err(err),
+            }
         }
     }
 

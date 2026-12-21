@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & App Bundle
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
@@ -40,6 +40,9 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -50,7 +53,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -58,28 +61,30 @@ jobs:
           workspaces: rust
 
       - name: Install Android SDK and NDK
-        shell: pwsh
         run: |
-          $sdkManager = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
-          & $sdkManager 'platforms;android-36' 'build-tools;36.0.0' "ndk;$env:ANDROID_NDK_VERSION"
-          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed with exit code $LASTEXITCODE" }
-          $ndk = Join-Path $env:ANDROID_HOME "ndk\$env:ANDROID_NDK_VERSION"
-          "ANDROID_NDK_HOME=$ndk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ANDROID_NDK_ROOT=$ndk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
 
-      - name: Build Rust FFI for Android arm64
+      - name: Build Rust FFI for Android arm64 and x86_64
         working-directory: app
-        shell: pwsh
-        run: ./scripts/build_android_rust.ps1 -Abis arm64-v8a -Profile release
+        run: bash scripts/build_android_rust.sh --abis arm64-v8a,x86_64 --profile release --clean-jni
 
       - name: Build Android APK
         working-directory: app
-        run: flutter build apk --release --target-platform android-arm64
+        run: flutter build apk --release --target-platform android-arm64,android-x64
 
-      - name: Upload APK
+      - name: Build Android App Bundle
+        working-directory: app
+        run: flutter build appbundle --release
+
+      - name: Upload Android packages
         uses: actions/upload-artifact@v4
         with:
-          name: graphite-orbit-android-arm64-apk
-          path: app/build/app/outputs/flutter-apk/app-release.apk
+          name: graphite-orbit-android-arm64-x86_64
+          path: |
+            app/build/app/outputs/flutter-apk/app-release.apk
+            app/build/app/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 7

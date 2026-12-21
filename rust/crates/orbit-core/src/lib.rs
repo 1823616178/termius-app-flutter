@@ -2,6 +2,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod known_hosts;
 pub mod models;
+pub mod terminal;
 pub mod validation;
 pub mod vault;
 

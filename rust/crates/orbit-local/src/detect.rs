@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use orbit_core::models::LocalShellProfile;
+use orbit_core::terminal::{terminal_adapter_catalog, TerminalAdapterProfile};
 
 /// Auto-sniffs available local terminal shell environments tailored to the
 /// current OS/device (Windows: PowerShell 7 / Windows PowerShell / CMD /
@@ -24,6 +25,46 @@ pub fn detect_local_shells() -> Vec<LocalShellProfile> {
     {
         detect_unix_shells("linux")
     }
+}
+
+/// Detects optional local terminal frontends without starting them.  The
+/// catalog is stable so Flutter can render a useful launch menu even when a
+/// frontend is not installed, while `available` prevents accidental launches.
+pub fn detect_terminal_adapters() -> Vec<TerminalAdapterProfile> {
+    terminal_adapter_catalog()
+        .into_iter()
+        .map(|mut adapter| {
+            adapter.available = command_available(&adapter.command);
+            adapter
+        })
+        .collect()
+}
+
+fn command_available(command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
+    let has_path = command.contains('/') || command.contains('\\');
+    if has_path {
+        return std::path::Path::new(command).is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(command);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        for suffix in [".exe", ".cmd", ".bat"] {
+            if dir.join(format!("{command}{suffix}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Decodes raw bytes from `wsl.exe --list --quiet` (UTF-16LE on Windows, or

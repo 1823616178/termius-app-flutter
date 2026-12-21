@@ -75,6 +75,38 @@ class _HostSidebarState extends State<HostSidebar> {
     unawaited(controller.openHostTab(host));
   }
 
+  Future<void> _openRemoteAdapterMenu(BuildContext context, HostModel host) async {
+    final adapters = widget.controller.terminalAdapters.where((a) => a.remote).toList();
+    if (adapters.isEmpty) return;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final position = box.localToGlobal(Offset(0, box.size.height + 4));
+    final choice = await showOrbitContextMenu<String>(
+      context: context,
+      position: position,
+      items: [
+        OrbitPopupMenuHeader('远程终端适配器'),
+        for (final adapter in adapters)
+          OrbitPopupMenuItem<String>(
+            value: adapter.id,
+            icon: adapter.kind == 'multiplexer'
+                ? LucideIcons.layers
+                : LucideIcons.sparkles,
+            label: adapter.name,
+            badge: adapter.badge,
+          ),
+      ],
+      minWidth: 220,
+      maxWidth: 280,
+    );
+    if (choice == null || !context.mounted) return;
+    final adapter = adapters.where((item) => item.id == choice).firstOrNull;
+    if (adapter != null) {
+      widget.onHostAction?.call();
+      unawaited(widget.controller.openRemoteTerminalAdapterTab(host, adapter));
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -245,6 +277,10 @@ class _HostSidebarState extends State<HostSidebar> {
                                   widget.onHostAction?.call();
                                   unawaited(controller.openHostTab(host));
                                 },
+                                onOpenAdapter: (ctx) {
+                                  _resetTapTracker();
+                                  unawaited(_openRemoteAdapterMenu(ctx, host));
+                                },
                                 onConnectSftp: () {
                                   _resetTapTracker();
                                   widget.onHostAction?.call();
@@ -339,6 +375,7 @@ class _HostRow extends StatelessWidget {
     required this.host,
     required this.onTapRow,
     required this.onOpenNewSsh,
+    required this.onOpenAdapter,
     required this.onConnectSftp,
     required this.onCopySshCommand,
     required this.copySshTooltip,
@@ -351,6 +388,7 @@ class _HostRow extends StatelessWidget {
   final HostModel host;
   final VoidCallback onTapRow;
   final VoidCallback onOpenNewSsh;
+  final ValueChanged<BuildContext> onOpenAdapter;
   final VoidCallback onConnectSftp;
   final VoidCallback onCopySshCommand;
   final String copySshTooltip;
@@ -490,6 +528,13 @@ class _HostRow extends StatelessWidget {
                       ? Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            OrbitIconAction(
+                              icon: LucideIcons.sparkles,
+                              tooltip: '打开远程终端适配器',
+                              size: 13.5,
+                              padding: 4,
+                              onTap: () => onOpenAdapter(context),
+                            ),
                             if (onlineStatus != null)
                               OrbitIconAction(
                                 icon: LucideIcons.plus,

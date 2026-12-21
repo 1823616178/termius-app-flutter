@@ -123,6 +123,7 @@ class TerminalPaneState {
     this.hostId,
     this.sessionKind = 'ssh',
     this.localProfile,
+    this.adapterProfile,
     required this.title,
     required this.address,
     required this.port,
@@ -136,13 +137,14 @@ class TerminalPaneState {
   final String? hostId;
   final String sessionKind; // 'ssh' | 'local'
   final LocalShellProfileModel? localProfile;
+  final TerminalAdapterProfileModel? adapterProfile;
   String title;
   final String address;
   final int port;
   final String username;
 
   bool get isLocal => sessionKind == 'local';
-  String get protocolBadge => isLocal ? (localProfile?.badge ?? 'LOCAL') : 'SSH';
+  String get protocolBadge => adapterProfile?.badge ?? (isLocal ? (localProfile?.badge ?? 'LOCAL') : 'SSH');
 
   String state = 'connecting';
   String statusMessage = '';
@@ -298,6 +300,7 @@ class WorkbenchController extends ChangeNotifier {
   List<HostGroupModel> groups = [];
   List<KnownHostModel> knownHosts = [];
   List<LocalShellProfileModel> localShells = [];
+  List<TerminalAdapterProfileModel> terminalAdapters = [];
   List<TunnelRuleModel> tunnels = [];
   final Map<String, TunnelStatusModel> _tunnelStatuses = {};
   late final Map<String, TunnelStatusModel> tunnelStatuses = UnmodifiableMapView(_tunnelStatuses);
@@ -681,6 +684,7 @@ class WorkbenchController extends ChangeNotifier {
       groups = boot.groups;
       knownHosts = boot.knownHosts;
       localShells = boot.localShells;
+      terminalAdapters = boot.terminalAdapters;
       tunnels = boot.tunnels;
       _tunnelStatuses
         ..clear()
@@ -1619,6 +1623,7 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> openHostTab(
     HostModel host, {
     String? passwordOverride,
+    TerminalAdapterProfileModel? adapter,
     bool splitInActiveTab = false,
     Axis splitAxis = Axis.horizontal,
   }) async {
@@ -1645,6 +1650,7 @@ class WorkbenchController extends ChangeNotifier {
       address: host.address,
       port: host.port,
       username: host.username,
+      adapterProfile: adapter,
       cols: _lastTerminalCols,
       rows: _lastTerminalRows,
     );
@@ -1675,6 +1681,7 @@ class WorkbenchController extends ChangeNotifier {
     required String address,
     int port = 22,
     String? password,
+    TerminalAdapterProfileModel? adapter,
   }) async {
     final pane = TerminalPaneState(
       paneId: _nextId('pane'),
@@ -1683,6 +1690,7 @@ class WorkbenchController extends ChangeNotifier {
       address: address,
       port: port,
       username: username,
+      adapterProfile: adapter,
       cols: _lastTerminalCols,
       rows: _lastTerminalRows,
     );
@@ -1731,6 +1739,20 @@ class WorkbenchController extends ChangeNotifier {
         localShellsLoading = false;
         notifyListeners();
       }
+    }
+  }
+
+  Future<void> refreshTerminalAdapters() async {
+    try {
+      final raw = await bridge.invoke('listTerminalAdapters', const {});
+      if (_disposed || raw is! List) return;
+      terminalAdapters = raw
+          .whereType<Map<String, dynamic>>()
+          .map(TerminalAdapterProfileModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {
+      // Optional integrations should not make the shell picker unavailable.
     }
   }
 
@@ -1796,9 +1818,50 @@ class WorkbenchController extends ChangeNotifier {
     await _connectLocalPane(pane, cwdOverride: cwd);
   }
 
+  Future<void> openTerminalAdapterTab(
+    TerminalAdapterProfileModel adapter, {
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+    String? cwd,
+    String? sessionName,
+  }) async {
+    if (!adapter.local) return;
+    final pane = TerminalPaneState(
+      paneId: _nextId('pane'),
+      sessionId: _nextId(adapter.kind == 'multiplexer' ? 'tmux' : 'agent'),
+      sessionKind: 'local',
+      adapterProfile: adapter,
+      title: adapter.name,
+      address: adapter.command,
+      port: 0,
+      username: adapter.badge,
+      cols: _lastTerminalCols,
+      rows: _lastTerminalRows,
+    );
+    final cur = activeTab;
+    if (splitInActiveTab && cur != null && cur.canAddPane) {
+      cur.splitAxis = splitAxis;
+      cur.panes.add(pane);
+      cur.focusedPaneId = pane.paneId;
+    } else {
+      final tab = WorkspaceTabState(
+        tabId: _nextId('tab'),
+        panes: [pane],
+        focusedPaneId: pane.paneId,
+      );
+      tabs.add(tab);
+      activeTabId = tab.tabId;
+    }
+    page = OrbitPage.workspace;
+    _syncVisibilities();
+    notifyListeners();
+    await _connectLocalPane(pane, cwdOverride: cwd, adapterSession: sessionName);
+  }
+
   Future<void> _connectLocalPane(
     TerminalPaneState pane, {
     String? cwdOverride,
+    String? adapterSession,
   }) async {
     final attemptSid = pane.sessionId;
     final initialSize = (pane.cols, pane.rows);
@@ -1814,6 +1877,9 @@ class WorkbenchController extends ChangeNotifier {
         'sessionId': attemptSid,
         if (profile != null && profile.id.isNotEmpty) 'profileId': profile.id,
         if (profile == null || profile.id.isEmpty) 'executable': pane.address,
+        if (pane.adapterProfile != null) 'adapterId': pane.adapterProfile!.id,
+        if (adapterSession != null && adapterSession.isNotEmpty)
+          'adapterSession': adapterSession,
         if (cwdOverride != null && cwdOverride.isNotEmpty) 'cwd': cwdOverride,
         'title': pane.title,
         'cols': initialSize.$1,
@@ -1863,6 +1929,8 @@ class WorkbenchController extends ChangeNotifier {
         if (pane.hostId == null) 'username': pane.username,
         'password': ?passwordOverride,
         'mode': 'shell',
+        if (pane.adapterProfile != null) 'terminalAdapter': pane.adapterProfile!.id,
+        if (pane.adapterProfile != null) 'adapterSession': pane.sessionId,
         'cols': initialSize.$1,
         'rows': initialSize.$2,
       });
@@ -1888,6 +1956,20 @@ class WorkbenchController extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  Future<void> openRemoteTerminalAdapterTab(
+    HostModel host,
+    TerminalAdapterProfileModel adapter, {
+    String? passwordOverride,
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+  }) => openHostTab(
+        host,
+        passwordOverride: passwordOverride,
+        adapter: adapter,
+        splitInActiveTab: splitInActiveTab,
+        splitAxis: splitAxis,
+      );
 
   Future<void> reconnectPane(
     TerminalPaneState pane, {

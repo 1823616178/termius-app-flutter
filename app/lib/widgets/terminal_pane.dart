@@ -909,7 +909,7 @@ class _MobileExtraKeysBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.orbit;
     return Container(
-      height: 38,
+      height: 49,
       decoration: BoxDecoration(
         color: c.surfaceChrome,
         border: Border(top: BorderSide(color: c.border)),
@@ -999,8 +999,8 @@ class _ExtraKeyChip extends StatelessWidget {
           return AnimatedContainer(
             duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
             curve: OrbitMotion.out,
-            constraints: const BoxConstraints(minWidth: 34),
-            padding: const EdgeInsets.symmetric(horizontal: 8),
+            constraints: const BoxConstraints(minWidth: 34, minHeight: 40),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
             decoration: BoxDecoration(
               color: active
                   ? c.accentPrimarySoft

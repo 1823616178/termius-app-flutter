@@ -623,6 +623,46 @@ class LocalShellProfileModel {
       };
 }
 
+class TerminalAdapterProfileModel {
+  const TerminalAdapterProfileModel({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.badge,
+    required this.command,
+    this.args = const [],
+    required this.description,
+    this.available = false,
+    this.local = true,
+    this.remote = true,
+  });
+
+  final String id;
+  final String name;
+  final String kind;
+  final String badge;
+  final String command;
+  final List<String> args;
+  final String description;
+  final bool available;
+  final bool local;
+  final bool remote;
+
+  factory TerminalAdapterProfileModel.fromJson(Map<String, dynamic> j) =>
+      TerminalAdapterProfileModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? 'Terminal adapter',
+        kind: j['kind'] as String? ?? 'agent',
+        badge: j['badge'] as String? ?? 'AGENT',
+        command: j['command'] as String? ?? '',
+        args: (j['args'] as List<dynamic>? ?? const []).map((e) => '$e').toList(),
+        description: j['description'] as String? ?? '',
+        available: j['available'] as bool? ?? false,
+        local: j['local'] as bool? ?? true,
+        remote: j['remote'] as bool? ?? true,
+      );
+}
+
 class BootstrapModel {
   const BootstrapModel({
     required this.platform,
@@ -635,6 +675,7 @@ class BootstrapModel {
     required this.agentAvailable,
     required this.legacyDbDetected,
     this.localShells = const [],
+    this.terminalAdapters = const [],
     this.tunnels = const [],
     this.tunnelStatuses = const [],
   });
@@ -649,6 +690,7 @@ class BootstrapModel {
   final bool agentAvailable;
   final bool legacyDbDetected;
   final List<LocalShellProfileModel> localShells;
+  final List<TerminalAdapterProfileModel> terminalAdapters;
   final List<TunnelRuleModel> tunnels;
   final List<TunnelStatusModel> tunnelStatuses;
 
@@ -673,6 +715,10 @@ class BootstrapModel {
       localShells: (j['localShells'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(LocalShellProfileModel.fromJson)
+          .toList(),
+      terminalAdapters: (j['terminalAdapters'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(TerminalAdapterProfileModel.fromJson)
           .toList(),
       tunnels: (j['tunnels'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()

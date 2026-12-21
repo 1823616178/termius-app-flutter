@@ -48,7 +48,7 @@ flutter build windows --release
 
 脚本先用 Cargo 编译 x64 Release 版 `orbit_ffi.dll`，再编译 Flutter Windows Release，并从本次构建生成独立的安装文件目录。WiX 将程序、Flutter 资源、插件、Rust DLL 和 Visual C++ 运行库打进一个 MSI。脚本会从 MSI 中解出 Rust DLL，确认 SHA-256 与 Cargo 产物一致，再把安装包放到 `app/build/installers`。
 
-版本默认取自 `app/pubspec.yaml` 的前三段，例如 `1.0.0+1` 打成 `Graphite-Orbit-1.0.0-x64.msi`（安装包产品名、开始菜单与桌面快捷方式及桌面窗口标题统一显示为 **剑来**）。发布更新时递增三段版本号，或显式传入 `-Version 1.0.1`。安装包支持覆盖安装同版本或升级较早版本，安装到 `Program Files\Graphite Orbit` 并兼容保留现有本地配置，自动创建桌面与开始菜单非通告快捷方式，且配置一致的 `AppUserModelID` 以支持固定到 Windows 任务栏。
+版本默认取自 `app/pubspec.yaml` 的前三段，例如 `1.0.0+1` 打成 `Graphite-Orbit-1.0.0-x64.msi`（安装包产品名、开始菜单与桌面快捷方式及桌面窗口标题统一显示为 **剑来**）。正式发布请使用 GitHub Actions 的 **Release Linux, Android & Windows** 工作流，它会自动递增版本、创建标签并统一发布三个平台的包。安装包支持覆盖安装同版本或升级较早版本，安装到 `Program Files\Graphite Orbit` 并兼容保留现有本地配置，自动创建桌面与开始菜单非通告快捷方式，且配置一致的 `AppUserModelID` 以支持固定到 Windows 任务栏。
 
 ## Linux 构建、运行与打包（amd64 DEB）
 
@@ -88,12 +88,15 @@ bash scripts/build_linux_deb.sh
 
 ## Android 构建与运行
 
-```powershell
-# 1. 交叉编译 Rust FFI 动态库（liborbit_ffi.so）到 android/app/src/main/jniLibs/arm64-v8a/
-cd G:\code\termius-app-flutter\app
-.\scripts\build_android_rust.ps1 -Abis arm64-v8a -Profile release
+```bash
+# Linux/macOS 主机交叉编译 Rust FFI 动态库到 arm64-v8a 和 x86_64
+cd /path/to/termius-app-flutter/app
+bash scripts/build_android_rust.sh --abis arm64-v8a,x86_64 --profile release
 
-# 2. 构建 Android APK 或直接部署到已连接的 arm64 设备
-flutter build apk --debug --target-platform android-arm64
+# 构建包含两个 ABI 的 Android APK 或 App Bundle
+flutter build apk --debug --target-platform android-arm64,android-x64
+flutter build appbundle --debug
 flutter run -d android
 ```
+
+Windows 主机仍可使用 `scripts/build_android_rust.ps1`。完整的版本规则、发版流程和 Android 签名 Secret 说明见 [`docs/release-versioning.md`](docs/release-versioning.md)。
