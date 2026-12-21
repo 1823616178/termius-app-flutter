@@ -95,6 +95,24 @@ pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
             ));
         }
     }
+    let pt = input.proxy_type.trim().to_ascii_lowercase();
+    if !pt.is_empty() && pt != "none" {
+        if pt != "socks5" && pt != "http" {
+            return Err(ValidationError::Invalid("代理类型仅支持 none / socks5 / http".into()));
+        }
+        validate_endpoint_host(&input.proxy_host, "代理地址")?;
+        if input.proxy_port == 0 {
+            return Err(ValidationError::Invalid("代理端口需为 1–65535 的整数".into()));
+        }
+    }
+    if let (Some(id), Some(jump)) = (
+        input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        input.jump_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if id == jump {
+            return Err(ValidationError::Invalid("主机不能将自身设为跳板机".into()));
+        }
+    }
     Ok(())
 }
 

@@ -8,6 +8,7 @@ import '../models/command_manual.dart';
 import '../state/workbench_controller.dart';
 import '../theme/flutter_material.dart';
 import '../theme/orbit_theme.dart';
+import 'command_palette.dart';
 import 'orbit_ui.dart';
 import 'ssh_connecting_3d.dart';
 
@@ -29,17 +30,25 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
   String _query = '';
   String? _selectedCategory;
   _ManualFocus? _focus;
+  bool _showSnippetsTab = false;
+  final TextEditingController _snippetSearchCtrl = TextEditingController();
+  String _snippetQuery = '';
 
   @override
   void initState() {
     super.initState();
     _searchCtrl.addListener(_onSearchChanged);
+    _snippetSearchCtrl.addListener(() {
+      final q = _snippetSearchCtrl.text.trim();
+      if (q != _snippetQuery) setState(() => _snippetQuery = q);
+    });
   }
 
   @override
   void dispose() {
     _searchCtrl.removeListener(_onSearchChanged);
     _searchCtrl.dispose();
+    _snippetSearchCtrl.dispose();
     super.dispose();
   }
 
@@ -130,57 +139,112 @@ class _CommandHandbookPageState extends State<CommandHandbookPage> {
                   horizontal: horizontalPad,
                   vertical: verticalPad,
                 ),
-                child: AnimatedSwitcher(
-                  duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
-                  reverseDuration:
-                      OrbitMotion.durationOf(context, OrbitMotion.fast),
-                  layoutBuilder: OrbitMotion.switcherLayoutOf(context),
-                  switchInCurve: OrbitMotion.out,
-                  switchOutCurve: OrbitMotion.inCurve,
-                  transitionBuilder: (child, animation) {
-                    if (reduced) return child;
-                    return FadeTransition(
-                      opacity: animation,
-                      child: SlideTransition(
-                        position: Tween<Offset>(
-                          begin: const Offset(0, 0.015),
-                          end: Offset.zero,
-                        ).animate(animation),
-                        child: child,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Mode switcher: Built-in Handbook vs Personal Snippets
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Row(
+                        children: [
+                          _HandbookModeTab(
+                            icon: LucideIcons.bookOpen,
+                            label: '网络命令手册',
+                            active: !_showSnippetsTab,
+                            onTap: () => setState(() => _showSnippetsTab = false),
+                          ),
+                          const SizedBox(width: 8),
+                          _HandbookModeTab(
+                            icon: LucideIcons.code2,
+                            label: '我的命令片段 (${controller.snippets.length})',
+                            active: _showSnippetsTab,
+                            onTap: () => setState(() => _showSnippetsTab = true),
+                          ),
+                          const Spacer(),
+                          if (_showSnippetsTab)
+                            ElevatedButton.icon(
+                              onPressed: () => unawaited(
+                                openSnippetEditorDialog(
+                                  context,
+                                  controller: controller,
+                                ),
+                              ),
+                              icon: const Icon(LucideIcons.plus, size: 14),
+                              label: const Text('新建片段'),
+                              style: ElevatedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                minimumSize: const Size(0, 30),
+                              ),
+                            ),
+                        ],
                       ),
-                    );
-                  },
-                  child: selected != null
-                      ? _ManualDetail(
-                          key: ValueKey('manual-detail-${selected.command}'),
-                          manual: selected,
-                          strings: strings,
-                          compact: compact,
-                          activeTerminalLabel:
-                              canSendToTerminal ? activePane.title : null,
-                          focusOptionIndex: focusOption,
-                          focusExampleIndex: focusExample,
-                          onBack: () => controller.selectManual(null),
-                          onCopy: _copyCode,
-                          onInsertToTerminal:
-                              canSendToTerminal ? _insertToTerminal : null,
-                        )
-                      : _ManualCatalog(
-                          key: const ValueKey('manual-catalog'),
-                          manualsFuture: _manuals,
-                          strings: strings,
-                          compact: compact,
-                          searchController: _searchCtrl,
-                          query: _query,
-                          selectedCategory: _selectedCategory,
-                          onSelectCategory: (cat) =>
-                              setState(() => _selectedCategory = cat),
-                          onResetFilters: _resetFilters,
-                          onOpenManual: _openManual,
-                          onOpenManualAtOption: _openManualAtOption,
-                          onOpenManualAtExample: _openManualAtExample,
-                          onCopySyntax: _copyCode,
-                        ),
+                    ),
+                    Expanded(
+                      child: _showSnippetsTab
+                          ? _SnippetsLibraryView(
+                              controller: controller,
+                              searchController: _snippetSearchCtrl,
+                              query: _snippetQuery,
+                              canSendToTerminal: canSendToTerminal,
+                              onCopy: _copyCode,
+                            )
+                          : AnimatedSwitcher(
+                              duration: OrbitMotion.durationOf(context, OrbitMotion.normal),
+                              reverseDuration:
+                                  OrbitMotion.durationOf(context, OrbitMotion.fast),
+                              layoutBuilder: OrbitMotion.switcherLayoutOf(context),
+                              switchInCurve: OrbitMotion.out,
+                              switchOutCurve: OrbitMotion.inCurve,
+                              transitionBuilder: (child, animation) {
+                                if (reduced) return child;
+                                return FadeTransition(
+                                  opacity: animation,
+                                  child: SlideTransition(
+                                    position: Tween<Offset>(
+                                      begin: const Offset(0, 0.015),
+                                      end: Offset.zero,
+                                    ).animate(animation),
+                                    child: child,
+                                  ),
+                                );
+                              },
+                              child: selected != null
+                                  ? _ManualDetail(
+                                      key: ValueKey('manual-detail-${selected.command}'),
+                                      manual: selected,
+                                      strings: strings,
+                                      compact: compact,
+                                      activeTerminalLabel:
+                                          canSendToTerminal ? activePane.title : null,
+                                      focusOptionIndex: focusOption,
+                                      focusExampleIndex: focusExample,
+                                      onBack: () => controller.selectManual(null),
+                                      onCopy: _copyCode,
+                                      onInsertToTerminal:
+                                          canSendToTerminal ? _insertToTerminal : null,
+                                    )
+                                  : _ManualCatalog(
+                                      key: const ValueKey('manual-catalog'),
+                                      manualsFuture: _manuals,
+                                      strings: strings,
+                                      compact: compact,
+                                      searchController: _searchCtrl,
+                                      query: _query,
+                                      selectedCategory: _selectedCategory,
+                                      onSelectCategory: (cat) =>
+                                          setState(() => _selectedCategory = cat),
+                                      onResetFilters: _resetFilters,
+                                      onOpenManual: _openManual,
+                                      onOpenManualAtOption: _openManualAtOption,
+                                      onOpenManualAtExample: _openManualAtExample,
+                                      onCopySyntax: _copyCode,
+                                    ),
+                            ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -2372,6 +2436,352 @@ class _HandbookStatusState extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _HandbookModeTab extends StatelessWidget {
+  const _HandbookModeTab({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? c.accentPrimarySoft : c.surface1,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: active ? c.accentPrimaryRing : c.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 13.5,
+              color: active ? c.accentPrimary : c.textMuted,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: active ? c.accentPrimaryHover : c.textSecondary,
+                fontSize: 12,
+                fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SnippetsLibraryView extends StatelessWidget {
+  const _SnippetsLibraryView({
+    required this.controller,
+    required this.searchController,
+    required this.query,
+    required this.canSendToTerminal,
+    required this.onCopy,
+  });
+
+  final WorkbenchController controller;
+  final TextEditingController searchController;
+  final String query;
+  final bool canSendToTerminal;
+  final Future<void> Function(String code) onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.orbit;
+    final filtered = controller.snippets.where((sn) {
+      if (query.isEmpty) return true;
+      final q = query.toLowerCase();
+      return sn.name.toLowerCase().contains(q) ||
+          sn.command.toLowerCase().contains(q) ||
+          sn.group.toLowerCase().contains(q) ||
+          sn.description.toLowerCase().contains(q);
+    }).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: OrbitFocusRing(
+            child: TextField(
+              controller: searchController,
+              style: TextStyle(color: c.textPrimary, fontSize: 12.5),
+              decoration: InputDecoration(
+                hintText: '搜索我的命令片段、分组或变量模板...',
+                prefixIcon: const Icon(LucideIcons.search, size: 14),
+                suffixIcon: query.isNotEmpty
+                    ? Center(
+                        widthFactor: 1.0,
+                        child: OrbitClearButton(onTap: searchController.clear),
+                      )
+                    : null,
+              ),
+            ),
+          ),
+        ),
+        Expanded(
+          child: filtered.isEmpty
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(LucideIcons.code2, size: 34, color: c.textMuted),
+                      const SizedBox(height: 10),
+                      Text(
+                        query.isEmpty ? '尚未创建个人命令片段' : '没有匹配的命令片段',
+                        style: TextStyle(
+                          color: c.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        query.isEmpty
+                            ? '保存常用部署与排障命令，支持 {{变量名:默认值}} 参数模板，也可通过 Ctrl+Shift+K 随时触发。'
+                            : '请尝试更换搜索关键词',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: c.textMuted, fontSize: 12),
+                      ),
+                      if (query.isEmpty) ...[
+                        const SizedBox(height: 14),
+                        ElevatedButton.icon(
+                          onPressed: () => unawaited(
+                            openSnippetEditorDialog(
+                              context,
+                              controller: controller,
+                            ),
+                          ),
+                          icon: const Icon(LucideIcons.plus, size: 14),
+                          label: const Text('创建首个命令片段'),
+                        ),
+                      ],
+                    ],
+                  ),
+                )
+              : ListView.separated(
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, idx) {
+                    final sn = filtered[idx];
+                    final vars = sn.variables;
+                    return Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: c.surface1,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: sn.favorite ? c.accentPrimaryRing : c.border,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              if (sn.favorite) ...[
+                                Icon(LucideIcons.star, size: 13, color: c.accentPrimary),
+                                const SizedBox(width: 6),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  sn.name,
+                                  style: TextStyle(
+                                    color: c.textPrimary,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              if (sn.group.isNotEmpty)
+                                Container(
+                                  margin: const EdgeInsets.only(right: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: c.accentPrimarySoft,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    sn.group,
+                                    style: TextStyle(
+                                      color: c.accentPrimary,
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ),
+                              if (sn.autoExecute)
+                                Container(
+                                  margin: const EdgeInsets.only(right: 6),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: c.accentSecondarySoft,
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    '自动回车',
+                                    style: TextStyle(
+                                      color: c.accentSecondary,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ),
+                              OrbitIconAction(
+                                icon: LucideIcons.copy,
+                                tooltip: '复制命令',
+                                onTap: () => unawaited(onCopy(sn.command)),
+                              ),
+                              OrbitIconAction(
+                                icon: LucideIcons.pencil,
+                                tooltip: '编辑片段',
+                                onTap: () => unawaited(
+                                  openSnippetEditorDialog(
+                                    context,
+                                    controller: controller,
+                                    initial: sn,
+                                  ),
+                                ),
+                              ),
+                              OrbitIconAction(
+                                icon: LucideIcons.trash2,
+                                tooltip: '删除片段',
+                                danger: true,
+                                onTap: () => unawaited(controller.deleteSnippet(sn.id)),
+                              ),
+                            ],
+                          ),
+                          if (sn.description.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              sn.description,
+                              style: TextStyle(color: c.textMuted, fontSize: 11.5),
+                            ),
+                          ],
+                          const SizedBox(height: 8),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: c.appBg,
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(color: c.borderSubtle),
+                            ),
+                            child: Text(
+                              sn.command,
+                              style: TextStyle(
+                                color: c.accentSecondary,
+                                fontSize: 12,
+                                fontFamily: 'JetBrains Mono',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              if (vars.isNotEmpty)
+                                Expanded(
+                                  child: Wrap(
+                                    spacing: 5,
+                                    runSpacing: 4,
+                                    children: [
+                                      for (final v in vars)
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 5,
+                                            vertical: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: c.surface2,
+                                            borderRadius: BorderRadius.circular(4),
+                                            border: Border.all(color: c.borderSubtle),
+                                          ),
+                                          child: Text(
+                                            '{{${v.name}}}',
+                                            style: TextStyle(
+                                              color: c.textSecondary,
+                                              fontSize: 10,
+                                              fontFamily: 'JetBrains Mono',
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                const Spacer(),
+                              ElevatedButton.icon(
+                                onPressed: canSendToTerminal
+                                    ? () async {
+                                        final rendered =
+                                            await promptSnippetVariablesDialog(
+                                          context,
+                                          sn,
+                                        );
+                                        if (rendered != null) {
+                                          await controller.executeSnippetRendered(
+                                            sn,
+                                            rendered,
+                                          );
+                                        }
+                                      }
+                                    : null,
+                                icon: Icon(
+                                  sn.autoExecute
+                                      ? LucideIcons.play
+                                      : LucideIcons.cornerDownLeft,
+                                  size: 13,
+                                ),
+                                label: Text(
+                                  sn.autoExecute ? '执行到终端' : '填入终端',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                style: ElevatedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  minimumSize: const Size(0, 28),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }

@@ -6,9 +6,11 @@ import '../theme/flutter_material.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
+import 'monitor_drawer.dart';
 import 'orbit_ui.dart';
 import 'sftp_drawer.dart';
 import 'terminal_pane.dart';
+import 'tmux_drawer.dart';
 import 'tunnel_drawer.dart';
 import 'welcome_view.dart';
 import 'workspace_drag.dart';
@@ -351,7 +353,16 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         final compactDrawer = constraints.maxWidth < 760;
         final showSftpDrawer = controller.sftpDrawerOpen;
         final showTunnelDrawer = !showSftpDrawer && controller.tunnelDrawerOpen;
-        final drawerOpen = showSftpDrawer || showTunnelDrawer;
+        final showTmuxDrawer =
+            !showSftpDrawer && !showTunnelDrawer && controller.tmuxDrawerOpen;
+        final showMonitorDrawer = !showSftpDrawer &&
+            !showTunnelDrawer &&
+            !showTmuxDrawer &&
+            controller.monitorDrawerOpen;
+        final drawerOpen = showSftpDrawer ||
+            showTunnelDrawer ||
+            showTmuxDrawer ||
+            showMonitorDrawer;
         if (compactDrawer || !drawerOpen) _resizingDrawer = false;
         final drawerDuration = OrbitMotion.durationOf(
           context,
@@ -360,7 +371,11 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
         final drawerLayout = OrbitMotion.switcherLayoutOf(context);
         final configuredWidth = showTunnelDrawer
             ? controller.tunnelDrawerWidth
-            : controller.sftpDrawerWidth;
+            : showTmuxDrawer
+                ? controller.tmuxDrawerWidth
+                : showMonitorDrawer
+                    ? controller.monitorDrawerWidth
+                    : controller.sftpDrawerWidth;
         final drawerTargetWidth = math.min(
           configuredWidth,
           constraints.maxWidth * 0.65,
@@ -374,11 +389,19 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
             !widget.resizePaused && controller.page == OrbitPage.workspace;
         final Widget drawerBody = showTunnelDrawer
             ? TunnelDrawer(controller: controller)
-            : SftpDrawer(controller: controller);
+            : showTmuxDrawer
+                ? TmuxDrawer(controller: controller)
+                : showMonitorDrawer
+                    ? MonitorDrawer(controller: controller)
+                    : SftpDrawer(controller: controller);
 
         void closeActiveDrawer() {
           if (showTunnelDrawer) {
             controller.toggleTunnelDrawer();
+          } else if (showTmuxDrawer) {
+            controller.toggleTmuxDrawer();
+          } else if (showMonitorDrawer) {
+            controller.toggleMonitorDrawer();
           } else if (showSftpDrawer) {
             controller.toggleSftpDrawer();
           }
@@ -448,6 +471,14 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                         controller.setTunnelDrawerWidth(
                           controller.tunnelDrawerWidth - dx,
                         );
+                      } else if (showTmuxDrawer) {
+                        controller.setTmuxDrawerWidth(
+                          controller.tmuxDrawerWidth - dx,
+                        );
+                      } else if (showMonitorDrawer) {
+                        controller.setMonitorDrawerWidth(
+                          controller.monitorDrawerWidth - dx,
+                        );
                       } else {
                         controller.setSftpDrawerWidth(
                           controller.sftpDrawerWidth - dx,
@@ -471,7 +502,13 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                     child: drawerOpen
                         ? GestureDetector(
                             key: ValueKey(
-                              showTunnelDrawer ? 'tunnel-scrim' : 'sftp-scrim',
+                              showTunnelDrawer
+                                  ? 'tunnel-scrim'
+                                  : showTmuxDrawer
+                                      ? 'tmux-scrim'
+                                      : showMonitorDrawer
+                                          ? 'monitor-scrim'
+                                          : 'sftp-scrim',
                             ),
                             onTap: closeActiveDrawer,
                             child: const ColoredBox(color: Colors.black54),
@@ -515,7 +552,11 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
                               key: ValueKey(
                                 showTunnelDrawer
                                     ? 'tunnel-drawer-compact'
-                                    : 'sftp-drawer-compact',
+                                    : showTmuxDrawer
+                                        ? 'tmux-drawer-compact'
+                                        : showMonitorDrawer
+                                            ? 'monitor-drawer-compact'
+                                            : 'sftp-drawer-compact',
                               ),
                               decoration: BoxDecoration(
                                 border: Border(

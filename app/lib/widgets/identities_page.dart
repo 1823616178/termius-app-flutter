@@ -1,8 +1,10 @@
 import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/clipboard_entry.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
@@ -31,6 +33,230 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
     _groupCtrl.dispose();
     _khSearchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _openImportKeyDialog() async {
+    final nameCtrl = TextEditingController();
+    final pemCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    final notesCtrl = TextEditingController();
+    String? err;
+    try {
+      await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.keyRound,
+              title: '导入 SSH 私钥',
+              subtitle: '支持 OpenSSH / PEM (Ed25519 / RSA / ECDSA)，将以系统密钥库加密存储',
+              maxWidth: 520,
+              onClose: () => Navigator.of(ctx).pop(false),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  OrbitDialogField(
+                    label: '密钥名称',
+                    controller: nameCtrl,
+                    hint: '例如：prod-ed25519',
+                    prefixIcon: LucideIcons.tag,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Text('私钥内容 (PEM / OpenSSH)', style: TextStyle(color: c.textSecondary, fontSize: 12)),
+                      const Spacer(),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final file = await openFile();
+                          if (file == null) return;
+                          final content = await file.readAsString();
+                          pemCtrl.text = content;
+                          if (nameCtrl.text.trim().isEmpty) {
+                            nameCtrl.text = file.name;
+                          }
+                          setDialogState(() => err = null);
+                        },
+                        icon: const Icon(LucideIcons.folderOpen, size: 13),
+                        label: const Text('从文件读取', style: TextStyle(fontSize: 11.5)),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: const Size(0, 28),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  OrbitFocusRing(
+                    child: TextField(
+                      controller: pemCtrl,
+                      maxLines: 6,
+                      style: TextStyle(
+                        color: c.textPrimary,
+                        fontSize: 11.5,
+                        fontFamily: 'JetBrains Mono',
+                      ),
+                      decoration: const InputDecoration(
+                        hintText: '-----BEGIN OPENSSH PRIVATE KEY-----\n...',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '私钥口令 Passphrase（如无口令可留空）',
+                    controller: passCtrl,
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '备注（可选）',
+                    controller: notesCtrl,
+                    prefixIcon: LucideIcons.fileText,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (nameCtrl.text.trim().isEmpty) {
+                      setDialogState(() => err = '请输入密钥名称');
+                      return;
+                    }
+                    if (pemCtrl.text.trim().isEmpty) {
+                      setDialogState(() => err = '请粘贴或选择私钥文件内容');
+                      return;
+                    }
+                    try {
+                      await widget.controller.saveSshKey(
+                        name: nameCtrl.text.trim(),
+                        privateKeyPem: pemCtrl.text.trim(),
+                        passphrase: passCtrl.text.isEmpty ? null : passCtrl.text,
+                        notes: notesCtrl.text.trim(),
+                      );
+                      if (ctx.mounted) Navigator.of(ctx).pop(true);
+                    } catch (e) {
+                      setDialogState(
+                        () => err = e.toString().replaceFirst('Exception: ', ''),
+                      );
+                    }
+                  },
+                  child: const Text('校验并加密保存'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+    } finally {
+      nameCtrl.dispose();
+      pemCtrl.dispose();
+      passCtrl.dispose();
+      notesCtrl.dispose();
+    }
+  }
+
+  Future<void> _openGenerateKeyDialog() async {
+    final nameCtrl = TextEditingController(text: 'orbit-ed25519');
+    final commentCtrl = TextEditingController(text: 'graphite-orbit');
+    final passCtrl = TextEditingController();
+    String? err;
+    try {
+      final created = await showDialog<SshKeyMetaModel?>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final c = ctx.orbit;
+            return OrbitDialogShell(
+              icon: LucideIcons.sparkles,
+              title: '生成 Ed25519 SSH 密钥对',
+              subtitle: '私钥自动加密存入本地安全凭据库，生成后可直接复制公钥部署至服务器',
+              maxWidth: 440,
+              onClose: () => Navigator.of(ctx).pop(null),
+              body: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  OrbitDialogField(
+                    label: '密钥名称',
+                    controller: nameCtrl,
+                    prefixIcon: LucideIcons.keyRound,
+                    autofocus: true,
+                    required: true,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '公钥注释 Comment',
+                    controller: commentCtrl,
+                    prefixIcon: LucideIcons.atSign,
+                  ),
+                  const SizedBox(height: 10),
+                  OrbitDialogField(
+                    label: '保护口令 Passphrase（可选）',
+                    controller: passCtrl,
+                    prefixIcon: LucideIcons.lock,
+                    obscure: true,
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(color: c.error, fontSize: 12)),
+                  ],
+                ],
+              ),
+              actions: [
+                OutlinedButton(
+                  onPressed: () => Navigator.of(ctx).pop(null),
+                  child: const Text('取消'),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    if (nameCtrl.text.trim().isEmpty) {
+                      setDialogState(() => err = '请输入密钥名称');
+                      return;
+                    }
+                    try {
+                      final key = await widget.controller.generateSshKey(
+                        name: nameCtrl.text.trim(),
+                        comment: commentCtrl.text.trim(),
+                        passphrase: passCtrl.text.isEmpty ? null : passCtrl.text,
+                      );
+                      if (ctx.mounted) Navigator.of(ctx).pop(key);
+                    } catch (e) {
+                      setDialogState(
+                        () => err = e.toString().replaceFirst('Exception: ', ''),
+                      );
+                    }
+                  },
+                  child: const Text('立即生成'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+      if (created != null && mounted) {
+        await widget.controller.copyText(
+          created.publicKey,
+          source: ClipboardEntrySource.app,
+          notice: '已生成密钥并复制公钥到剪贴板',
+        );
+      }
+    } finally {
+      nameCtrl.dispose();
+      commentCtrl.dispose();
+      passCtrl.dispose();
+    }
   }
 
   Future<void> _openEditGroupDialog(HostGroupModel group) async {
@@ -188,6 +414,149 @@ class _IdentitiesPageState extends State<IdentitiesPage> {
                       Expanded(child: vaultCard),
                     ],
                   ),
+                const SizedBox(height: 20),
+                // Private Keys Vault section
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: c.surface1,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: c.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 3,
+                            height: 15,
+                            decoration: BoxDecoration(
+                              color: c.accentSecondary,
+                              borderRadius: BorderRadius.circular(1.5),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'SSH 私钥库 (${ctrl.sshKeys.length})',
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _openGenerateKeyDialog,
+                            icon: const Icon(LucideIcons.sparkles, size: 13),
+                            label: const Text('生成 Ed25519'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              minimumSize: const Size(0, 30),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          ElevatedButton.icon(
+                            onPressed: _openImportKeyDialog,
+                            icon: const Icon(LucideIcons.plus, size: 13),
+                            label: const Text('导入私钥'),
+                            style: ElevatedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              minimumSize: const Size(0, 30),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (ctrl.sshKeys.isEmpty)
+                        Text(
+                          '尚未导入或生成私钥。添加后可在主机配置中选择「私钥库」认证，桌面与移动端均支持免密登录。',
+                          style: TextStyle(color: c.textMuted, fontSize: 12),
+                        )
+                      else
+                        Column(
+                          children: [
+                            for (final k in ctrl.sshKeys)
+                              Container(
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                                decoration: BoxDecoration(
+                                  color: c.surface2.withValues(alpha: 0.7),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(color: c.borderSubtle),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: c.accentSecondarySoft,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        k.shortAlgo,
+                                        style: TextStyle(
+                                          color: c.accentSecondary,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                          fontFamily: 'JetBrains Mono',
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Text(
+                                                k.name,
+                                                style: TextStyle(
+                                                  color: c.textPrimary,
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              if (k.hasPassphrase) ...[
+                                                const SizedBox(width: 6),
+                                                Icon(LucideIcons.lock, size: 11, color: c.accentPrimary),
+                                              ],
+                                            ],
+                                          ),
+                                          Text(
+                                            k.fingerprint,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: c.textMuted,
+                                              fontSize: 11,
+                                              fontFamily: 'JetBrains Mono',
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    OrbitIconAction(
+                                      icon: LucideIcons.copy,
+                                      tooltip: '复制 OpenSSH 公钥',
+                                      onTap: () => ctrl.copyText(
+                                        k.publicKey,
+                                        source: ClipboardEntrySource.app,
+                                        notice: '已复制公钥 (${k.name})',
+                                      ),
+                                    ),
+                                    OrbitIconAction(
+                                      icon: LucideIcons.trash2,
+                                      tooltip: '删除私钥',
+                                      danger: true,
+                                      onTap: () => ctrl.deleteSshKey(k.id),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 20),
                 // Groups section
                 Container(

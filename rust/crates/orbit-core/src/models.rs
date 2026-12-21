@@ -13,6 +13,7 @@ pub enum AuthKind {
     #[default]
     Password,
     Agent,
+    Key,
 }
 
 impl AuthKind {
@@ -20,15 +21,73 @@ impl AuthKind {
         match self {
             Self::Password => "password",
             Self::Agent => "agent",
+            Self::Key => "key",
         }
     }
 
     pub fn from_db(raw: &str) -> Self {
         match raw {
             "agent" => Self::Agent,
+            "key" => Self::Key,
             _ => Self::Password,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snippet {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub command: String,
+    pub description: String,
+    pub auto_execute: bool,
+    pub favorite: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub auto_execute: bool,
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyMeta {
+    pub id: String,
+    pub name: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub public_key: String,
+    pub has_passphrase: bool,
+    pub notes: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKeyInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub private_key_pem: Option<String>,
+    pub passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_passphrase: bool,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +99,20 @@ pub struct Host {
     pub port: u16,
     pub username: String,
     pub auth: AuthKind,
+    #[serde(default)]
+    pub private_key_id: Option<String>,
+    #[serde(default)]
+    pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub proxy_type: String,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default)]
+    pub proxy_port: u16,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub has_proxy_password: bool,
     pub keepalive: u32,
     #[serde(default)]
     pub group_id: Option<String>,
@@ -62,6 +135,24 @@ pub struct HostInput {
     pub username: String,
     #[serde(default)]
     pub auth: AuthKind,
+    #[serde(default)]
+    pub private_key_id: Option<String>,
+    #[serde(default)]
+    pub jump_host_id: Option<String>,
+    #[serde(default)]
+    pub proxy_type: String,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default)]
+    pub proxy_port: u16,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub proxy_password: Option<String>,
+    #[serde(default)]
+    pub save_proxy_password: bool,
+    #[serde(default)]
+    pub clear_proxy_password: bool,
     #[serde(default = "default_keepalive")]
     pub keepalive: u32,
     #[serde(default)]
@@ -483,6 +574,10 @@ pub struct BootstrapSnapshot {
     pub tunnels: Vec<TunnelRule>,
     #[serde(default)]
     pub tunnel_statuses: Vec<TunnelStatusEvent>,
+    #[serde(default)]
+    pub ssh_keys: Vec<SshKeyMeta>,
+    #[serde(default)]
+    pub snippets: Vec<Snippet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,6 +761,11 @@ pub enum CoreEvent {
         #[serde(rename = "sessionId")]
         session_id: String,
         text: String,
+    },
+    TerminalCwd {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        cwd: String,
     },
     SessionState(SessionStateEvent),
     HostTrust(HostTrustChallenge),

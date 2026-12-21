@@ -1,9 +1,14 @@
+pub mod recorder;
 mod search;
 pub mod stream;
 pub mod themes;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+pub use recorder::{RecordingFormat, RecordingStatus, SessionRecorder};
+pub type CwdChangeCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -394,6 +399,8 @@ struct InnerState {
 /// background sessions never stall or flood the screen upon restore.
 pub struct HeadlessTerminal {
     inner: Mutex<InnerState>,
+    recorder: Mutex<Option<SessionRecorder>>,
+    cwd_change: Mutex<Option<CwdChangeCallback>>,
     search_worker: Mutex<()>,
     generation: AtomicU64,
     visible: AtomicBool,
@@ -453,6 +460,8 @@ impl HeadlessTerminal {
                 search_matches: Vec::new(),
                 active_search: None,
             }),
+            recorder: Mutex::new(None),
+            cwd_change: Mutex::new(None),
             search_worker: Mutex::new(()),
             generation: AtomicU64::new(1),
             visible: AtomicBool::new(true),
@@ -470,6 +479,36 @@ impl HeadlessTerminal {
 
     pub fn is_alternate_screen(&self) -> bool {
         self.inner.lock().term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    pub fn set_cwd_callback(&self, cb: Option<CwdChangeCallback>) {
+        *self.cwd_change.lock() = cb;
+    }
+
+    pub fn start_recording(
+        &self,
+        path: PathBuf,
+        format: RecordingFormat,
+        title: &str,
+    ) -> Result<RecordingStatus, String> {
+        let (cols, rows) = {
+            let state = self.inner.lock();
+            (state.term.columns() as u16, state.term.screen_lines() as u16)
+        };
+        let rec = SessionRecorder::start(path, format, cols, rows, title)?;
+        let status = rec.status(true);
+        *self.recorder.lock() = Some(rec);
+        Ok(status)
+    }
+
+    pub fn stop_recording(&self) -> Option<RecordingStatus> {
+        let mut rec = self.recorder.lock().take()?;
+        rec.flush();
+        Some(rec.status(false))
+    }
+
+    pub fn recording_status(&self) -> Option<RecordingStatus> {
+        self.recorder.lock().as_ref().map(|r| r.status(true))
     }
 
     pub fn set_visible(&self, visible: bool) -> u64 {
@@ -504,11 +543,15 @@ impl HeadlessTerminal {
                 sync_deadline: None,
             };
         }
+        if let Some(rec) = self.recorder.lock().as_mut() {
+            rec.write_output(bytes);
+        }
         const SLICE_BYTES: usize = 16 * 1024;
         const BSU_ESCAPE: &[u8] = b"\x1b[?2026h";
 
         let mut any_dirty = false;
         let mut sync_deadline = None;
+        let mut changed_cwd: Option<String> = None;
 
         for (idx, chunk) in bytes.chunks(SLICE_BYTES).enumerate() {
             if idx > 0 && self.snapshot_waiting.load(Ordering::Acquire) {
@@ -518,6 +561,7 @@ impl HeadlessTerminal {
             let was_syncing = state.processor.sync_timeout().sync_timeout().is_some();
             let synced_before = state.processor.sync_bytes_count();
             let alternate = state.term.mode().contains(TermMode::ALT_SCREEN);
+            let prev_osc7 = state.osc7.cwd.clone();
 
             let InnerState {
                 ref mut term,
@@ -526,6 +570,11 @@ impl HeadlessTerminal {
                 ..
             } = *state;
             osc7.advance(chunk);
+            if osc7.cwd != prev_osc7 {
+                if let Some(next_cwd) = &osc7.cwd {
+                    changed_cwd = Some(next_cwd.clone());
+                }
+            }
             processor.advance(term, chunk);
 
             let deadline = processor.sync_timeout().sync_timeout();
@@ -546,6 +595,12 @@ impl HeadlessTerminal {
                 any_dirty = true;
             }
             sync_deadline = deadline;
+        }
+
+        if let Some(cwd) = changed_cwd {
+            if let Some(cb) = self.cwd_change.lock().clone() {
+                (cb)(cwd);
+            }
         }
 
         let generation = if any_dirty {

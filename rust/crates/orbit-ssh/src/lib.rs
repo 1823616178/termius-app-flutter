@@ -1,7 +1,9 @@
+pub mod proxy;
 pub mod tunnel;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,13 +29,18 @@ use parking_lot::Mutex;
 use russh::client::{self, AuthResult, ChannelOpenHandle, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
+use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelStream, SshId};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub use crate::proxy::{
+    connect_via_proxy, generate_ed25519_keypair, inspect_private_key_pem, GeneratedSshKey,
+    InspectedSshKey, ProxyConfig,
+};
 pub use crate::tunnel::{RemoteForwardRouter, RemoteForwardTarget, TunnelManager, TunnelSpec};
 
 #[derive(Debug, Error)]
@@ -352,6 +359,15 @@ impl SshKeepalivePolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+}
+
 #[derive(Debug)]
 enum ShellCmd {
     Input(Vec<u8>, Option<oneshot::Sender<()>>),
@@ -366,12 +382,15 @@ pub struct LiveSshSession {
     cmd_tx: Option<mpsc::Sender<ShellCmd>>,
     cancel: CancellationToken,
     disconnected_token: CancellationToken,
+    owns_transport: bool,
+    jump_sessions: Vec<Arc<LiveSshSession>>,
     remote_forwards: Arc<RemoteForwardRouter>,
     frame_interval_ns: Arc<AtomicU64>,
     host_keepalive_secs: AtomicU32,
     keepalive_tx: watch::Sender<SshKeepalivePolicy>,
     session_epoch: Instant,
     last_user_activity_ms: Arc<AtomicU64>,
+    last_server_rx_ms: Arc<AtomicU64>,
     activity_notify: Arc<Notify>,
 }
 
@@ -620,8 +639,229 @@ impl LiveSshSession {
         matches!(result, Ok(Ok(()))) || self.is_closed()
     }
 
+    /// Executes a non-interactive command over a multiplexed SSH `exec` channel on
+    /// this existing connection without disturbing the interactive PTY shell or
+    /// resetting the user's idle keepalive window.
+    pub async fn exec_command(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<ExecOutput, SshError> {
+        if self.is_closed() {
+            return Err(SshError::Channel("SSH 连接已断开".into()));
+        }
+        let max_bytes = max_bytes.clamp(1024, 4 * 1024 * 1024);
+        let budget = timeout.clamp(Duration::from_millis(500), Duration::from_secs(60));
+        let deadline = tokio::time::Instant::now() + budget;
+
+        let mut channel = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = self.disconnected_token.cancelled() => {
+                return Err(SshError::Channel("SSH 连接已断开".into()));
+            }
+            res = tokio::time::timeout_at(deadline, self.handle.channel_open_session()) => {
+                match res {
+                    Ok(Ok(ch)) => ch,
+                    Ok(Err(e)) => return Err(SshError::Channel(format!("无法打开 SSH exec 通道: {e}"))),
+                    Err(_) => return Err(SshError::Channel("打开 SSH exec 通道超时".into())),
+                }
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = self.disconnected_token.cancelled() => {
+                return Err(SshError::Channel("SSH 连接已断开".into()));
+            }
+            res = tokio::time::timeout_at(deadline, channel.exec(true, command.as_bytes())) => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(SshError::Channel(format!("执行远程命令失败: {e}"))),
+                    Err(_) => return Err(SshError::Channel("发送远程命令超时".into())),
+                }
+            }
+        }
+
+        let mut stdout_bytes: Vec<u8> = Vec::new();
+        let mut stderr_bytes: Vec<u8> = Vec::new();
+        let mut exit_code: Option<i32> = None;
+        let mut truncated = false;
+
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    let _ = channel.close().await;
+                    return Err(SshError::Cancelled);
+                }
+                _ = self.disconnected_token.cancelled() => {
+                    return Err(SshError::Channel("SSH 连接已断开".into()));
+                }
+                res = tokio::time::timeout_at(deadline, channel.wait()) => {
+                    match res {
+                        Ok(m) => m,
+                        Err(_) => {
+                            let _ = channel.close().await;
+                            return Err(SshError::Channel("远程命令执行超时".into()));
+                        }
+                    }
+                }
+            };
+
+            match msg {
+                Some(ChannelMsg::Data { data }) => {
+                    self.last_server_rx_ms
+                        .store(elapsed_ms_since(self.session_epoch), Ordering::Release);
+                    let remaining = max_bytes.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
+                    if remaining == 0 {
+                        truncated = true;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    let take = data.len().min(remaining);
+                    stdout_bytes.extend_from_slice(&data[..take]);
+                    if take < data.len() {
+                        truncated = true;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    self.last_server_rx_ms
+                        .store(elapsed_ms_since(self.session_epoch), Ordering::Release);
+                    let remaining = max_bytes.saturating_sub(stdout_bytes.len() + stderr_bytes.len());
+                    if remaining == 0 {
+                        truncated = true;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    let take = data.len().min(remaining);
+                    stderr_bytes.extend_from_slice(&data[..take]);
+                    if take < data.len() {
+                        truncated = true;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    exit_code = Some(exit_status as i32);
+                }
+                Some(ChannelMsg::Eof) => {}
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            }
+        }
+
+        Ok(ExecOutput {
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            exit_code,
+            truncated,
+        })
+    }
+
+    /// Opens a brand-new interactive PTY shell channel multiplexed over this
+    /// existing SSH transport (zero TCP reconnect, zero re-authentication).
+    /// Closing the returned session closes only its PTY channel and leaves
+    /// the parent SSH transport untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_multiplexed_shell(
+        &self,
+        session_id: String,
+        title: Option<String>,
+        startup_command: Option<String>,
+        cols: u16,
+        rows: u16,
+        appearance: orbit_vt::themes::TerminalAppearance,
+        frame_rate: u16,
+        events: EventSink,
+        connect_cancel: Option<CancellationToken>,
+    ) -> Result<Arc<LiveSshSession>, SshError> {
+        if self.is_closed() {
+            return Err(SshError::Channel("父 SSH 连接已断开，无法复用通道".into()));
+        }
+        self.record_user_activity();
+
+        let child_cancel = self.disconnected_token.child_token();
+        let ext_cancel = connect_cancel.unwrap_or_default();
+        if ext_cancel.is_cancelled() || child_cancel.is_cancelled() {
+            return Err(SshError::Cancelled);
+        }
+
+        let channel = tokio::select! {
+            biased;
+            _ = child_cancel.cancelled() => return Err(SshError::Cancelled),
+            _ = ext_cancel.cancelled() => return Err(SshError::Cancelled),
+            res = tokio::time::timeout(
+                SFTP_OPEN_BUDGET,
+                open_pty_shell_channel(&self.handle, cols, rows),
+            ) => match res {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(SshError::Channel("打开复用终端通道超时（15 秒）".into())),
+            }
+        };
+
+        let child_title = title.unwrap_or_else(|| self.info.title.clone());
+        let info = SessionInfo {
+            id: session_id.clone(),
+            host_id: self.info.host_id.clone(),
+            title: child_title.clone(),
+            address: self.info.address.clone(),
+            port: self.info.port,
+            username: self.info.username.clone(),
+            mode: "shell".into(),
+        };
+
+        let frame_interval_ns = Arc::new(AtomicU64::new(frame_interval_ns(frame_rate)));
+        let (vt, cmd_tx) = start_pty_io_tasks(
+            channel,
+            &session_id,
+            &child_title,
+            &info.username,
+            &info.address,
+            info.port,
+            cols,
+            rows,
+            appearance,
+            startup_command,
+            Arc::clone(&frame_interval_ns),
+            child_cancel.clone(),
+            self.session_epoch,
+            Arc::clone(&self.last_server_rx_ms),
+            Arc::clone(&events),
+            true,
+        )
+        .await?;
+
+        Ok(Arc::new(LiveSshSession {
+            info,
+            vt: Some(vt),
+            handle: Arc::clone(&self.handle),
+            cmd_tx: Some(cmd_tx),
+            cancel: child_cancel,
+            disconnected_token: self.disconnected_token.clone(),
+            owns_transport: false,
+            jump_sessions: Vec::new(),
+            remote_forwards: Arc::clone(&self.remote_forwards),
+            frame_interval_ns,
+            host_keepalive_secs: AtomicU32::new(self.host_keepalive_secs.load(Ordering::Relaxed)),
+            keepalive_tx: self.keepalive_tx.clone(),
+            session_epoch: self.session_epoch,
+            last_user_activity_ms: Arc::clone(&self.last_user_activity_ms),
+            last_server_rx_ms: Arc::clone(&self.last_server_rx_ms),
+            activity_notify: Arc::clone(&self.activity_notify),
+        }))
+    }
+
     pub async fn close(&self) {
         self.cancel.cancel();
+        if !self.owns_transport {
+            return;
+        }
         self.disconnected_token.cancel();
         self.remote_forwards.clear();
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -631,6 +871,9 @@ impl LiveSshSession {
                 .await;
         })
         .await;
+        for jump in &self.jump_sessions {
+            Box::pin(jump.close()).await;
+        }
     }
 }
 
@@ -857,6 +1100,8 @@ pub struct ProbeSshParams {
     pub username: String,
     pub auth: AuthKind,
     pub password: Option<String>,
+    pub private_key_id: Option<String>,
+    pub proxy: Option<ProxyConfig>,
     pub trust_fingerprint: Option<String>,
     pub cancel: CancellationToken,
 }
@@ -910,7 +1155,17 @@ pub async fn probe_ssh_node(
         disconnected_token: probe_disconnected.clone(),
     };
 
-    let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
+    let connect_fut = async {
+        let cfg = Arc::new(config);
+        if let Some(proxy_cfg) = &params.proxy {
+            let tcp = connect_via_proxy(proxy_cfg, &address, port)
+                .await
+                .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?;
+            client::connect_stream(cfg, tcp, handler).await
+        } else {
+            client::connect(cfg, (address.as_str(), port), handler).await
+        }
+    };
     let mut handle = tokio::select! {
         biased;
         _ = params.cancel.cancelled() => return Err(SshError::Cancelled),
@@ -998,6 +1253,33 @@ pub async fn probe_ssh_node(
         });
     }
 
+    let resolved_key = if params.auth == AuthKind::Key {
+        match params.private_key_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(kid) => db.get_ssh_key_secret(kid).ok().flatten(),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    if params.auth == AuthKind::Key && resolved_key.is_none() {
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle.disconnect(russh::Disconnect::ByApplication, "probe-done", "en"),
+        )
+        .await;
+        return Ok(NodeProbeOutcome {
+            tcp_reachable: true,
+            node_ok: false,
+            node_latency_ms: latency_ms,
+            node_message: "节点 SSH 握手成功，但未选择或无法读取关联私钥".into(),
+            host_key_status: "trusted".into(),
+            trust_challenge: None,
+            session: None,
+        });
+    }
+
     let auth_res = tokio::select! {
         biased;
         _ = params.cancel.cancelled() => {
@@ -1015,6 +1297,7 @@ pub async fn probe_ssh_node(
                 &username,
                 params.auth,
                 params.password.as_deref(),
+                resolved_key.as_ref().map(|(k, p)| (k.as_str(), p.as_deref())),
                 &diagnostics,
             ),
         ) => res,
@@ -1044,12 +1327,15 @@ pub async fn probe_ssh_node(
                 cmd_tx: None,
                 cancel: params.cancel,
                 disconnected_token: probe_disconnected,
+                owns_transport: true,
+                jump_sessions: Vec::new(),
                 remote_forwards: probe_remote_forwards,
                 frame_interval_ns: Arc::new(AtomicU64::new(frame_interval_ns(60))),
                 host_keepalive_secs: AtomicU32::new(0),
                 keepalive_tx,
                 session_epoch: Instant::now(),
                 last_user_activity_ms: Arc::new(AtomicU64::new(0)),
+                last_server_rx_ms: Arc::new(AtomicU64::new(0)),
                 activity_notify: Arc::new(Notify::new()),
             });
             Ok(NodeProbeOutcome {
@@ -1127,6 +1413,9 @@ pub struct ConnectParams {
     /// quoted before it is sent to the remote shell.
     pub terminal_adapter: Option<String>,
     pub terminal_session: Option<String>,
+    /// Optional raw startup command sent right after PTY shell opens.
+    /// Takes precedence over `terminal_adapter` when present.
+    pub startup_command: Option<String>,
     pub cols: u16,
     pub rows: u16,
     pub appearance: orbit_vt::themes::TerminalAppearance,
@@ -1135,6 +1424,8 @@ pub struct ConnectParams {
     pub cancel: Option<CancellationToken>,
 }
 
+const MAX_JUMP_HOPS: usize = 5;
+
 pub async fn connect_ssh_session(
     params: ConnectParams,
     db: Arc<OrbitDb>,
@@ -1142,6 +1433,18 @@ pub async fn connect_ssh_session(
     events: EventSink,
     diagnostics: Arc<DiagnosticLog>,
 ) -> Result<Arc<LiveSshSession>, SshError> {
+    connect_ssh_session_with_hops(params, db, trust_broker, events, diagnostics, Vec::new()).await
+}
+
+fn connect_ssh_session_with_hops(
+    params: ConnectParams,
+    db: Arc<OrbitDb>,
+    trust_broker: Arc<TrustBroker>,
+    events: EventSink,
+    diagnostics: Arc<DiagnosticLog>,
+    mut visited_hops: Vec<String>,
+) -> Pin<Box<dyn std::future::Future<Output = Result<Arc<LiveSshSession>, SshError>> + Send>> {
+    Box::pin(async move {
     let cancel = params.cancel.unwrap_or_default();
     if cancel.is_cancelled() {
         return Err(SshError::Cancelled);
@@ -1155,14 +1458,145 @@ pub async fn connect_ssh_session(
     let host_keepalive_secs = params.host.keepalive.min(MAX_KEEPALIVE_SECS);
     let initial_keepalive = params.keepalive;
 
-    emit_state(
-        &events,
-        &session_id,
-        SessionState::Connecting,
-        Some(format!("正在连接 {address}:{port}...")),
-        None,
-        None,
-    );
+    if !params.host.id.is_empty() {
+        if visited_hops.iter().any(|h| h == &params.host.id) {
+            return Err(SshError::Connect(
+                "检测到循环跳板机配置（ProxyJump 环路），请检查主机跳板机设置".into(),
+            ));
+        }
+        visited_hops.push(params.host.id.clone());
+    }
+    if visited_hops.len() > MAX_JUMP_HOPS + 1 {
+        return Err(SshError::Connect(format!(
+            "跳板机层数超过最大限制（最多 {MAX_JUMP_HOPS} 跳）"
+        )));
+    }
+
+    let mut jump_sessions: Vec<Arc<LiveSshSession>> = Vec::new();
+    let jump_stream = if let Some(jump_id) = params
+        .host
+        .jump_host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let jump_host = db
+            .get_host(jump_id)
+            .map_err(|_| SshError::Connect(format!("找不到指定的跳板机 ({jump_id})")))?;
+        emit_state(
+            &events,
+            &session_id,
+            SessionState::Connecting,
+            Some(format!(
+                "正在连接跳板机 {} ({}:{})...",
+                jump_host.name, jump_host.address, jump_host.port
+            )),
+            None,
+            None,
+        );
+        let jump_password = db.get_host_password(&jump_host.id).ok().flatten();
+        let jump_sid = format!("jump-{}-{}", session_id, Uuid::new_v4());
+        let jump_sess = connect_ssh_session_with_hops(
+            ConnectParams {
+                session_id: Some(jump_sid),
+                host: jump_host.clone(),
+                password: jump_password,
+                mode: "tunnel".into(),
+                terminal_adapter: None,
+                terminal_session: None,
+                startup_command: None,
+                cols: 80,
+                rows: 24,
+                appearance: params.appearance.clone(),
+                frame_rate: params.frame_rate,
+                keepalive: initial_keepalive,
+                cancel: Some(cancel.child_token()),
+            },
+            Arc::clone(&db),
+            Arc::clone(&trust_broker),
+            Arc::clone(&events),
+            Arc::clone(&diagnostics),
+            visited_hops,
+        )
+        .await
+        .map_err(|e| SshError::Connect(format!("跳板机 {} 连接失败: {e}", jump_host.name)))?;
+
+        emit_state(
+            &events,
+            &session_id,
+            SessionState::Connecting,
+            Some(format!(
+                "正在经由跳板机 {} 转发至 {address}:{port}...",
+                jump_host.name
+            )),
+            None,
+            None,
+        );
+        let stream = match jump_sess
+            .open_direct_tcpip(&address, port, "127.0.0.1", 0)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                jump_sess.close().await;
+                return Err(e);
+            }
+        };
+        jump_sessions.push(jump_sess);
+        Some(stream)
+    } else {
+        None
+    };
+
+    let proxy_cfg = if jump_stream.is_none() {
+        let pt = params.host.proxy_type.trim().to_ascii_lowercase();
+        if (pt == "socks5" || pt == "http")
+            && !params.host.proxy_host.trim().is_empty()
+            && params.host.proxy_port > 0
+        {
+            let proxy_pw = if !params.host.id.is_empty() && params.host.has_proxy_password {
+                db.get_host_proxy_password(&params.host.id).ok().flatten()
+            } else {
+                None
+            };
+            Some(ProxyConfig {
+                kind: pt,
+                host: params.host.proxy_host.clone(),
+                port: params.host.proxy_port,
+                username: if params.host.proxy_username.trim().is_empty() {
+                    None
+                } else {
+                    Some(params.host.proxy_username.clone())
+                },
+                password: proxy_pw,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if jump_stream.is_none() {
+        let connect_msg = if let Some(p) = &proxy_cfg {
+            format!(
+                "正在通过 {} 代理 {}:{} 连接 {address}:{port}...",
+                p.kind.to_uppercase(),
+                p.host,
+                p.port
+            )
+        } else {
+            format!("正在连接 {address}:{port}...")
+        };
+        emit_state(
+            &events,
+            &session_id,
+            SessionState::Connecting,
+            Some(connect_msg),
+            None,
+            None,
+        );
+    }
 
     // Keepalive heartbeats are driven by `spawn_ssh_keepalive_task` so users can
     // change interval, max retry count, idle expiry, and anti-idle NUL live.
@@ -1194,11 +1628,24 @@ pub async fn connect_ssh_session(
         disconnected_token: disconnected_token.clone(),
     };
 
-    let connect_fut = client::connect(Arc::new(config), (address.as_str(), port), handler);
+    let cfg_arc = Arc::new(config);
+    let connect_fut = async {
+        if let Some(stream) = jump_stream {
+            client::connect_stream(cfg_arc, stream, handler).await
+        } else if let Some(p) = &proxy_cfg {
+            let tcp = connect_via_proxy(p, &address, port)
+                .await
+                .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?;
+            client::connect_stream(cfg_arc, tcp, handler).await
+        } else {
+            client::connect(cfg_arc, (address.as_str(), port), handler).await
+        }
+    };
     let mut handle = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             trust_broker.cancel(&session_id);
+            for j in &jump_sessions { j.close().await; }
             return Err(SshError::Cancelled);
         }
         res = with_handshake_deadline(connect_fut, deadlines) => {
@@ -1206,6 +1653,7 @@ pub async fn connect_ssh_session(
                 Ok(Ok(h)) => h,
                 Ok(Err(e)) => {
                     trust_broker.cancel(&session_id);
+                    for j in &jump_sessions { j.close().await; }
                     if cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
                     }
@@ -1222,6 +1670,7 @@ pub async fn connect_ssh_session(
                 }
                 Err(_) => {
                     trust_broker.cancel(&session_id);
+                    for j in &jump_sessions { j.close().await; }
                     if cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
                     }
@@ -1243,6 +1692,20 @@ pub async fn connect_ssh_session(
         None,
     );
 
+    let resolved_key = if params.host.auth == AuthKind::Key {
+        match params
+            .host
+            .private_key_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(kid) => db.get_ssh_key_secret(kid).ok().flatten(),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let auth_ok = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -1251,6 +1714,7 @@ pub async fn connect_ssh_session(
                 handle.disconnect(russh::Disconnect::ByApplication, "cancelled", "en"),
             )
             .await;
+            for j in &jump_sessions { j.close().await; }
             return Err(SshError::Cancelled);
         }
         res = tokio::time::timeout(
@@ -1260,6 +1724,7 @@ pub async fn connect_ssh_session(
                 &username,
                 params.host.auth,
                 params.password.as_deref(),
+                resolved_key.as_ref().map(|(k, p)| (k.as_str(), p.as_deref())),
                 &diagnostics,
             ),
         ) => {
@@ -1271,6 +1736,7 @@ pub async fn connect_ssh_session(
                         handle.disconnect(russh::Disconnect::ByApplication, "auth-timeout", "en"),
                     )
                     .await;
+                    for j in &jump_sessions { j.close().await; }
                     let detail = "身份认证超时（20 秒），请检查服务器响应或认证方式。".to_string();
                     let msg = format!("SSH {detail}");
                     emit_state(&events, &session_id, SessionState::Error, Some(msg), None, None);
@@ -1281,6 +1747,7 @@ pub async fn connect_ssh_session(
     };
 
     if let Err(err) = auth_ok {
+        for j in &jump_sessions { j.close().await; }
         if cancel.is_cancelled() {
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
@@ -1365,17 +1832,22 @@ pub async fn connect_ssh_session(
             cmd_tx: None,
             cancel,
             disconnected_token,
+            owns_transport: true,
+            jump_sessions,
             remote_forwards,
             frame_interval_ns,
             host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
             keepalive_tx,
             session_epoch,
             last_user_activity_ms,
+            last_server_rx_ms,
             activity_notify,
         }));
     }
 
-    if params.terminal_adapter.is_some() && params.mode != "shell" {
+    if (params.terminal_adapter.is_some() || params.startup_command.is_some())
+        && params.mode != "shell"
+    {
         let _ = handle
             .disconnect(russh::Disconnect::ByApplication, "invalid-terminal-adapter-mode", "en")
             .await;
@@ -1383,49 +1855,35 @@ pub async fn connect_ssh_session(
             "终端适配器只能用于交互式 shell 会话".into(),
         ));
     }
-    let startup_command = match params.terminal_adapter.as_deref() {
-        Some(adapter_id) if !adapter_id.trim().is_empty() => Some(
-            remote_adapter_command(
-                adapter_id,
-                &session_id,
-                params.terminal_session.as_deref(),
-            )
-            .ok_or_else(|| SshError::Channel(format!(
-                "未知或不支持远程启动的终端适配器: {adapter_id}"
-            )))?,
-        ),
-        _ => None,
+    let startup_command = if let Some(raw) = params
+        .startup_command
+        .as_deref()
+        .map(str::trim_end)
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw.to_string())
+    } else {
+        match params.terminal_adapter.as_deref() {
+            Some(adapter_id) if !adapter_id.trim().is_empty() => Some(
+                remote_adapter_command(
+                    adapter_id,
+                    &session_id,
+                    params.terminal_session.as_deref(),
+                )
+                .ok_or_else(|| {
+                    SshError::Channel(format!(
+                        "未知或不支持远程启动的终端适配器: {adapter_id}"
+                    ))
+                })?,
+            ),
+            _ => None,
+        }
     };
 
     let channel_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(SshError::Cancelled),
-        res = async {
-            let channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|e| SshError::Channel(format!("打开终端会话通道失败: {e}")))?;
-            let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
-            let _ = channel.set_env(false, "TERM_PROGRAM", "GraphiteOrbit").await;
-            let _ = channel.set_env(false, "CLICOLOR", "1").await;
-            channel
-                .request_pty(
-                    true,
-                    "xterm-256color",
-                    u32::from(params.cols.max(2)),
-                    u32::from(params.rows.max(1)),
-                    0,
-                    0,
-                    &[],
-                )
-                .await
-                .map_err(|e| SshError::Channel(format!("请求 PTY 失败: {e}")))?;
-            channel
-                .request_shell(true)
-                .await
-                .map_err(|e| SshError::Channel(format!("启动交互式 Shell 失败: {e}")))?;
-            Ok::<_, SshError>(channel)
-        } => res,
+        res = open_pty_shell_channel(&handle, params.cols, params.rows) => res,
     };
     let channel = match channel_res {
         Ok(ch) => ch,
@@ -1437,23 +1895,134 @@ pub async fn connect_ssh_session(
         }
     };
 
+    let (vt, cmd_tx) = match start_pty_io_tasks(
+        channel,
+        &session_id,
+        &params.host.name,
+        &username,
+        &address,
+        port,
+        params.cols,
+        params.rows,
+        params.appearance,
+        startup_command,
+        Arc::clone(&frame_interval_ns),
+        cancel.clone(),
+        session_epoch,
+        Arc::clone(&last_server_rx_ms),
+        Arc::clone(&events),
+        false,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "adapter-start-failed", "en")
+                .await;
+            return Err(err);
+        }
+    };
+
+    let shared_handle = Arc::new(handle);
+    spawn_ssh_keepalive_task(
+        session_id.clone(),
+        Arc::clone(&shared_handle),
+        Some(Arc::clone(&vt)),
+        Some(cmd_tx.clone()),
+        keepalive_rx,
+        cancel.clone(),
+        session_epoch,
+        Arc::clone(&last_user_activity_ms),
+        Arc::clone(&last_server_rx_ms),
+        Arc::clone(&activity_notify),
+        Arc::clone(&events),
+        Arc::clone(&diagnostics),
+    );
+
+    Ok(Arc::new(LiveSshSession {
+        info,
+        vt: Some(vt),
+        handle: shared_handle,
+        cmd_tx: Some(cmd_tx),
+        cancel,
+        disconnected_token,
+        owns_transport: true,
+        jump_sessions,
+        remote_forwards,
+        frame_interval_ns,
+        host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
+        keepalive_tx,
+        session_epoch,
+        last_user_activity_ms,
+        last_server_rx_ms,
+        activity_notify,
+    }))
+    })
+}
+
+async fn open_pty_shell_channel(
+    handle: &client::Handle<OrbitSshHandler>,
+    cols: u16,
+    rows: u16,
+) -> Result<Channel<client::Msg>, SshError> {
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| SshError::Channel(format!("打开终端会话通道失败: {e}")))?;
+    let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
+    let _ = channel.set_env(false, "TERM_PROGRAM", "GraphiteOrbit").await;
+    let _ = channel.set_env(false, "CLICOLOR", "1").await;
+    channel
+        .request_pty(
+            true,
+            "xterm-256color",
+            u32::from(cols.max(2)),
+            u32::from(rows.max(1)),
+            0,
+            0,
+            &[],
+        )
+        .await
+        .map_err(|e| SshError::Channel(format!("请求 PTY 失败: {e}")))?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| SshError::Channel(format!("启动交互式 Shell 失败: {e}")))?;
+    Ok(channel)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_pty_io_tasks(
+    channel: Channel<client::Msg>,
+    session_id: &str,
+    title: &str,
+    username: &str,
+    address: &str,
+    port: u16,
+    cols: u16,
+    rows: u16,
+    appearance: orbit_vt::themes::TerminalAppearance,
+    startup_command: Option<String>,
+    frame_interval_ns: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    session_epoch: Instant,
+    last_server_rx_ms: Arc<AtomicU64>,
+    events: EventSink,
+    multiplexed: bool,
+) -> Result<(Arc<HeadlessTerminal>, mpsc::Sender<ShellCmd>), SshError> {
     let (mut read_half, write_half) = channel.split();
     if let Some(command) = startup_command {
         let startup = format!("{command}\r");
         if let Err(err) = write_half.data(startup.as_bytes()).await {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "adapter-start-failed", "en")
-                .await;
-            return Err(SshError::Channel(format!(
-                "启动终端适配器失败: {err}"
-            )));
+            return Err(SshError::Channel(format!("启动终端适配器失败: {err}")));
         }
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ShellCmd>(256);
-    let (mut pacer, pty_reply, mut reply_rx) = StreamPacer::new(Arc::clone(&frame_interval_ns));
+    let (mut pacer, pty_reply, mut reply_rx) = StreamPacer::new(frame_interval_ns);
     let events_clipboard = Arc::clone(&events);
-    let sid_clipboard = session_id.clone();
+    let sid_clipboard = session_id.to_string();
     let clipboard_store: ClipboardStoreCallback = Arc::new(move |text: String| {
         (events_clipboard)(CoreEvent::TerminalClipboard {
             session_id: sid_clipboard.clone(),
@@ -1461,27 +2030,44 @@ pub async fn connect_ssh_session(
         });
     });
     let vt = Arc::new(HeadlessTerminal::new_with_callbacks(
-        params.cols,
-        params.rows,
-        params.appearance,
+        cols,
+        rows,
+        appearance,
         Some(pty_reply),
         Some(clipboard_store),
     ));
+    let events_cwd = Arc::clone(&events);
+    let sid_cwd = session_id.to_string();
+    vt.set_cwd_callback(Some(Arc::new(move |cwd: String| {
+        (events_cwd)(CoreEvent::TerminalCwd {
+            session_id: sid_cwd.clone(),
+            cwd,
+        });
+    })));
 
+    let tag = if multiplexed {
+        "Multiplexed Channel"
+    } else {
+        "Rust Headless VT"
+    };
     let banner = format!(
-        "\x1b[38;2;212;175;99m●\x1b[0m \x1b[1;38;2;94;196;166m{}\x1b[0m \x1b[90m({}@{}:{}) · Rust Headless VT\x1b[0m\r\n",
-        params.host.name, username, address, port
+        "\x1b[38;2;212;175;99m●\x1b[0m \x1b[1;38;2;94;196;166m{}\x1b[0m \x1b[90m({}@{}:{}) · {}\x1b[0m\r\n",
+        title, username, address, port, tag
     );
     vt.advance(banner.as_bytes());
 
-    // Writer task with 1 MiB/s UTF-8 input rate guard.
     let cancel_writer = cancel.clone();
-    emit_state(&events, &session_id, SessionState::Running, None, None, None);
+    emit_state(&events, session_id, SessionState::Running, None, None, None);
     tokio::spawn(async move {
         let mut budget = InputBudget::new(MAX_INPUT_BYTES_PER_SEC);
         while let Some(cmd) = next_command(
-            &cancel_writer, &mut cmd_rx, &mut reply_rx, |bytes| ShellCmd::Input(bytes, None),
-        ).await {
+            &cancel_writer,
+            &mut cmd_rx,
+            &mut reply_rx,
+            |bytes| ShellCmd::Input(bytes, None),
+        )
+        .await
+        {
             match cmd {
                 ShellCmd::Input(bytes, done) => {
                     for chunk in bytes.chunks(16 * 1024) {
@@ -1520,12 +2106,10 @@ pub async fn connect_ssh_session(
         }
     });
 
-    // Hidden sessions continue parsing under the shared background budget.
     let vt_reader = Arc::clone(&vt);
     let cancel_reader = cancel.clone();
     let events_reader = Arc::clone(&events);
-    let sid_reader = session_id.clone();
-    let server_rx_reader = Arc::clone(&last_server_rx_ms);
+    let sid_reader = session_id.to_string();
     tokio::spawn(async move {
         let mut exit_code: Option<i32> = None;
         loop {
@@ -1542,7 +2126,7 @@ pub async fn connect_ssh_session(
                 msg = read_half.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            server_rx_reader.store(elapsed_ms_since(session_epoch), Ordering::Release);
+                            last_server_rx_ms.store(elapsed_ms_since(session_epoch), Ordering::Release);
                             pacer.advance(&vt_reader, &data);
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
@@ -1576,42 +2160,12 @@ pub async fn connect_ssh_session(
         vt_reader.finish_stream();
     });
 
-    let shared_handle = Arc::new(handle);
-    spawn_ssh_keepalive_task(
-        session_id.clone(),
-        Arc::clone(&shared_handle),
-        Some(Arc::clone(&vt)),
-        Some(cmd_tx.clone()),
-        keepalive_rx,
-        cancel.clone(),
-        session_epoch,
-        Arc::clone(&last_user_activity_ms),
-        Arc::clone(&last_server_rx_ms),
-        Arc::clone(&activity_notify),
-        Arc::clone(&events),
-        Arc::clone(&diagnostics),
-    );
-
     (events)(CoreEvent::FrameDirty {
-        session_id: session_id.clone(),
+        session_id: session_id.to_string(),
         generation: vt.generation(),
     });
 
-    Ok(Arc::new(LiveSshSession {
-        info,
-        vt: Some(vt),
-        handle: shared_handle,
-        cmd_tx: Some(cmd_tx),
-        cancel,
-        disconnected_token,
-        remote_forwards,
-        frame_interval_ns,
-        host_keepalive_secs: AtomicU32::new(host_keepalive_secs),
-        keepalive_tx,
-        session_epoch,
-        last_user_activity_ms,
-        activity_notify,
-    }))
+    Ok((vt, cmd_tx))
 }
 
 async fn authenticate_handle(
@@ -1619,8 +2173,15 @@ async fn authenticate_handle(
     username: &str,
     auth: AuthKind,
     password: Option<&str>,
+    private_key: Option<(&str, Option<&str>)>,
     diagnostics: &DiagnosticLog,
 ) -> Result<(), SshError> {
+    if auth == AuthKind::Key {
+        let Some((pem, passphrase)) = private_key else {
+            return Err(SshError::AuthFailed("请先在主机配置中选择或导入有效的 SSH 私钥。".into()));
+        };
+        return authenticate_via_private_key(handle, username, pem, passphrase, diagnostics).await;
+    }
     if auth == AuthKind::Agent && password.is_none() {
         return authenticate_via_agent(handle, username, diagnostics).await;
     }
@@ -1653,6 +2214,31 @@ async fn authenticate_handle(
     }
 
     Err(SshError::AuthFailed("SSH 密码认证失败，请重新输入密码。".into()))
+}
+
+async fn authenticate_via_private_key(
+    handle: &mut client::Handle<OrbitSshHandler>,
+    username: &str,
+    pem: &str,
+    passphrase: Option<&str>,
+    diagnostics: &DiagnosticLog,
+) -> Result<(), SshError> {
+    let key = decode_secret_key(pem.trim(), passphrase.filter(|s| !s.is_empty())).map_err(|e| {
+        SshError::AuthFailed(format!("解码本地私钥失败（请核对私钥格式或口令）: {e}"))
+    })?;
+    let best_rsa = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+    let hash_alg = if key.algorithm().is_rsa() { best_rsa } else { None };
+    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+    match handle.authenticate_publickey(username, key_with_alg).await {
+        Ok(AuthResult::Success) => Ok(()),
+        Ok(AuthResult::Failure { .. }) => {
+            Err(SshError::AuthFailed("SSH 私钥公钥认证未通过，请确认公钥已添加到服务器 authorized_keys。".into()))
+        }
+        Err(e) => {
+            diagnostics.write("ssh-key-auth", &format!("publickey auth error: {e}"));
+            Err(SshError::AuthFailed(format!("SSH 私钥认证出错: {e}")))
+        }
+    }
 }
 
 async fn authenticate_via_agent(
@@ -1788,6 +2374,13 @@ mod tests {
                     port,
                     username: "root".into(),
                     auth: AuthKind::Password,
+                    private_key_id: None,
+                    jump_host_id: None,
+                    proxy_type: "none".into(),
+                    proxy_host: String::new(),
+                    proxy_port: 0,
+                    proxy_username: String::new(),
+                    has_proxy_password: false,
                     keepalive: 30,
                     group_id: None,
                     group: String::new(),
@@ -1801,6 +2394,7 @@ mod tests {
                 mode: "shell".into(),
                 terminal_adapter: None,
                 terminal_session: None,
+                startup_command: None,
                 cols: 80,
                 rows: 24,
                 appearance: orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),
@@ -1841,6 +2435,8 @@ mod tests {
                 username: "root".into(),
                 auth: AuthKind::Password,
                 password: Some("secret".into()),
+                private_key_id: None,
+                proxy: None,
                 trust_fingerprint: None,
                 cancel: CancellationToken::new(),
             },
@@ -1888,6 +2484,8 @@ mod tests {
                 username: "root".into(),
                 auth: AuthKind::Password,
                 password: Some("secret".into()),
+                private_key_id: None,
+                proxy: None,
                 trust_fingerprint: None,
                 cancel,
             },
@@ -2095,5 +2693,211 @@ mod tests {
         assert_eq!(disc0.load(Ordering::Relaxed), 0);
         cancel0.cancel();
         let _ = h.await;
+    }
+
+    #[tokio::test]
+    async fn multiplexed_exec_and_child_pty_reuse_transport_safely() {
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::keys::PrivateKey;
+        use russh::server::{self, Auth, Session};
+        use russh::ChannelId;
+
+        struct ExecTestServer;
+
+        impl server::Handler for ExecTestServer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                password: &str,
+            ) -> Result<Auth, Self::Error> {
+                if password == "secret" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: ChannelId,
+                _term: &str,
+                _col_width: u32,
+                _row_height: u32,
+                _pix_width: u32,
+                _pix_height: u32,
+                _modes: &[(russh::Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                session.data(channel, b"shell-ready\r\n".as_slice())?;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                let cmd = String::from_utf8_lossy(data);
+                let reply = format!("echo:{cmd}");
+                session.data(channel, reply.into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            }
+        }
+
+        let keypair = Ed25519Keypair::from_seed(&[11u8; 32]);
+        let server_key = PrivateKey::from(keypair);
+        let pub_bytes = server_key.public_key().public_key_bytes();
+        let fingerprint = fingerprint_from_key_bytes(&pub_bytes).unwrap();
+
+        let mut cfg = server::Config::default();
+        cfg.inactivity_timeout = None;
+        cfg.keys.push(server_key);
+        let cfg = Arc::new(cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicU32::new(0));
+        let accepted_c = Arc::clone(&accepted);
+        let server_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                accepted_c.fetch_add(1, Ordering::Relaxed);
+                let cfg = Arc::clone(&cfg);
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(cfg, sock, ExecTestServer).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("orbit_ssh_exec_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(OrbitDb::open(&dir.join("orbit.sqlite"), Arc::new(TestVault)).unwrap());
+        db.upsert_db_known_host(
+            &format_host_for_known_hosts("127.0.0.1", port),
+            "ssh-ed25519",
+            &fingerprint,
+        )
+        .unwrap();
+        let diagnostics = Arc::new(DiagnosticLog::new(&dir));
+        let trust = Arc::new(TrustBroker::new());
+        let events: EventSink = Arc::new(|_| {});
+
+        let parent = connect_ssh_session(
+            ConnectParams {
+                session_id: Some("parent-ssh".into()),
+                host: Host {
+                    id: "h-exec".into(),
+                    name: "exec-box".into(),
+                    address: "127.0.0.1".into(),
+                    port,
+                    username: "tester".into(),
+                    auth: AuthKind::Password,
+                    private_key_id: None,
+                    jump_host_id: None,
+                    proxy_type: "none".into(),
+                    proxy_host: String::new(),
+                    proxy_port: 0,
+                    proxy_username: String::new(),
+                    has_proxy_password: false,
+                    keepalive: 0,
+                    group_id: None,
+                    group: String::new(),
+                    notes: String::new(),
+                    favorite: false,
+                    has_password: false,
+                    last_used_at: None,
+                    updated_at: String::new(),
+                },
+                password: Some("secret".into()),
+                mode: "shell".into(),
+                terminal_adapter: None,
+                terminal_session: None,
+                startup_command: None,
+                cols: 80,
+                rows: 24,
+                appearance: orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),
+                frame_rate: 60,
+                keepalive: SshKeepalivePolicy {
+                    interval_ms: 0,
+                    max_count: 0,
+                    max_duration_ms: 0,
+                    anti_idle_nul: false,
+                },
+                cancel: None,
+            },
+            db,
+            trust,
+            Arc::clone(&events),
+            diagnostics,
+        )
+        .await
+        .unwrap();
+
+        // 1. Exec command over multiplexed channel
+        let out = parent
+            .exec_command("tmux list-sessions", Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "echo:tmux list-sessions");
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.truncated);
+
+        // 2. Open multiplexed child PTY without creating a second TCP connection
+        let child = parent
+            .open_multiplexed_shell(
+                "child-tmux".into(),
+                Some("tmux:dev".into()),
+                Some("exec tmux attach -t dev".into()),
+                80,
+                24,
+                orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),
+                60,
+                events,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+        // 3. Closing child PTY must NOT close parent transport
+        child.close().await;
+        assert!(!parent.is_closed());
+        let out2 = parent
+            .exec_command("uname -a", Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(out2.stdout, "echo:uname -a");
+
+        parent.close().await;
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

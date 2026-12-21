@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::models::{
     AppPreferences, AuthKind, Host, HostGroup, HostGroupInput, HostInput, HostSyncExtrasRow,
-    KnownHostEntry, LegacyImportResult, SyncAccountPatch, SyncAccountRow, SyncCommitPayload,
-    TunnelRule, TunnelRuleInput, TunnelSyncExtrasRow, TunnelType,
+    KnownHostEntry, LegacyImportResult, Snippet, SnippetInput, SshKeyMeta, SyncAccountPatch,
+    SyncAccountRow, SyncCommitPayload, TunnelRule, TunnelRuleInput, TunnelSyncExtrasRow,
+    TunnelType,
 };
 use crate::validation::{
     normalize_ssh_host, validate_host_input, validate_tunnel_input, ValidationError,
@@ -69,7 +70,14 @@ impl OrbitDb {
                 address TEXT NOT NULL,
                 port INTEGER NOT NULL DEFAULT 22,
                 username TEXT NOT NULL,
-                auth TEXT NOT NULL CHECK (auth IN ('password', 'agent')),
+                auth TEXT NOT NULL CHECK (auth IN ('password', 'agent', 'key')),
+                private_key_id TEXT,
+                jump_host_id TEXT,
+                proxy_type TEXT NOT NULL DEFAULT 'none',
+                proxy_host TEXT NOT NULL DEFAULT '',
+                proxy_port INTEGER NOT NULL DEFAULT 0,
+                proxy_username TEXT NOT NULL DEFAULT '',
+                proxy_password_cipher BLOB,
                 keepalive INTEGER NOT NULL DEFAULT 30,
                 group_id TEXT,
                 group_name TEXT NOT NULL DEFAULT '',
@@ -77,6 +85,30 @@ impl OrbitDb {
                 favorite INTEGER NOT NULL DEFAULT 0,
                 secret_cipher BLOB,
                 last_used_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ssh_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                private_key_cipher BLOB NOT NULL,
+                passphrase_cipher BLOB,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS snippets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                command TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                auto_execute INTEGER NOT NULL DEFAULT 0,
+                favorite INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
 
@@ -165,6 +197,7 @@ impl OrbitDb {
             "#,
         )?;
         ensure_hosts_group_id_and_backfill(&conn)?;
+        ensure_hosts_key_jump_proxy_schema(&conn)?;
         ensure_tunnel_sync_extras_raw_type(&conn)?;
         migrate_preserved_tunnels_once(&conn)?;
         Ok(Self {
@@ -182,7 +215,9 @@ impl OrbitDb {
         let mut stmt = conn.prepare(
             "SELECT h.id, h.name, h.address, h.port, h.username, h.auth, h.keepalive,
                     h.group_id, COALESCE(g.name, h.group_name), h.notes,
-                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at
+                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at,
+                    h.private_key_id, h.jump_host_id, h.proxy_type, h.proxy_host,
+                    h.proxy_port, h.proxy_username, h.proxy_password_cipher IS NOT NULL
              FROM hosts h
              LEFT JOIN host_groups g ON g.id = h.group_id
              ORDER BY h.favorite DESC, COALESCE(h.last_used_at, '') DESC, h.name COLLATE NOCASE ASC",
@@ -200,7 +235,9 @@ impl OrbitDb {
         conn.query_row(
             "SELECT h.id, h.name, h.address, h.port, h.username, h.auth, h.keepalive,
                     h.group_id, COALESCE(g.name, h.group_name), h.notes,
-                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at
+                    h.favorite, h.secret_cipher IS NOT NULL, h.last_used_at, h.updated_at,
+                    h.private_key_id, h.jump_host_id, h.proxy_type, h.proxy_host,
+                    h.proxy_port, h.proxy_username, h.proxy_password_cipher IS NOT NULL
              FROM hosts h
              LEFT JOIN host_groups g ON g.id = h.group_id
              WHERE h.id = ?1",
@@ -228,6 +265,23 @@ impl OrbitDb {
         }
     }
 
+    pub fn get_host_proxy_password(&self, id: &str) -> Result<Option<String>, DbError> {
+        let cipher: Option<Vec<u8>> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT proxy_password_cipher FROM hosts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        match cipher {
+            Some(blob) if !blob.is_empty() => Ok(Some(self.vault.decrypt(&blob)?)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn save_host(&self, input: &HostInput) -> Result<Host, DbError> {
         validate_host_input(input)?;
         let now = Utc::now().to_rfc3339();
@@ -240,20 +294,51 @@ impl OrbitDb {
         let name = input.name.trim().to_string();
         let username = input.username.trim().to_string();
         let group = input.group.trim().to_string();
+        let private_key_id = if input.auth == AuthKind::Key {
+            input
+                .private_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        let jump_host_id = input
+            .jump_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != id)
+            .map(ToString::to_string);
+        let proxy_type_raw = input.proxy_type.trim().to_ascii_lowercase();
+        let proxy_type = if proxy_type_raw == "socks5" || proxy_type_raw == "http" {
+            proxy_type_raw
+        } else {
+            "none".to_string()
+        };
+        let (proxy_host, proxy_port, proxy_username) = if proxy_type == "none" {
+            (String::new(), 0u16, String::new())
+        } else {
+            (
+                normalize_ssh_host(&input.proxy_host),
+                input.proxy_port,
+                input.proxy_username.trim().to_string(),
+            )
+        };
 
         let conn = self.conn.lock();
         let (group_id, group_name) =
             resolve_or_create_host_group(&conn, input.group_id.as_deref(), &group, &now)?;
-        let existing_cipher: Option<Vec<u8>> = conn
+        let existing_ciphers: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = conn
             .query_row(
-                "SELECT secret_cipher FROM hosts WHERE id = ?1",
+                "SELECT secret_cipher, proxy_password_cipher FROM hosts WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()?
-            .flatten();
+            .optional()?;
+        let (existing_cipher, existing_proxy_cipher) = existing_ciphers.unwrap_or((None, None));
 
-        let next_cipher: Option<Vec<u8>> = if input.auth == AuthKind::Agent || input.clear_password {
+        let next_cipher: Option<Vec<u8>> = if input.auth != AuthKind::Password || input.clear_password {
             None
         } else if input.save_password {
             match input.password.as_deref() {
@@ -264,17 +349,37 @@ impl OrbitDb {
             existing_cipher
         };
 
+        let next_proxy_cipher: Option<Vec<u8>> =
+            if proxy_type == "none" || input.clear_proxy_password {
+                None
+            } else if input.save_proxy_password {
+                match input.proxy_password.as_deref() {
+                    Some(pwd) if !pwd.is_empty() => Some(self.vault.encrypt(pwd)?),
+                    _ => existing_proxy_cipher,
+                }
+            } else {
+                existing_proxy_cipher
+            };
+
         conn.execute(
             "INSERT INTO hosts (
-                id, name, address, port, username, auth, keepalive, group_id, group_name, notes,
-                favorite, secret_cipher, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                id, name, address, port, username, auth, private_key_id, jump_host_id,
+                proxy_type, proxy_host, proxy_port, proxy_username, proxy_password_cipher,
+                keepalive, group_id, group_name, notes, favorite, secret_cipher, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 address = excluded.address,
                 port = excluded.port,
                 username = excluded.username,
                 auth = excluded.auth,
+                private_key_id = excluded.private_key_id,
+                jump_host_id = excluded.jump_host_id,
+                proxy_type = excluded.proxy_type,
+                proxy_host = excluded.proxy_host,
+                proxy_port = excluded.proxy_port,
+                proxy_username = excluded.proxy_username,
+                proxy_password_cipher = excluded.proxy_password_cipher,
                 keepalive = excluded.keepalive,
                 group_id = excluded.group_id,
                 group_name = excluded.group_name,
@@ -289,6 +394,13 @@ impl OrbitDb {
                 i64::from(input.port),
                 username,
                 input.auth.as_str(),
+                private_key_id,
+                jump_host_id,
+                proxy_type,
+                proxy_host,
+                i64::from(proxy_port),
+                proxy_username,
+                next_proxy_cipher,
                 i64::from(input.keepalive),
                 group_id,
                 group_name,
@@ -306,6 +418,10 @@ impl OrbitDb {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute(
+            "UPDATE hosts SET jump_host_id = NULL WHERE jump_host_id = ?1",
+            params![id],
+        )?;
+        tx.execute(
             "DELETE FROM tunnel_sync_extras WHERE tunnel_id IN (SELECT id FROM tunnels WHERE host_id = ?1)",
             params![id],
         )?;
@@ -316,6 +432,263 @@ impl OrbitDb {
         )?;
         let count = tx.execute("DELETE FROM hosts WHERE id = ?1", params![id])?;
         tx.commit()?;
+        Ok(count > 0)
+    }
+
+    pub fn list_ssh_keys(&self) -> Result<Vec<SshKeyMeta>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, algorithm, fingerprint, public_key,
+                    passphrase_cipher IS NOT NULL, notes, created_at, updated_at
+             FROM ssh_keys
+             ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], map_ssh_key_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_ssh_key_meta(&self, id: &str) -> Result<SshKeyMeta, DbError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, name, algorithm, fingerprint, public_key,
+                    passphrase_cipher IS NOT NULL, notes, created_at, updated_at
+             FROM ssh_keys WHERE id = ?1",
+            params![id],
+            map_ssh_key_row,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("私钥 {id}")))
+    }
+
+    pub fn get_ssh_key_secret(&self, id: &str) -> Result<Option<(String, Option<String>)>, DbError> {
+        let row: Option<(Vec<u8>, Option<Vec<u8>>)> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT private_key_cipher, passphrase_cipher FROM ssh_keys WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        };
+        let Some((key_blob, pass_blob)) = row else {
+            return Ok(None);
+        };
+        let pem = self.vault.decrypt(&key_blob)?;
+        let passphrase = match pass_blob {
+            Some(b) if !b.is_empty() => Some(self.vault.decrypt(&b)?),
+            _ => None,
+        };
+        Ok(Some((pem, passphrase)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_ssh_key_record(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        algorithm: &str,
+        fingerprint: &str,
+        public_key: &str,
+        private_key_pem: Option<&str>,
+        passphrase: Option<&str>,
+        clear_passphrase: bool,
+        notes: &str,
+    ) -> Result<SshKeyMeta, DbError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(DbError::Validation(ValidationError::Invalid(
+                "私钥名称长度需在 1–80 个字符之间".into(),
+            )));
+        }
+        let now = Utc::now().to_rfc3339();
+        let key_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let conn = self.conn.lock();
+        let existing: Option<(Vec<u8>, Option<Vec<u8>>, String, String, String, String)> = conn
+            .query_row(
+                "SELECT private_key_cipher, passphrase_cipher, algorithm, fingerprint, public_key, created_at
+                 FROM ssh_keys WHERE id = ?1",
+                params![key_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (key_cipher, eff_alg, eff_fp, eff_pub, created_at, existing_pass) =
+            if let Some(pem) = private_key_pem.filter(|s| !s.trim().is_empty()) {
+                let encrypted = self.vault.encrypt(pem)?;
+                let (created, prev_pass) = existing
+                    .map(|(_, p, _, _, _, c)| (c, p))
+                    .unwrap_or_else(|| (now.clone(), None));
+                (
+                    encrypted,
+                    algorithm.to_string(),
+                    fingerprint.to_string(),
+                    public_key.to_string(),
+                    created,
+                    prev_pass,
+                )
+            } else if let Some((kc, pc, a, fp, pk, c)) = existing {
+                (kc, a, fp, pk, c, pc)
+            } else {
+                return Err(DbError::Validation(ValidationError::Invalid(
+                    "新建私钥时必须提供 PEM / OpenSSH 私钥内容".into(),
+                )));
+            };
+
+        let pass_cipher = if clear_passphrase {
+            None
+        } else if let Some(p) = passphrase.filter(|s| !s.is_empty()) {
+            Some(self.vault.encrypt(p)?)
+        } else {
+            existing_pass
+        };
+
+        conn.execute(
+            "INSERT INTO ssh_keys (
+                id, name, algorithm, fingerprint, public_key,
+                private_key_cipher, passphrase_cipher, notes, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                algorithm = excluded.algorithm,
+                fingerprint = excluded.fingerprint,
+                public_key = excluded.public_key,
+                private_key_cipher = excluded.private_key_cipher,
+                passphrase_cipher = excluded.passphrase_cipher,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at",
+            params![
+                key_id,
+                name,
+                eff_alg,
+                eff_fp,
+                eff_pub,
+                key_cipher,
+                pass_cipher,
+                notes,
+                created_at,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_ssh_key_meta(&key_id)
+    }
+
+    pub fn delete_ssh_key(&self, id: &str) -> Result<bool, DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE hosts SET private_key_id = NULL WHERE private_key_id = ?1",
+            params![id],
+        )?;
+        let count = tx.execute("DELETE FROM ssh_keys WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(count > 0)
+    }
+
+    pub fn list_snippets(&self) -> Result<Vec<Snippet>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, group_name, command, description, auto_execute, favorite, updated_at
+             FROM snippets
+             ORDER BY favorite DESC, group_name COLLATE NOCASE ASC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let auto_raw: i64 = row.get(5)?;
+            let fav_raw: i64 = row.get(6)?;
+            Ok(Snippet {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                group: row.get(2)?,
+                command: row.get(3)?,
+                description: row.get(4)?,
+                auto_execute: auto_raw != 0,
+                favorite: fav_raw != 0,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_snippet(&self, input: &SnippetInput) -> Result<Snippet, DbError> {
+        let name = input.name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(DbError::Validation(ValidationError::Invalid(
+                "命令片段名称长度需在 1–80 个字符之间".into(),
+            )));
+        }
+        if input.command.trim().is_empty() || input.command.len() > 64 * 1024 {
+            return Err(DbError::Validation(ValidationError::Invalid(
+                "命令内容不能为空且不能超过 64 KiB".into(),
+            )));
+        }
+        let now = Utc::now().to_rfc3339();
+        let id = input
+            .id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let group = input.group.trim().to_string();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO snippets (
+                id, name, group_name, command, description, auto_execute, favorite, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                group_name = excluded.group_name,
+                command = excluded.command,
+                description = excluded.description,
+                auto_execute = excluded.auto_execute,
+                favorite = excluded.favorite,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                name,
+                group,
+                input.command,
+                input.description.trim(),
+                i64::from(input.auto_execute),
+                i64::from(input.favorite),
+                now,
+            ],
+        )?;
+        Ok(Snippet {
+            id,
+            name: name.to_string(),
+            group,
+            command: input.command.clone(),
+            description: input.description.trim().to_string(),
+            auto_execute: input.auto_execute,
+            favorite: input.favorite,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock();
+        let count = conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])?;
         Ok(count > 0)
     }
 
@@ -1702,6 +2075,86 @@ fn ensure_hosts_group_id_and_backfill(conn: &Connection) -> Result<(), DbError> 
     Ok(())
 }
 
+fn ensure_hosts_key_jump_proxy_schema(conn: &Connection) -> Result<(), DbError> {
+    // If legacy hosts table has `CHECK (auth IN ('password', 'agent'))`, rebuild it to allow `'key'`.
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'hosts'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let needs_auth_rebuild = table_sql
+        .as_deref()
+        .is_some_and(|s| s.contains("CHECK") && !s.contains("'key'"));
+
+    if needs_auth_rebuild {
+        conn.execute_batch(
+            r#"
+            BEGIN IMMEDIATE;
+            CREATE TABLE hosts_migrated (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                address TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL,
+                auth TEXT NOT NULL CHECK (auth IN ('password', 'agent', 'key')),
+                private_key_id TEXT,
+                jump_host_id TEXT,
+                proxy_type TEXT NOT NULL DEFAULT 'none',
+                proxy_host TEXT NOT NULL DEFAULT '',
+                proxy_port INTEGER NOT NULL DEFAULT 0,
+                proxy_username TEXT NOT NULL DEFAULT '',
+                proxy_password_cipher BLOB,
+                keepalive INTEGER NOT NULL DEFAULT 30,
+                group_id TEXT,
+                group_name TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                favorite INTEGER NOT NULL DEFAULT 0,
+                secret_cipher BLOB,
+                last_used_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO hosts_migrated (
+                id, name, address, port, username, auth, keepalive, group_id, group_name,
+                notes, favorite, secret_cipher, last_used_at, updated_at
+            )
+            SELECT
+                id, name, address, port, username, auth, keepalive, group_id, group_name,
+                notes, favorite, secret_cipher, last_used_at, updated_at
+            FROM hosts;
+            DROP TABLE hosts;
+            ALTER TABLE hosts_migrated RENAME TO hosts;
+            COMMIT;
+            "#,
+        )?;
+        return Ok(());
+    }
+
+    if !table_has_column(conn, "hosts", "private_key_id")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN private_key_id TEXT", [])?;
+    }
+    if !table_has_column(conn, "hosts", "jump_host_id")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN jump_host_id TEXT", [])?;
+    }
+    if !table_has_column(conn, "hosts", "proxy_type")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN proxy_type TEXT NOT NULL DEFAULT 'none'", [])?;
+    }
+    if !table_has_column(conn, "hosts", "proxy_host")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN proxy_host TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !table_has_column(conn, "hosts", "proxy_port")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN proxy_port INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    if !table_has_column(conn, "hosts", "proxy_username")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN proxy_username TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !table_has_column(conn, "hosts", "proxy_password_cipher")? {
+        conn.execute("ALTER TABLE hosts ADD COLUMN proxy_password_cipher BLOB", [])?;
+    }
+    Ok(())
+}
+
 fn ensure_tunnel_sync_extras_raw_type(conn: &Connection) -> Result<(), DbError> {
     if !table_has_column(conn, "tunnel_sync_extras", "raw_tunnel_type")? {
         conn.execute(
@@ -1712,12 +2165,29 @@ fn ensure_tunnel_sync_extras_raw_type(conn: &Connection) -> Result<(), DbError> 
     Ok(())
 }
 
+fn map_ssh_key_row(row: &rusqlite::Row<'_>) -> Result<SshKeyMeta, rusqlite::Error> {
+    let has_pass_raw: i64 = row.get(5)?;
+    Ok(SshKeyMeta {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        algorithm: row.get(2)?,
+        fingerprint: row.get(3)?,
+        public_key: row.get(4)?,
+        has_passphrase: has_pass_raw != 0,
+        notes: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
 fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {
     let port_raw: i64 = row.get(3)?;
     let auth_raw: String = row.get(5)?;
     let keepalive_raw: i64 = row.get(6)?;
     let favorite_raw: i64 = row.get(10)?;
     let has_password_raw: i64 = row.get(11)?;
+    let proxy_port_raw: i64 = row.get(18)?;
+    let has_proxy_password_raw: i64 = row.get(20)?;
     Ok(Host {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -1725,6 +2195,13 @@ fn map_host_row(row: &rusqlite::Row<'_>) -> Result<Host, rusqlite::Error> {
         port: u16::try_from(port_raw).unwrap_or(22),
         username: row.get(4)?,
         auth: AuthKind::from_db(&auth_raw),
+        private_key_id: row.get(14)?,
+        jump_host_id: row.get(15)?,
+        proxy_type: row.get(16)?,
+        proxy_host: row.get(17)?,
+        proxy_port: u16::try_from(proxy_port_raw).unwrap_or(0),
+        proxy_username: row.get(19)?,
+        has_proxy_password: has_proxy_password_raw != 0,
         keepalive: u32::try_from(keepalive_raw).unwrap_or(30),
         group_id: row.get(7)?,
         group: row.get(8)?,

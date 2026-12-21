@@ -660,6 +660,8 @@ class HostEditorDialog extends StatefulWidget {
     super.key,
     this.initial,
     required this.groups,
+    this.sshKeys = const [],
+    this.allHosts = const [],
     required this.encryptionAvailable,
     this.defaultKeepalive = 30,
     this.globalKeepaliveOverride = false,
@@ -670,6 +672,8 @@ class HostEditorDialog extends StatefulWidget {
 
   final HostModel? initial;
   final List<HostGroupModel> groups;
+  final List<SshKeyMetaModel> sshKeys;
+  final List<HostModel> allHosts;
   final bool encryptionAvailable;
   final int defaultKeepalive;
   final bool globalKeepaliveOverride;
@@ -713,10 +717,17 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   late final TextEditingController _group;
   late final TextEditingController _notes;
   final _password = TextEditingController();
+  late final TextEditingController _proxyHost;
+  late final TextEditingController _proxyPort;
+  late final TextEditingController _proxyUser;
+  final _proxyPass = TextEditingController();
   final _scrollCtrl = ScrollController();
   late final Listenable _previewListenable;
 
   late String _auth;
+  String? _selectedKeyId;
+  String? _jumpHostId;
+  late String _proxyType;
   late bool _favorite;
   String? _selectedGroupId;
   bool _obscurePassword = true;
@@ -751,6 +762,14 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _selectedGroupId = h?.groupId;
     _notes = TextEditingController(text: h?.notes ?? '');
     _auth = h?.auth ?? 'password';
+    _selectedKeyId = h?.privateKeyId;
+    _jumpHostId = h?.jumpHostId;
+    _proxyType = h?.proxyType ?? 'none';
+    _proxyHost = TextEditingController(text: h?.proxyHost ?? '');
+    _proxyPort = TextEditingController(
+      text: (h?.proxyPort ?? 0) > 0 ? '${h!.proxyPort}' : '',
+    );
+    _proxyUser = TextEditingController(text: h?.proxyUsername ?? '');
     _favorite = h?.favorite ?? false;
     _savePassword = widget.encryptionAvailable;
     _previewListenable = Listenable.merge([_username, _address, _port]);
@@ -767,6 +786,10 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _group.dispose();
     _notes.dispose();
     _password.dispose();
+    _proxyHost.dispose();
+    _proxyPort.dispose();
+    _proxyUser.dispose();
+    _proxyPass.dispose();
     _scrollCtrl.dispose();
     super.dispose();
   }
@@ -836,6 +859,15 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
       'port': port,
       'username': _username.text.trim().isEmpty ? 'root' : _username.text.trim(),
       'auth': _auth,
+      if (_auth == 'key' && _selectedKeyId != null && _selectedKeyId!.isNotEmpty)
+        'privateKeyId': _selectedKeyId,
+      if (_proxyType != 'none') ...{
+        'proxyType': _proxyType,
+        'proxyHost': _proxyHost.text.trim(),
+        'proxyPort': int.tryParse(_proxyPort.text.trim()) ?? 0,
+        if (_proxyUser.text.trim().isNotEmpty) 'proxyUsername': _proxyUser.text.trim(),
+        if (_proxyPass.text.isNotEmpty) 'proxyPassword': _proxyPass.text,
+      },
       if (_password.text.isNotEmpty) 'password': _password.text,
       'clearPassword': _clearPassword,
       'checkSftp': checkSftp,
@@ -1041,6 +1073,21 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         'port': port,
         'username': _username.text.trim().isEmpty ? 'root' : _username.text.trim(),
         'auth': _auth,
+        if (_auth == 'key' && _selectedKeyId != null && _selectedKeyId!.isNotEmpty)
+          'privateKeyId': _selectedKeyId,
+        if (_jumpHostId != null && _jumpHostId!.isNotEmpty)
+          'jumpHostId': _jumpHostId,
+        'proxyType': _proxyType,
+        'proxyHost': _proxyType == 'none' ? '' : _proxyHost.text.trim(),
+        'proxyPort': _proxyType == 'none'
+            ? 0
+            : (int.tryParse(_proxyPort.text.trim()) ?? 0),
+        'proxyUsername': _proxyType == 'none' ? '' : _proxyUser.text.trim(),
+        if (_proxyType != 'none' && _proxyPass.text.isNotEmpty)
+          'proxyPassword': _proxyPass.text,
+        'saveProxyPassword':
+            _proxyType != 'none' && _proxyPass.text.isNotEmpty && widget.encryptionAvailable,
+        'clearProxyPassword': _proxyType == 'none',
         'keepalive': keepalive,
         'groupId': ?resolvedGroupId,
         'group': trimmedGroup,
@@ -1231,7 +1278,9 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                     ),
                                     const SizedBox(width: 5),
                                     Text(
-                                      _auth == 'agent' ? 'Agent 认证' : '密码认证',
+                                      _auth == 'agent'
+                                          ? 'Agent 认证'
+                                          : (_auth == 'key' ? '私钥库认证' : '密码认证'),
                                       style: TextStyle(
                                         color: _auth == 'agent'
                                             ? c.accentSecondary
@@ -1446,6 +1495,14 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                         ),
                                         const SizedBox(height: 8),
                                         _AuthModeCard(
+                                          icon: LucideIcons.fileKey2,
+                                          title: '私钥库',
+                                          subtitle: '使用本地加密保管的 SSH 私钥',
+                                          selected: _auth == 'key',
+                                          onTap: () => setState(() => _auth = 'key'),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        _AuthModeCard(
                                           icon: LucideIcons.fingerprintPattern,
                                           title: 'OpenSSH Agent',
                                           subtitle: '通过本机 ssh-agent 公私钥登录',
@@ -1459,17 +1516,27 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                               child: _AuthModeCard(
                                                 icon: LucideIcons.keyRound,
                                                 title: '密码认证',
-                                                subtitle: '支持凭据库加密保存或临时输入',
+                                                subtitle: '加密保存或临时输入',
                                                 selected: _auth == 'password',
                                                 onTap: () => setState(() => _auth = 'password'),
                                               ),
                                             ),
-                                            const SizedBox(width: 10),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: _AuthModeCard(
+                                                icon: LucideIcons.fileKey2,
+                                                title: '私钥库',
+                                                subtitle: '本地加密私钥直连',
+                                                selected: _auth == 'key',
+                                                onTap: () => setState(() => _auth = 'key'),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
                                             Expanded(
                                               child: _AuthModeCard(
                                                 icon: LucideIcons.fingerprintPattern,
                                                 title: 'OpenSSH Agent',
-                                                subtitle: '通过本机 ssh-agent 公私钥登录',
+                                                subtitle: '系统 ssh-agent 签名',
                                                 selected: _auth == 'agent',
                                                 onTap: () => setState(() => _auth = 'agent'),
                                               ),
@@ -1588,7 +1655,67 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                                   ),
                                                 ],
                                               )
-                                            : Padding(
+                                            : _auth == 'key'
+                                                ? Padding(
+                                                    padding: const EdgeInsets.only(top: 12),
+                                                    child: widget.sshKeys.isEmpty
+                                                        ? Container(
+                                                            padding: const EdgeInsets.symmetric(
+                                                              horizontal: 12,
+                                                              vertical: 10,
+                                                            ),
+                                                            decoration: BoxDecoration(
+                                                              color: c.warning.withValues(alpha: 0.12),
+                                                              borderRadius: BorderRadius.circular(6),
+                                                              border: Border.all(
+                                                                color: c.warning.withValues(alpha: 0.35),
+                                                              ),
+                                                            ),
+                                                            child: Text(
+                                                              '私钥库为空，请先前往左侧「密钥与分组」页面导入或生成 Ed25519 私钥。',
+                                                              style: TextStyle(
+                                                                color: c.textSecondary,
+                                                                fontSize: 12,
+                                                              ),
+                                                            ),
+                                                          )
+                                                        : Column(
+                                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                                            children: [
+                                                              Text(
+                                                                '选择关联私钥',
+                                                                style: TextStyle(
+                                                                  color: c.textSecondary,
+                                                                  fontSize: 12,
+                                                                ),
+                                                              ),
+                                                              const SizedBox(height: 6),
+                                                              OrbitDropdown<String?>(
+                                                                isExpanded: true,
+                                                                value: widget.sshKeys.any((k) => k.id == _selectedKeyId)
+                                                                    ? _selectedKeyId
+                                                                    : null,
+                                                                items: [
+                                                                  const DropdownMenuItem<String?>(
+                                                                    value: null,
+                                                                    child: Text('请选择私钥...'),
+                                                                  ),
+                                                                  for (final k in widget.sshKeys)
+                                                                    DropdownMenuItem<String?>(
+                                                                      value: k.id,
+                                                                      child: Text(
+                                                                        '${k.name} (${k.shortAlgo})',
+                                                                        overflow: TextOverflow.ellipsis,
+                                                                      ),
+                                                                    ),
+                                                                ],
+                                                                onChanged: (v) =>
+                                                                    setState(() => _selectedKeyId = v),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                  )
+                                                : Padding(
                                                 padding: const EdgeInsets.only(top: 12),
                                                 child: Container(
                                                   padding: const EdgeInsets.symmetric(
@@ -1634,6 +1761,118 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                   const SizedBox(height: 14),
                                   _buildConnectivitySection(c, compact: compact),
                                 ],
+
+                                const SizedBox(height: 14),
+
+                                // Section 2.5: ProxyJump & Proxy
+                                _DialogSection(
+                                  icon: LucideIcons.route,
+                                  title: '跳板机与代理',
+                                  subtitle: 'ProxyJump 中转或 SOCKS5 / HTTP 代理',
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '跳板机 (ProxyJump)',
+                                        style: TextStyle(color: c.textSecondary, fontSize: 12),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      OrbitDropdown<String?>(
+                                        isExpanded: true,
+                                        value: widget.allHosts.any(
+                                          (h) => h.id == _jumpHostId && h.id != widget.initial?.id,
+                                        )
+                                            ? _jumpHostId
+                                            : null,
+                                        items: [
+                                          const DropdownMenuItem<String?>(
+                                            value: null,
+                                            child: Text('直连（不使用跳板机）'),
+                                          ),
+                                          for (final h in widget.allHosts)
+                                            if (h.id != widget.initial?.id)
+                                              DropdownMenuItem<String?>(
+                                                value: h.id,
+                                                child: Text(
+                                                  '${h.name} (${h.username}@${h.address}:${h.port})',
+                                                  overflow: TextOverflow.ellipsis,
+                                                ),
+                                              ),
+                                        ],
+                                        onChanged: (v) => setState(() => _jumpHostId = v),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        '前置代理（未设置跳板机时生效）',
+                                        style: TextStyle(color: c.textSecondary, fontSize: 12),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      OrbitDropdown<String>(
+                                        isExpanded: true,
+                                        value: _proxyType,
+                                        items: const [
+                                          DropdownMenuItem(value: 'none', child: Text('无代理')),
+                                          DropdownMenuItem(value: 'socks5', child: Text('SOCKS5 代理')),
+                                          DropdownMenuItem(value: 'http', child: Text('HTTP CONNECT 代理')),
+                                        ],
+                                        onChanged: (v) {
+                                          if (v != null) setState(() => _proxyType = v);
+                                        },
+                                      ),
+                                      if (_proxyType != 'none') ...[
+                                        const SizedBox(height: 10),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              flex: 3,
+                                              child: _FieldLabel(
+                                                '代理地址',
+                                                _proxyHost,
+                                                mono: true,
+                                                hint: '127.0.0.1',
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: _FieldLabel(
+                                                '代理端口',
+                                                _proxyPort,
+                                                mono: true,
+                                                hint: _proxyType == 'socks5' ? '1080' : '8080',
+                                                keyboardType: TextInputType.number,
+                                                inputFormatters: [
+                                                  FilteringTextInputFormatter.digitsOnly,
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: _FieldLabel(
+                                                '代理用户名（可选）',
+                                                _proxyUser,
+                                                mono: true,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: _FieldLabel(
+                                                widget.initial?.hasProxyPassword == true
+                                                    ? '更新代理密码（留空保持）'
+                                                    : '代理密码（可选）',
+                                                _proxyPass,
+                                                obscure: true,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
 
                                 const SizedBox(height: 14),
 
@@ -2037,13 +2276,17 @@ class _DialogSection extends StatelessWidget {
             children: [
               Icon(icon, size: 14, color: c.accentPrimary),
               const SizedBox(width: 7),
-              Text(
-                title,
-                style: TextStyle(
-                  color: c.textPrimary,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.2,
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: c.textPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),

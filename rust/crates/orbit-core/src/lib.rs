@@ -2,7 +2,10 @@ pub mod db;
 pub mod diagnostics;
 pub mod known_hosts;
 pub mod models;
+pub mod monitor;
+pub mod ssh_config;
 pub mod terminal;
+pub mod tmux;
 pub mod validation;
 pub mod vault;
 
@@ -34,6 +37,15 @@ mod tests {
             port: 22,
             username: "root".into(),
             auth: AuthKind::Password,
+            private_key_id: None,
+            jump_host_id: None,
+            proxy_type: "none".into(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            proxy_password: None,
+            save_proxy_password: false,
+            clear_proxy_password: false,
             keepalive: 30,
             group_id: None,
             group: "Production".into(),
@@ -331,5 +343,92 @@ mod tests {
         // Deleting h-1 removes its dependent tunnel so no orphan serverId remains.
         assert!(db.delete_host("h-1").unwrap());
         assert!(db.list_tunnels().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_hosts_auth_check_and_supports_ssh_keys_jump_and_proxy() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_auth_check.sqlite");
+
+        // Pre-Phase-3 schema with strict `CHECK (auth IN ('password', 'agent'))`
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    address TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 22,
+                    username TEXT NOT NULL,
+                    auth TEXT NOT NULL CHECK (auth IN ('password', 'agent')),
+                    keepalive INTEGER NOT NULL DEFAULT 30,
+                    group_id TEXT,
+                    group_name TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    secret_cipher BLOB,
+                    last_used_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE host_groups (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    color TEXT NOT NULL DEFAULT '#d4af63',
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO hosts (id, name, address, port, username, auth, keepalive, updated_at)
+                    VALUES ('bastion', 'Bastion', '1.2.3.4', 22, 'ops', 'agent', 30, '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = OrbitDb::open(&db_path, Arc::new(TestVault)).unwrap();
+        assert_eq!(db.get_host("bastion").unwrap().name, "Bastion");
+
+        let key = db
+            .save_ssh_key_record(
+                None,
+                "prod-key",
+                "ssh-ed25519",
+                "SHA256:testfp",
+                "ssh-ed25519 AAAA test",
+                Some("-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----"),
+                Some("pass123"),
+                false,
+                "prod",
+            )
+            .unwrap();
+        assert!(key.has_passphrase);
+        let (pem, pass) = db.get_ssh_key_secret(&key.id).unwrap().unwrap();
+        assert!(pem.contains("OPENSSH PRIVATE KEY"));
+        assert_eq!(pass.as_deref(), Some("pass123"));
+
+        let mut target = sample_host();
+        target.name = "internal-db".into();
+        target.auth = AuthKind::Key;
+        target.private_key_id = Some(key.id.clone());
+        target.jump_host_id = Some("bastion".into());
+        target.proxy_type = "socks5".into();
+        target.proxy_host = "127.0.0.1".into();
+        target.proxy_port = 1080;
+        target.proxy_username = "u".into();
+        target.proxy_password = Some("p".into());
+        target.save_proxy_password = true;
+        let saved = db.save_host(&target).unwrap();
+        assert_eq!(saved.auth, AuthKind::Key);
+        assert_eq!(saved.private_key_id.as_deref(), Some(key.id.as_str()));
+        assert_eq!(saved.jump_host_id.as_deref(), Some("bastion"));
+        assert_eq!(saved.proxy_type, "socks5");
+        assert!(saved.has_proxy_password);
+        assert_eq!(db.get_host_proxy_password(&saved.id).unwrap().as_deref(), Some("p"));
+
+        // Deleting key clears host.private_key_id; deleting bastion clears host.jump_host_id
+        assert!(db.delete_ssh_key(&key.id).unwrap());
+        assert!(db.delete_host("bastion").unwrap());
+        let reloaded = db.get_host(&saved.id).unwrap();
+        assert_eq!(reloaded.private_key_id, None);
+        assert_eq!(reloaded.jump_host_id, None);
     }
 }

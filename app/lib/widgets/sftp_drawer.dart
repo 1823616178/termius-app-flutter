@@ -586,12 +586,21 @@ class _SftpDrawerState extends State<SftpDrawer> {
                         ),
                       ),
                     ),
-                    if (ready && ctrl.focusedPane != null)
+                    if (ready && ctrl.focusedPane != null) ...[
                       OrbitIconAction(
                         icon: LucideIcons.locateFixed,
                         tooltip: s.t('sftp.syncTermCwd'),
                         onTap: ctrl.syncSftpDrawerWithTerminalCwd,
                       ),
+                      OrbitIconAction(
+                        icon: LucideIcons.link2,
+                        tooltip: ctrl.sftpAutoFollowCwd
+                            ? '自动跟随终端目录：已开启（点击关闭）'
+                            : '开启自动跟随终端当前目录 (OSC 7)',
+                        active: ctrl.sftpAutoFollowCwd,
+                        onTap: ctrl.toggleSftpAutoFollowCwd,
+                      ),
+                    ],
                     PopupMenuButton<String>(
                       popUpAnimationStyle: OrbitMotion.animationStyleOf(context),
                       tooltip: '切换或新建 SFTP 会话',

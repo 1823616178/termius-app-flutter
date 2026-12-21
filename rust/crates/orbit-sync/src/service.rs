@@ -103,7 +103,7 @@ struct RemoteDocumentFetch {
 
 pub struct SyncService {
     db: Arc<OrbitDb>,
-    client: Client,
+    client: SyncMutex<Client>,
     events: SyncEventSink,
     diagnostics: Arc<DiagnosticLog>,
     op_lock: AsyncMutex<()>,
@@ -119,11 +119,11 @@ impl SyncService {
         events: SyncEventSink,
         diagnostics: Arc<DiagnosticLog>,
     ) -> Arc<Self> {
-        let client = build_http_client();
+        let client = build_http_client(true);
 
         let svc = Arc::new(Self {
             db,
-            client,
+            client: SyncMutex::new(client),
             events,
             diagnostics,
             op_lock: AsyncMutex::new(()),
@@ -1043,10 +1043,29 @@ impl SyncService {
     }
 
     async fn sync_locked(&self) -> Result<SyncStatusSnapshot, SyncError> {
+        let mut resumed_from_offline = false;
+        let needs_resume = {
+            let st = self.state.lock();
+            st.access_token.is_none()
+                && (st.refresh_token.is_some()
+                    || st.account.as_ref().is_some_and(|a| {
+                        a.keep_signed_in && a.encrypted_refresh_token.is_some()
+                    }))
+        };
+        if needs_resume {
+            self.try_restore_offline_session_locked().await?;
+            resumed_from_offline = true;
+        }
         let _ = self.require_signed_in_server_url()?;
         {
             let st = self.state.lock();
             if st.vault_key.is_none() {
+                if resumed_from_offline {
+                    drop(st);
+                    let status = self.build_status();
+                    self.emit_status();
+                    return Ok(status);
+                }
                 return Err(SyncError::Validation("保管库未解锁，请先输入主密码解锁".into()));
             }
             if !st.pending_conflicts.is_empty() {
@@ -1059,6 +1078,69 @@ impl SyncService {
         let status = self.build_status();
         self.emit_status();
         Ok(status)
+    }
+
+    async fn try_restore_offline_session_locked(&self) -> Result<(), SyncError> {
+        if self.state.lock().account.is_none() {
+            self.init_from_db();
+        }
+        let has_refresh = self.state.lock().refresh_token.is_some();
+        if !has_refresh {
+            let acc = self
+                .state
+                .lock()
+                .account
+                .clone()
+                .ok_or_else(|| SyncError::Validation("请先登录同步账号".into()))?;
+            if !acc.keep_signed_in || acc.encrypted_refresh_token.is_none() {
+                return Err(SyncError::Validation("请先登录同步账号".into()));
+            }
+            if !self.db.vault().status().available {
+                self.clear_local_auth_state();
+                self.emit_status();
+                return Err(SyncError::Storage("系统凭据保护不可用，请重新登录。".into()));
+            }
+            let token = acc
+                .encrypted_refresh_token
+                .as_deref()
+                .and_then(|b| self.db.vault().decrypt(b).ok())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    self.clear_local_auth_state();
+                    self.emit_status();
+                    SyncError::Storage("本地保持登录凭据无法解密，请重新登录。".into())
+                })?;
+            self.state.lock().refresh_token = Some(token);
+        }
+
+        if let Err(err) = self.refresh_access_token_single_flight().await {
+            self.record_resume_error(err);
+            self.emit_status();
+            return Err(SyncError::Network(
+                self.state
+                    .lock()
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "重新连接同步服务器失败，请稍后重试。".into()),
+            ));
+        }
+        if let Err(err) = self.fetch_me_and_vault_status().await {
+            self.record_resume_error(err);
+            self.emit_status();
+            return Err(SyncError::Network(
+                self.state
+                    .lock()
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "拉取账号与保管库状态失败，请稍后重试。".into()),
+            ));
+        }
+        {
+            let mut st = self.state.lock();
+            st.offline = false;
+            st.last_error = None;
+        }
+        Ok(())
     }
 
     pub async fn resolve_conflicts(
@@ -2920,14 +3002,7 @@ impl SyncService {
         let url = format!("{base_url}{path}");
 
         for retry in 0..=MAX_RETRY_429 {
-            let mut req = self
-                .client
-                .request(method.clone(), &url)
-                .header(header::ACCEPT, "application/json");
-            for (k, v) in &extra_headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if with_auth {
+            let bearer_token = if with_auth {
                 let token = self
                     .state
                     .lock()
@@ -2938,21 +3013,21 @@ impl SyncService {
                         message: "尚未登录或会话已过期".into(),
                         code: Some("AUTH_TOKEN_EXPIRED".into()),
                     })?;
-                req = req.bearer_auth(token);
-            }
-            if let Some(ref payload) = body {
-                req = req.json(payload);
-            }
+                Some(token)
+            } else {
+                None
+            };
 
-            let resp = req.send().await.map_err(|err| {
-                if err.is_timeout() {
-                    SyncError::Network("同步服务器请求超时，当前已保留本地离线数据。".into())
-                } else {
-                    SyncError::Network(
-                        "无法连接同步服务器，请检查网络或服务地址（本地数据不受影响）。".into(),
-                    )
-                }
-            })?;
+            let resp = self
+                .send_with_transport_recovery(
+                    &url,
+                    path,
+                    &method,
+                    body.as_ref(),
+                    &extra_headers,
+                    bearer_token.as_deref(),
+                )
+                .await?;
 
             let status = resp.status();
             let meta = HttpResponseMeta {
@@ -3093,6 +3168,145 @@ impl SyncService {
             message: "同步服务器限流，请稍后再试。".into(),
             code: Some("RATE_LIMITED".into()),
         })
+    }
+
+    fn build_request(
+        &self,
+        client: &Client,
+        url: &str,
+        method: &Method,
+        body: Option<&Value>,
+        extra_headers: &HashMap<String, String>,
+        bearer_token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut req = client
+            .request(method.clone(), url)
+            .header(header::ACCEPT, "application/json");
+        for (k, v) in extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(token) = bearer_token {
+            req = req.bearer_auth(token);
+        }
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        req
+    }
+
+    async fn send_with_transport_recovery(
+        &self,
+        url: &str,
+        path: &str,
+        method: &Method,
+        body: Option<&Value>,
+        extra_headers: &HashMap<String, String>,
+        bearer_token: Option<&str>,
+    ) -> Result<reqwest::Response, SyncError> {
+        let current_client = self.client.lock().clone();
+        let first_err = match self
+            .build_request(&current_client, url, method, body, extra_headers, bearer_token)
+            .send()
+            .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) => err,
+        };
+
+        self.diagnostics.write(
+            "sync",
+            &format!(
+                "HTTP {method} {path} transport error: {}",
+                summarize_reqwest_error(&first_err)
+            ),
+        );
+
+        // Retry only when the connection was never established, or for idempotent calls
+        // that failed due to a stale keep-alive socket / changed proxy environment.
+        let is_idempotent = matches!(*method, Method::GET | Method::HEAD)
+            || extra_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("idempotency-key"));
+        let safe_to_retry = first_err.is_connect() || (!first_err.is_timeout() && is_idempotent);
+        if !safe_to_retry {
+            return Err(map_transport_error(&first_err));
+        }
+
+        // Step 1: Rebuild client so reqwest re-reads the live OS system proxy settings
+        // (Windows Registry / macOS SCDynamicStore / env vars) and drops stale pools.
+        let refreshed_client = build_http_client(true);
+        *self.client.lock() = refreshed_client.clone();
+        let second_err = match self
+            .build_request(
+                &refreshed_client,
+                url,
+                method,
+                body,
+                extra_headers,
+                bearer_token,
+            )
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                self.diagnostics.write(
+                    "sync",
+                    &format!("HTTP {method} {path} recovered after refreshing HTTP client/system proxy"),
+                );
+                return Ok(resp);
+            }
+            Err(err) => err,
+        };
+
+        self.diagnostics.write(
+            "sync",
+            &format!(
+                "HTTP {method} {path} retry with refreshed system proxy failed: {}",
+                summarize_reqwest_error(&second_err)
+            ),
+        );
+
+        // Step 2: If connecting through the active system proxy still fails (e.g. a dead
+        // local proxy port left enabled in OS settings, or proxy refusing LAN/custom ports),
+        // attempt one direct (no_proxy) fallback before surfacing offline error.
+        if first_err.is_connect() || second_err.is_connect() {
+            let direct_client = build_http_client(false);
+            match self
+                .build_request(
+                    &direct_client,
+                    url,
+                    method,
+                    body,
+                    extra_headers,
+                    bearer_token,
+                )
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    *self.client.lock() = direct_client;
+                    self.diagnostics.write(
+                        "sync",
+                        &format!(
+                            "HTTP {method} {path} recovered via direct connection (bypassing unreachable system proxy)"
+                        ),
+                    );
+                    return Ok(resp);
+                }
+                Err(third_err) => {
+                    self.diagnostics.write(
+                        "sync",
+                        &format!(
+                            "HTTP {method} {path} direct fallback failed: {}",
+                            summarize_reqwest_error(&third_err)
+                        ),
+                    );
+                    return Err(map_transport_error(&third_err));
+                }
+            }
+        }
+
+        Err(map_transport_error(&second_err))
     }
 
     fn require_signed_in_server_url(&self) -> Result<String, SyncError> {
@@ -3268,22 +3482,29 @@ fn map_db_err(err: orbit_core::db::DbError) -> SyncError {
 }
 
 #[cfg(not(target_os = "android"))]
-fn build_http_client() -> Client {
-    Client::builder()
+fn build_http_client(use_system_proxy: bool) -> Client {
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .user_agent(format!("GraphiteOrbit/{APP_VERSION}"))
-        .build()
-        .unwrap_or_else(|_| Client::new())
+        .connect_timeout(Duration::from_secs(6))
+        .user_agent(format!("GraphiteOrbit/{APP_VERSION}"));
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
 }
 
 #[cfg(target_os = "android")]
-fn build_http_client() -> Client {
+fn build_http_client(use_system_proxy: bool) -> Client {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(6))
         .user_agent(format!("GraphiteOrbit/{APP_VERSION}"));
+    if !use_system_proxy {
+        builder = builder.no_proxy();
+    }
     if let Ok(tls_config) = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map(|b| b.with_root_certificates(root_store).with_no_client_auth())
@@ -3293,6 +3514,68 @@ fn build_http_client() -> Client {
         }
     }
     Client::new()
+}
+
+fn summarize_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = Vec::new();
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_request() {
+        "request"
+    } else if err.is_body() {
+        "body"
+    } else if err.is_decode() {
+        "decode"
+    } else {
+        "transport"
+    };
+    parts.push(kind.to_string());
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err.source();
+    let mut depth = 0usize;
+    while let Some(src) = cur {
+        if depth >= 4 {
+            break;
+        }
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    parts.join(" -> ")
+}
+
+fn map_transport_error(err: &reqwest::Error) -> SyncError {
+    if err.is_timeout() {
+        return SyncError::Network("同步服务器请求超时，当前已保留本地离线数据。".into());
+    }
+    let summary = summarize_reqwest_error(err).to_ascii_lowercase();
+    let hint = if summary.contains("dns")
+        || summary.contains("failed to lookup")
+        || summary.contains("no such host")
+        || summary.contains("known host")
+    {
+        "（DNS 域名解析失败）"
+    } else if summary.contains("certificate")
+        || summary.contains("tls")
+        || summary.contains("ssl")
+        || summary.contains("handshake")
+    {
+        "（TLS/证书握手失败）"
+    } else if summary.contains("proxy") {
+        "（代理连接异常）"
+    } else if summary.contains("refused") || summary.contains("actively refused") {
+        "（目标端口或代理拒绝连接）"
+    } else {
+        ""
+    };
+    SyncError::Network(format!(
+        "无法连接同步服务器，请检查网络或服务地址（本地数据不受影响）{hint}。"
+    ))
 }
 
 fn default_device_name() -> String {
@@ -4042,6 +4325,15 @@ mod tests {
                 port: 2222,
                 username: "deploy".into(),
                 auth: AuthKind::Password,
+                private_key_id: None,
+                jump_host_id: None,
+                proxy_type: "none".into(),
+                proxy_host: String::new(),
+                proxy_port: 0,
+                proxy_username: String::new(),
+                proxy_password: None,
+                save_proxy_password: false,
+                clear_proxy_password: false,
                 keepalive: 30,
                 group_id: None,
                 group: "Prod".into(),
@@ -4487,6 +4779,15 @@ mod tests {
             port: 22,
             username: "root".into(),
             auth: AuthKind::Password,
+            private_key_id: None,
+            jump_host_id: None,
+            proxy_type: "none".into(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            proxy_password: None,
+            save_proxy_password: false,
+            clear_proxy_password: false,
             keepalive: 30,
             group_id: Some("g-legacy".into()),
             group: "LegacyGroup".into(),
@@ -4668,5 +4969,112 @@ mod tests {
             drop(db);
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn transport_recovers_from_dead_cached_proxy_client() {
+        let (server_url, _server_state) = spawn_mock_sync_server().await;
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let tmp = std::env::temp_dir().join(format!("orbit-sync-proxy-recover-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(OrbitDb::open(&tmp.join("db.sqlite"), Arc::new(TestVault)).unwrap());
+        let diag = Arc::new(DiagnosticLog::new(&tmp));
+        let svc = SyncService::new(Arc::clone(&db), Arc::new(|_| {}), Arc::clone(&diag));
+
+        // Poison the cached HTTP client with a dead proxy (mimicking stale Windows
+        // registry proxy captured at startup before Clash/TUN switched modes).
+        let poisoned = Client::builder()
+            .timeout(Duration::from_secs(4))
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{dead_port}")).unwrap())
+            .build()
+            .unwrap();
+        *svc.client.lock() = poisoned;
+
+        let meta = svc
+            .fetch_server_meta(&server_url, true)
+            .await
+            .expect("sync client should automatically recover from dead cached proxy");
+        assert!(meta.registration_enabled);
+        assert_eq!(meta.client_announcement, "Scheduled upgrade at 03:00");
+
+        let log_content = std::fs::read_to_string(diag.path()).unwrap_or_default();
+        assert!(
+            log_content.contains("transport error") && log_content.contains("recovered"),
+            "diagnostics should record transport error and automatic recovery, got: {log_content}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_now_recovers_session_after_startup_offline_resume() {
+        let (server_url, _server_state) = spawn_mock_sync_server().await;
+        let tmp = std::env::temp_dir().join(format!("orbit-sync-offline-recover-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(OrbitDb::open(&tmp.join("db.sqlite"), Arc::new(TestVault)).unwrap());
+        let diag = Arc::new(DiagnosticLog::new(&tmp));
+
+        // First session: register with keep_signed_in and create vault.
+        let svc1 = SyncService::new(Arc::clone(&db), Arc::new(|_| {}), Arc::clone(&diag));
+        svc1.register(SyncRegisterInput {
+            server_url: server_url.clone(),
+            allow_insecure_http: true,
+            email: "offline-recover@example.com".into(),
+            password: "AccountPass#12345".into(),
+            invite_code: None,
+            remember_email: true,
+            keep_signed_in: true,
+            device_name: Some("WinWorkstation".into()),
+        })
+        .await
+        .unwrap();
+        svc1.create_vault(SyncVaultCreateInput {
+            master_password: "VaultMaster#2026".into(),
+        })
+        .await
+        .unwrap();
+        drop(svc1);
+
+        // Point persisted server_url temporarily to a closed local port to simulate offline startup.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        db.upsert_sync_account(&SyncAccountPatch {
+            server_url: Some(format!("http://127.0.0.1:{closed_port}")),
+            allow_insecure_http: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let svc2 = SyncService::new(Arc::clone(&db), Arc::new(|_| {}), Arc::clone(&diag));
+        svc2.resume_session().await;
+        let offline_status = svc2.get_status();
+        assert_eq!(offline_status.phase, "offline");
+        assert!(!offline_status.signed_in);
+        assert!(offline_status.last_error.is_some());
+
+        // Restore connectivity to the live sync server and trigger manual retry via sync_now.
+        let restored_acc = db
+            .upsert_sync_account(&SyncAccountPatch {
+                server_url: Some(server_url),
+                allow_insecure_http: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        svc2.state.lock().account = Some(restored_acc);
+
+        let recovered = svc2
+            .sync_now()
+            .await
+            .expect("sync_now should refresh session and sync once network returns");
+        assert!(recovered.signed_in);
+        assert!(recovered.vault_unlocked);
+        assert_eq!(recovered.phase, "synced");
+        assert!(recovered.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

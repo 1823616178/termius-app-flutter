@@ -549,27 +549,31 @@ mod tests {
         while Instant::now() < deadline {
             session.vt.select_all();
             captured = session.vt.extract_selection_text();
-            if captured.lines().any(|l| l.trim().starts_with("PTS_CNT="))
-                && captured.lines().any(|l| l.trim().starts_with("SIG_IGN="))
+            if captured.contains("PTS_CNT=") && captured.contains("SIG_IGN=")
             {
                 break;
             }
             let _ = tokio::time::timeout(Duration::from_millis(60), rx.recv()).await;
         }
-        let pts_count = captured
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("PTS_CNT="))
-            .map(str::trim);
+        // Shell prompts can prefix a completed line in the VT buffer. Match
+        // the marker anywhere on the line instead of assuming column zero.
+        let marker_value = |marker: &str| {
+            let start = captured.find(marker)? + marker.len();
+            captured[start..]
+                .split_whitespace()
+                .next()
+                .map(ToString::to_string)
+        };
+        let pts_count = marker_value("PTS_CNT=");
         assert_eq!(
             pts_count,
-            Some("3"),
+            Some("3".to_string()),
             "expected only stdin/stdout/stderr pointing at /dev/pts, got:\n{captured}"
         );
         // Bit 12 (0x1000) is SIGPIPE (signal 13).
-        let sigign_hex = captured
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("SIG_IGN="))
-            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        let sigign_hex = marker_value("SIG_IGN=")
+            .as_deref()
+            .and_then(|v| u64::from_str_radix(v, 16).ok())
             .expect("should print SigIgn mask");
         assert_eq!(
             sigign_hex & (1u64 << 12),

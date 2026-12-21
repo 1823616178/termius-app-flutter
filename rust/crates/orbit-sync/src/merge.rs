@@ -370,6 +370,8 @@ pub fn build_local_wire_document(
 
         let auth_type = if host.auth == AuthKind::Password {
             "password".to_string()
+        } else if host.auth == AuthKind::Key {
+            "key".to_string()
         } else {
             extras
                 .and_then(|e| e.raw_auth_type.as_deref())
@@ -1721,6 +1723,17 @@ fn build_result_from_merged(
             port: wire_server.profile.port,
             username: wire_server.profile.username.clone(),
             auth,
+            private_key_id: existing.and_then(|h| h.private_key_id.clone()),
+            jump_host_id: existing.and_then(|h| h.jump_host_id.clone()),
+            proxy_type: existing
+                .map(|h| h.proxy_type.clone())
+                .unwrap_or_else(|| "none".into()),
+            proxy_host: existing.map(|h| h.proxy_host.clone()).unwrap_or_default(),
+            proxy_port: existing.map(|h| h.proxy_port).unwrap_or(0),
+            proxy_username: existing
+                .map(|h| h.proxy_username.clone())
+                .unwrap_or_default(),
+            has_proxy_password: existing.map(|h| h.has_proxy_password).unwrap_or(false),
             keepalive: wire_server.profile.keepalive,
             group_id: resolved_group_id,
             group: resolved_group_name,
@@ -1782,6 +1795,13 @@ mod tests {
             port: 22,
             username: "root".into(),
             auth: AuthKind::Password,
+            private_key_id: None,
+            jump_host_id: None,
+            proxy_type: "none".into(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            has_proxy_password: false,
             keepalive: 30,
             group_id: Some("g-1".into()),
             group: "Prod".into(),

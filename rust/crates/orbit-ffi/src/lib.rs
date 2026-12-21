@@ -15,8 +15,12 @@ use orbit_core::known_hosts::{
 };
 use orbit_core::models::{
     AppPreferences, AuthKind, BootstrapSnapshot, CoreEvent, Host, HostGroupInput, HostInput,
-    KnownHostEntry, LocalShellProfile, SftpConflictDecision, TunnelRuleInput, TunnelRuntimeState,
-    TunnelStatusEvent, TunnelType, MAX_INPUT_BYTES_PER_REQUEST,
+    KnownHostEntry, LocalShellProfile, SftpConflictDecision, SnippetInput, SshKeyInput,
+    TunnelRuleInput, TunnelRuntimeState, TunnelStatusEvent, TunnelType,
+    MAX_INPUT_BYTES_PER_REQUEST,
+};
+use orbit_core::ssh_config::{
+    default_openssh_config_path, load_openssh_config_file, SshConfigCandidate,
 };
 use orbit_core::validation::{
     clamp_keepalive_preferences, normalize_ssh_host, validate_tunnel_input, MAX_KEEPALIVE_SECS,
@@ -30,8 +34,9 @@ use orbit_local::{
 };
 use orbit_sftp::{AsyncRateLimiter, ConflictBroker, LiveSftpSession, TransferOptions};
 use orbit_ssh::{
-    connect_ssh_session, is_ssh_agent_available, probe_ssh_node, ConnectParams, EventSink,
-    LiveSshSession, ProbeSshParams, SshKeepalivePolicy, TrustBroker, TunnelManager, TunnelSpec,
+    connect_ssh_session, generate_ed25519_keypair, inspect_private_key_pem, is_ssh_agent_available,
+    probe_ssh_node, ConnectParams, EventSink, LiveSshSession, ProbeSshParams, ProxyConfig,
+    SshKeepalivePolicy, TrustBroker, TunnelManager, TunnelSpec,
 };
 use orbit_sync::{
     SyncChangePasswordInput, SyncChangeVaultPasswordInput, SyncConflictResolutionItem,
@@ -40,8 +45,22 @@ use orbit_sync::{
     SyncRotateVaultInput, SyncService, SyncVaultCreateInput, SyncVaultRecoverInput,
     SyncVaultUnlockInput,
 };
-use orbit_vt::{themes::TerminalAppearance, HeadlessTerminal, SearchQuery, SnapshotEncodeResult};
+use orbit_vt::{
+    themes::TerminalAppearance, HeadlessTerminal, RecordingFormat, SearchQuery,
+    SnapshotEncodeResult,
+};
+use orbit_core::monitor::{
+    build_docker_action_command, build_docker_logs_exec_command, build_docker_shell_exec_command,
+    build_kill_process_command, build_monitor_probe_command, build_systemd_action_command,
+    build_systemd_logs_exec_command, parse_monitor_output, MonitorDeltaState,
+};
 use orbit_core::terminal::{local_adapter_command, terminal_adapter};
+use orbit_core::tmux::{
+    build_attach_tmux_exec_command, build_create_tmux_command, build_detach_tmux_command,
+    build_kill_tmux_command, build_list_tmux_command, build_rename_tmux_command,
+    parse_tmux_list_output,
+};
+use orbit_ssh::ExecOutput;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -373,6 +392,7 @@ struct CoreState {
     sessions: Arc<SessionRegistry<LiveTerminalSession>>,
     local_shells: Mutex<Option<Vec<LocalShellProfile>>>,
     probe_cancels: Mutex<HashMap<String, CancellationToken>>,
+    monitor_deltas: Mutex<HashMap<String, MonitorDeltaState>>,
     preferences_lock: Mutex<()>,
     sftp_sessions: Arc<SftpLeaseRegistry>,
     tunnels: Arc<TunnelManager>,
@@ -561,6 +581,7 @@ pub unsafe extern "C" fn orbit_init(
         sessions: Arc::new(SessionRegistry::new()),
         local_shells: Mutex::new(None),
         probe_cancels: Mutex::new(HashMap::new()),
+        monitor_deltas: Mutex::new(HashMap::new()),
         preferences_lock: Mutex::new(()),
         sftp_sessions: Arc::new(SftpLeaseRegistry::new()),
         tunnels,
@@ -850,6 +871,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .unwrap_or_default();
             let tunnels = core.db.list_tunnels()?;
             let tunnel_statuses = core.tunnels.list_statuses();
+            let ssh_keys = core.db.list_ssh_keys()?;
+            let snippets = core.db.list_snippets()?;
             let sync_resume = Arc::clone(&core.sync);
             tokio::spawn(async move {
                 sync_resume.resume_session().await;
@@ -867,6 +890,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 terminal_adapters,
                 tunnels,
                 tunnel_statuses,
+                ssh_keys,
+                snippets,
             };
             Ok(serde_json::to_value(snap)?)
         }
@@ -1301,6 +1326,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 mode: Option<String>,
                 terminal_adapter: Option<String>,
                 adapter_session: Option<String>,
+                startup_command: Option<String>,
                 cols: Option<u16>,
                 rows: Option<u16>,
             }
@@ -1336,6 +1362,13 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     } else {
                         AuthKind::Password
                     },
+                    private_key_id: None,
+                    jump_host_id: None,
+                    proxy_type: "none".into(),
+                    proxy_host: String::new(),
+                    proxy_port: 0,
+                    proxy_username: String::new(),
+                    has_proxy_password: false,
                     keepalive: prefs.ssh_keepalive_interval.min(MAX_KEEPALIVE_SECS),
                     group_id: None,
                     group: String::new(),
@@ -1364,6 +1397,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     mode: req.mode.unwrap_or_else(|| "shell".into()),
                     terminal_adapter: req.terminal_adapter,
                     terminal_session: req.adapter_session,
+                    startup_command: req.startup_command,
                     cols: req.cols.unwrap_or(120),
                     rows: req.rows.unwrap_or(36),
                     appearance: terminal_appearance(&prefs),
@@ -1613,6 +1647,12 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 port: Option<u16>,
                 username: Option<String>,
                 auth: Option<String>,
+                private_key_id: Option<String>,
+                proxy_type: Option<String>,
+                proxy_host: Option<String>,
+                proxy_port: Option<u16>,
+                proxy_username: Option<String>,
+                proxy_password: Option<String>,
                 password: Option<String>,
                 #[serde(default)]
                 clear_password: bool,
@@ -1646,7 +1686,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 .map(AuthKind::from_db)
                 .unwrap_or(AuthKind::Password);
 
-            let resolved_password = if auth == AuthKind::Agent {
+            let resolved_password = if auth != AuthKind::Password {
                 None
             } else if let Some(typed) = req.password.filter(|p| !p.is_empty()) {
                 Some(typed)
@@ -1658,6 +1698,36 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 }
             } else {
                 None
+            };
+
+            let resolved_proxy = {
+                let pt = req
+                    .proxy_type
+                    .as_deref()
+                    .unwrap_or("none")
+                    .trim()
+                    .to_ascii_lowercase();
+                let ph = req.proxy_host.as_deref().unwrap_or("").trim().to_string();
+                let pp = req.proxy_port.unwrap_or(0);
+                if (pt == "socks5" || pt == "http") && !ph.is_empty() && pp > 0 {
+                    let pw = match req.proxy_password.filter(|p| !p.is_empty()) {
+                        Some(p) => Some(p),
+                        None => req
+                            .host_id
+                            .as_deref()
+                            .filter(|id| !id.is_empty())
+                            .and_then(|id| core.db.get_host_proxy_password(id).ok().flatten()),
+                    };
+                    Some(ProxyConfig {
+                        kind: pt,
+                        host: ph,
+                        port: pp,
+                        username: req.proxy_username.filter(|s| !s.trim().is_empty()),
+                        password: pw,
+                    })
+                } else {
+                    None
+                }
             };
 
             let probe_id = req
@@ -1693,6 +1763,8 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     username,
                     auth,
                     password: resolved_password,
+                    private_key_id: req.private_key_id.filter(|s| !s.trim().is_empty()),
+                    proxy: resolved_proxy,
                     trust_fingerprint: req.trust_fingerprint.filter(|s| !s.trim().is_empty()),
                     cancel: cancel.clone(),
                 },
@@ -1983,6 +2055,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "closeSession" => {
             let sid = req_str(&payload, "sessionId")?;
             core.trust_broker.cancel(&sid);
+            core.monitor_deltas.lock().remove(&sid);
             let _ = core.tunnels.stop_tunnels_for_session(&sid).await;
             if let Some(sftp) = core.sftp_sessions.detach_ssh_session(&sid) {
                 sftp.close().await;
@@ -2283,8 +2356,755 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             }
             Ok(json!({ "ok": true }))
         }
+        "openMultiplexedSession" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                parent_session_id: String,
+                session_id: Option<String>,
+                title: Option<String>,
+                command: Option<String>,
+                tmux_target: Option<String>,
+                tmux_window_id: Option<String>,
+                docker_logs_id: Option<String>,
+                docker_exec_id: Option<String>,
+                systemd_logs_unit: Option<String>,
+                cols: Option<u16>,
+                rows: Option<u16>,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let parent = get_session(core, &req.parent_session_id)?;
+            let parent_ssh = parent
+                .as_ssh()
+                .ok_or_else(|| anyhow!("只有 SSH 会话支持复用通道打开子终端"))?
+                .clone();
+            let startup_command = if let Some(target) = req
+                .tmux_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(
+                    build_attach_tmux_exec_command(target, req.tmux_window_id.as_deref())
+                        .map_err(|e| anyhow!(e))?,
+                )
+            } else if let Some(cid) = req
+                .docker_logs_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(build_docker_logs_exec_command(cid).map_err(|e| anyhow!(e))?)
+            } else if let Some(cid) = req
+                .docker_exec_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(build_docker_shell_exec_command(cid).map_err(|e| anyhow!(e))?)
+            } else if let Some(unit) = req
+                .systemd_logs_unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(build_systemd_logs_exec_command(unit).map_err(|e| anyhow!(e))?)
+            } else {
+                req.command
+                    .as_deref()
+                    .map(str::trim_end)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToString::to_string)
+            };
+
+            let session_id = req.session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let Some((attempt_id, cancel_token)) = core.sessions.begin_connect(&session_id) else {
+                return Err(anyhow!("复用通道终端打开已取消"));
+            };
+            let prefs = core.db.load_preferences()?;
+            let open_res = parent_ssh
+                .open_multiplexed_shell(
+                    session_id.clone(),
+                    req.title,
+                    startup_command,
+                    req.cols.unwrap_or(120),
+                    req.rows.unwrap_or(36),
+                    terminal_appearance(&prefs),
+                    prefs.terminal_frame_rate,
+                    events,
+                    Some(cancel_token),
+                )
+                .await;
+            let session = match open_res {
+                Ok(sess) => sess,
+                Err(err) => {
+                    core.sessions.abort_connect(&session_id, attempt_id);
+                    return Err(err.into());
+                }
+            };
+            let info = session.info.clone();
+            let connected = {
+                let _guard = core.preferences_lock.lock();
+                if let Ok(latest) = core.db.load_preferences() {
+                    session.set_frame_rate(latest.terminal_frame_rate);
+                    if let Some(vt) = &session.vt {
+                        vt.set_appearance(terminal_appearance(&latest));
+                    }
+                }
+                core.sessions.finish_connect(
+                    &session_id,
+                    attempt_id,
+                    LiveTerminalSession::Ssh(Arc::clone(&session)),
+                )
+            };
+            if !connected {
+                session.close().await;
+                return Err(anyhow!("复用通道终端打开已取消"));
+            }
+            Ok(serde_json::to_value(info)?)
+        }
+        "sshExecCommand" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                session_id: String,
+                command: String,
+                timeout_ms: Option<u64>,
+                max_bytes: Option<usize>,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let sess = get_session(core, &req.session_id)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("仅支持在运行中的 SSH 会话上执行远程命令"))?;
+            let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
+            let max_bytes = req.max_bytes.unwrap_or(512 * 1024).clamp(1024, 2 * 1024 * 1024);
+            let output = ssh.exec_command(&req.command, timeout, max_bytes).await?;
+            Ok(serde_json::to_value(output)?)
+        }
+        "listTmuxSessions" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let out = run_session_posix_command(
+                core,
+                &sid,
+                build_list_tmux_command(),
+                Duration::from_secs(8),
+                512 * 1024,
+            )
+            .await?;
+            let parsed = parse_tmux_list_output(&out.stdout, &out.stderr);
+            Ok(serde_json::to_value(parsed)?)
+        }
+        "createTmuxSession" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let name = req_str(&payload, "name")?;
+            let cwd = payload.get("cwd").and_then(Value::as_str);
+            let cmd = build_create_tmux_command(&name, cwd).map_err(|e| anyhow!(e))?;
+            let out = run_session_posix_command(core, &sid, &cmd, Duration::from_secs(8), 64 * 1024).await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("创建 tmux 会话失败（退出码 {:?}）", out.exit_code)
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "renameTmuxSession" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let target = req_str(&payload, "target")?;
+            let new_name = req_str(&payload, "newName")?;
+            let cmd = build_rename_tmux_command(&target, &new_name).map_err(|e| anyhow!(e))?;
+            let out = run_session_posix_command(core, &sid, &cmd, Duration::from_secs(8), 64 * 1024).await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("重命名 tmux 会话失败（退出码 {:?}）", out.exit_code)
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "killTmuxSession" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let target = req_str(&payload, "target")?;
+            let cmd = build_kill_tmux_command(&target).map_err(|e| anyhow!(e))?;
+            let out = run_session_posix_command(core, &sid, &cmd, Duration::from_secs(8), 64 * 1024).await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("销毁 tmux 会话失败（退出码 {:?}）", out.exit_code)
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "detachTmuxSession" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let target = req_str(&payload, "target")?;
+            let cmd = build_detach_tmux_command(&target).map_err(|e| anyhow!(e))?;
+            let out = run_session_posix_command(core, &sid, &cmd, Duration::from_secs(8), 64 * 1024).await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("分离 tmux 客户端失败（退出码 {:?}）", out.exit_code)
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "fetchServerMonitor" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                session_id: String,
+                sections: Option<Vec<String>>,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let sess = get_session(core, &req.session_id)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("服务器监控仅支持远程 SSH 会话"))?;
+
+            let requested = req
+                .sections
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| vec!["summary".into()]);
+            let section_refs: Vec<&str> = requested.iter().map(String::as_str).collect();
+            let (include_sys, need_baseline) = {
+                let deltas = core.monitor_deltas.lock();
+                match deltas.get(&req.session_id) {
+                    Some(state) => (!state.has_sys_info(), !state.has_cpu_baseline()),
+                    None => (true, true),
+                }
+            };
+
+            let cmd = build_monitor_probe_command(&section_refs, include_sys, need_baseline);
+            let out = ssh
+                .exec_command(&cmd, Duration::from_secs(10), 1024 * 1024)
+                .await?;
+            let snap = {
+                let mut deltas = core.monitor_deltas.lock();
+                let state = deltas.entry(req.session_id).or_default();
+                parse_monitor_output(&out.stdout, requested, state)
+            };
+            Ok(serde_json::to_value(snap)?)
+        }
+        "killRemoteProcess" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let pid = payload
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| anyhow!("缺少有效的 PID"))?;
+            let force = payload
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sess = get_session(core, &sid)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("仅支持在远程 SSH 会话上终止进程"))?;
+            let cmd = build_kill_process_command(pid, force).map_err(|e| anyhow!(e))?;
+            let out = ssh
+                .exec_command(&cmd, Duration::from_secs(8), 32 * 1024)
+                .await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("终止进程 PID {pid} 失败（可能权限不足）")
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "controlDockerContainer" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let container_id = req_str(&payload, "containerId")?;
+            let action = req_str(&payload, "action")?;
+            let sess = get_session(core, &sid)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("仅支持在远程 SSH 会话上控制 Docker 容器"))?;
+            let cmd = build_docker_action_command(&container_id, &action).map_err(|e| anyhow!(e))?;
+            let out = ssh
+                .exec_command(&cmd, Duration::from_secs(20), 64 * 1024)
+                .await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("执行 docker {action} 失败")
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "controlSystemdService" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let unit = req_str(&payload, "unit")?;
+            let action = req_str(&payload, "action")?;
+            let sess = get_session(core, &sid)?;
+            let ssh = sess
+                .as_ssh()
+                .ok_or_else(|| anyhow!("仅支持在远程 SSH 会话上控制 systemd 服务"))?;
+            let cmd = build_systemd_action_command(&unit, &action).map_err(|e| anyhow!(e))?;
+            let out = ssh
+                .exec_command(&cmd, Duration::from_secs(20), 64 * 1024)
+                .await?;
+            if out.exit_code.unwrap_or(0) != 0 {
+                let msg = if !out.stderr.trim().is_empty() {
+                    out.stderr.trim().to_string()
+                } else {
+                    format!("执行 systemctl {action} {unit} 失败（可能需要 root 权限）")
+                };
+                return Err(anyhow!(msg));
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "listSshKeys" => Ok(serde_json::to_value(core.db.list_ssh_keys()?)?),
+        "saveSshKey" => {
+            let input: SshKeyInput = serde_json::from_value(payload)?;
+            let (alg, fp, pub_key) = if let Some(pem) = input
+                .private_key_pem
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let info = inspect_private_key_pem(pem, input.passphrase.as_deref())?;
+                (info.algorithm, info.fingerprint, info.public_key)
+            } else {
+                (String::new(), String::new(), String::new())
+            };
+            let saved = core.db.save_ssh_key_record(
+                input.id.as_deref(),
+                &input.name,
+                &alg,
+                &fp,
+                &pub_key,
+                input.private_key_pem.as_deref(),
+                input.passphrase.as_deref(),
+                input.clear_passphrase,
+                &input.notes,
+            )?;
+            Ok(serde_json::to_value(saved)?)
+        }
+        "generateSshKey" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                name: String,
+                passphrase: Option<String>,
+                comment: Option<String>,
+                #[serde(default)]
+                notes: String,
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let comment = req
+                .comment
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&req.name);
+            let gen = generate_ed25519_keypair(req.passphrase.as_deref(), comment)?;
+            let saved = core.db.save_ssh_key_record(
+                None,
+                &req.name,
+                &gen.algorithm,
+                &gen.fingerprint,
+                &gen.public_key,
+                Some(&gen.private_key_pem),
+                req.passphrase.as_deref(),
+                false,
+                &req.notes,
+            )?;
+            Ok(serde_json::to_value(saved)?)
+        }
+        "deleteSshKey" => {
+            let id = req_str(&payload, "id")?;
+            let deleted = core.db.delete_ssh_key(&id)?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "listSnippets" => Ok(serde_json::to_value(core.db.list_snippets()?)?),
+        "saveSnippet" => {
+            let input: SnippetInput = serde_json::from_value(payload)?;
+            Ok(serde_json::to_value(core.db.save_snippet(&input)?)?)
+        }
+        "deleteSnippet" => {
+            let id = req_str(&payload, "id")?;
+            Ok(json!({ "deleted": core.db.delete_snippet(&id)? }))
+        }
+        "startSessionRecording" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let path = req_str(&payload, "path")?;
+            let format = payload
+                .get("format")
+                .and_then(Value::as_str)
+                .map(RecordingFormat::parse)
+                .unwrap_or(RecordingFormat::Cast);
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Graphite Orbit Session");
+            let sess = get_session(core, &sid)?;
+            let vt = sess
+                .vt()
+                .ok_or_else(|| anyhow!("该会话没有交互式终端可供录制"))?;
+            let status = vt
+                .start_recording(PathBuf::from(path), format, title)
+                .map_err(|e| anyhow!(e))?;
+            Ok(serde_json::to_value(status)?)
+        }
+        "stopSessionRecording" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let sess = get_session(core, &sid)?;
+            let status = sess.vt().and_then(|vt| vt.stop_recording());
+            Ok(serde_json::to_value(status)?)
+        }
+        "getSessionRecordingStatus" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let sess = get_session(core, &sid)?;
+            let status = sess.vt().and_then(|vt| vt.recording_status());
+            Ok(serde_json::to_value(status)?)
+        }
+        "scanSshConfig" => {
+            let custom_path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let path = custom_path
+                .or_else(default_openssh_config_path)
+                .ok_or_else(|| anyhow!("无法定位 ~/.ssh/config 路径"))?;
+            if !path.exists() {
+                return Ok(json!({
+                    "path": path.to_string_lossy(),
+                    "exists": false,
+                    "candidates": []
+                }));
+            }
+            let existing: HashSet<(String, u16, String)> = core
+                .db
+                .list_hosts()?
+                .into_iter()
+                .map(|h| (h.address.to_ascii_lowercase(), h.port, h.username))
+                .collect();
+            let candidates = load_openssh_config_file(&path, &existing)
+                .map_err(|e| anyhow!("读取 SSH 配置文件失败: {e}"))?;
+            Ok(json!({
+                "path": path.to_string_lossy(),
+                "exists": true,
+                "candidates": candidates,
+            }))
+        }
+        "importSshConfig" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Req {
+                entries: Vec<SshConfigCandidate>,
+                #[serde(default = "default_true_flag")]
+                import_keys: bool,
+                group: Option<String>,
+            }
+            fn default_true_flag() -> bool {
+                true
+            }
+            let req: Req = serde_json::from_value(payload)?;
+            let mut key_id_by_path: HashMap<String, String> = HashMap::new();
+            let mut imported_keys = 0usize;
+            let mut key_warnings: Vec<String> = Vec::new();
+            let mut warned_key_paths: HashSet<String> = HashSet::new();
+            let mut imported_hosts: Vec<Host> = Vec::new();
+            let mut alias_to_host_id: HashMap<String, String> = HashMap::new();
+            for existing in core.db.list_hosts()? {
+                alias_to_host_id.insert(existing.name.clone(), existing.id.clone());
+            }
+
+            // Pass 1: import private keys and hosts
+            let mut pending_jumps: Vec<(Host, String)> = Vec::new();
+            for entry in &req.entries {
+                let mut auth = AuthKind::Agent;
+                let mut private_key_id: Option<String> = None;
+
+                if req.import_keys {
+                    if let Some(id_path) = entry.identity_file.as_deref() {
+                        if let Some(existing_kid) = key_id_by_path.get(id_path) {
+                            auth = AuthKind::Key;
+                            private_key_id = Some(existing_kid.clone());
+                        } else {
+                            match std::fs::read_to_string(id_path) {
+                                Ok(pem) => match inspect_private_key_pem(&pem, None) {
+                                    Ok(info) => {
+                                        let key_name = std::path::Path::new(id_path)
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| format!("key-{}", entry.alias));
+                                        match core.db.save_ssh_key_record(
+                                            None,
+                                            &key_name,
+                                            &info.algorithm,
+                                            &info.fingerprint,
+                                            &info.public_key,
+                                            Some(&pem),
+                                            None,
+                                            false,
+                                            &format!("从 ~/.ssh/config 导入 ({id_path})"),
+                                        ) {
+                                            Ok(saved_key) => {
+                                                key_id_by_path
+                                                    .insert(id_path.to_string(), saved_key.id.clone());
+                                                imported_keys += 1;
+                                                auth = AuthKind::Key;
+                                                private_key_id = Some(saved_key.id);
+                                            }
+                                            Err(error) => {
+                                                if warned_key_paths.insert(id_path.to_string()) {
+                                                    key_warnings.push(format!(
+                                                        "私钥 {id_path} 保存失败：{error}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        if warned_key_paths.insert(id_path.to_string()) {
+                                            key_warnings.push(format!(
+                                                "私钥 {id_path} 可能受口令保护或格式不支持，请在私钥管理中手动导入"
+                                            ));
+                                        }
+                                    }
+                                },
+                                Err(error) => {
+                                    if warned_key_paths.insert(id_path.to_string()) {
+                                        key_warnings
+                                            .push(format!("私钥 {id_path} 读取失败：{error}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let host_in = HostInput {
+                    id: None,
+                    name: entry.alias.clone(),
+                    address: entry.address.clone(),
+                    port: entry.port,
+                    username: entry.username.clone(),
+                    auth,
+                    private_key_id,
+                    jump_host_id: None,
+                    proxy_type: "none".into(),
+                    proxy_host: String::new(),
+                    proxy_port: 0,
+                    proxy_username: String::new(),
+                    proxy_password: None,
+                    save_proxy_password: false,
+                    clear_proxy_password: false,
+                    keepalive: entry.keepalive.min(MAX_KEEPALIVE_SECS),
+                    group_id: None,
+                    group: req.group.clone().unwrap_or_default(),
+                    notes: "从 ~/.ssh/config 导入".into(),
+                    favorite: false,
+                    password: None,
+                    save_password: false,
+                    clear_password: false,
+                };
+                if let Ok(saved) = core.db.save_host(&host_in) {
+                    alias_to_host_id.insert(entry.alias.clone(), saved.id.clone());
+                    if let Some(pj) = entry.proxy_jump.as_deref().filter(|s| !s.trim().is_empty()) {
+                        pending_jumps.push((saved.clone(), pj.trim().to_string()));
+                    }
+                    imported_hosts.push(saved);
+                }
+            }
+
+            // Pass 2: link ProxyJump host references where target alias exists
+            let mut linked_jumps = 0usize;
+            for (host, jump_alias) in pending_jumps {
+                // Take the last hop if comma-separated or exact alias match.
+                let clean_alias = jump_alias.split(',').next().unwrap_or(&jump_alias).trim();
+                let clean_alias = clean_alias.rsplit('@').next().unwrap_or(clean_alias);
+                if let Some(jump_id) = alias_to_host_id.get(clean_alias) {
+                    if jump_id != &host.id {
+                        let _ = core.db.save_host(&HostInput {
+                            id: Some(host.id.clone()),
+                            name: host.name.clone(),
+                            address: host.address.clone(),
+                            port: host.port,
+                            username: host.username.clone(),
+                            auth: host.auth,
+                            private_key_id: host.private_key_id.clone(),
+                            jump_host_id: Some(jump_id.clone()),
+                            proxy_type: host.proxy_type.clone(),
+                            proxy_host: host.proxy_host.clone(),
+                            proxy_port: host.proxy_port,
+                            proxy_username: host.proxy_username.clone(),
+                            proxy_password: None,
+                            save_proxy_password: false,
+                            clear_proxy_password: false,
+                            keepalive: host.keepalive,
+                            group_id: host.group_id.clone(),
+                            group: host.group.clone(),
+                            notes: host.notes.clone(),
+                            favorite: host.favorite,
+                            password: None,
+                            save_password: false,
+                            clear_password: false,
+                        });
+                        linked_jumps += 1;
+                    }
+                }
+            }
+
+            if !imported_hosts.is_empty() {
+                core.sync.notify_local_mutation();
+            }
+            Ok(json!({
+                "importedHosts": imported_hosts.len(),
+                "importedKeys": imported_keys,
+                "linkedJumps": linked_jumps,
+                "keyWarnings": key_warnings,
+            }))
+        }
         other => Err(anyhow!("未知接口方法: {other}")),
     }
+}
+
+async fn run_session_posix_command(
+    core: &CoreState,
+    session_id: &str,
+    command: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<ExecOutput> {
+    let sess = get_session(core, session_id)?;
+    match sess {
+        LiveTerminalSession::Ssh(ssh) => Ok(ssh.exec_command(command, timeout, max_bytes).await?),
+        LiveTerminalSession::Local(local) => {
+            run_local_posix_command(&local.info.address, &local.info.title, command, timeout, max_bytes)
+                .await
+        }
+    }
+}
+
+async fn run_local_posix_command(
+    executable: &str,
+    title: &str,
+    command: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<ExecOutput> {
+    #[cfg(unix)]
+    let mut proc = {
+        let _ = (executable, title);
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+
+    #[cfg(windows)]
+    let mut proc = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe_lower = executable.to_ascii_lowercase();
+        let mut c = if exe_lower.contains("wsl") {
+            let mut w = tokio::process::Command::new("wsl.exe");
+            // Extract distro if title is e.g. "WSL · Ubuntu-22.04"
+            if let Some(distro) = title
+                .strip_prefix("WSL")
+                .map(|rest| rest.trim_start_matches(|ch: char| ch == ' ' || ch == '·' || ch == ':' || ch == '-').trim())
+                .filter(|d| !d.is_empty() && !d.contains(' '))
+            {
+                w.arg("-d").arg(distro);
+            }
+            w.arg("--").arg("sh").arg("-c").arg(command);
+            w
+        } else {
+            // PowerShell and CMD profiles can still manage tmux when a POSIX
+            // shell is installed alongside them. Prefer the selected shell
+            // when it is already bash/sh, then probe Git Bash/MSYS2.
+            let sh_candidate = if exe_lower.ends_with("bash.exe") || exe_lower.ends_with("sh.exe") {
+                Some(executable.to_string())
+            } else {
+                windows_posix_shell()
+            }
+            .ok_or_else(|| {
+                anyhow!(
+                    "当前 Windows 终端（{title}）没有可用的 POSIX shell，无法管理 tmux。请切换到 WSL 或 Git Bash"
+                )
+            })?;
+            let mut s = tokio::process::Command::new(sh_candidate);
+            s.arg("-c").arg(command);
+            s
+        };
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    proc.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = match tokio::time::timeout(timeout, proc.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow!("执行本地 POSIX 命令失败，找不到 shell: {err}"));
+        }
+        Ok(Err(err)) => return Err(anyhow!("执行本地命令失败: {err}")),
+        Err(_) => return Err(anyhow!("执行本地命令超时")),
+    };
+
+    let mut stdout_bytes = output.stdout;
+    let mut stderr_bytes = output.stderr;
+    let mut truncated = false;
+    if stdout_bytes.len() > max_bytes {
+        stdout_bytes.truncate(max_bytes);
+        truncated = true;
+    }
+    if stderr_bytes.len() > max_bytes {
+        stderr_bytes.truncate(max_bytes);
+        truncated = true;
+    }
+
+    Ok(ExecOutput {
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        exit_code: output.status.code(),
+        truncated,
+    })
+}
+
+#[cfg(windows)]
+fn windows_posix_shell() -> Option<String> {
+    use std::path::Path;
+
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("bash.exe"));
+            candidates.push(dir.join("sh.exe"));
+        }
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(program_files) = std::env::var_os(variable) {
+            let root = std::path::PathBuf::from(program_files);
+            candidates.push(root.join("Git\\bin\\bash.exe"));
+            candidates.push(root.join("Git\\usr\\bin\\sh.exe"));
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let root = std::path::PathBuf::from(local_app_data);
+        candidates.push(root.join("Programs\\Git\\bin\\bash.exe"));
+        candidates.push(root.join("Programs\\Git\\usr\\bin\\sh.exe"));
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
 fn req_str(payload: &Value, key: &str) -> Result<String> {

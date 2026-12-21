@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 base64.workspace = true
+getrandom.workspace = true
 orbit-core = { path = "../orbit-core" }
 orbit-vt = { path = "../orbit-vt" }
 parking_lot.workspace = true

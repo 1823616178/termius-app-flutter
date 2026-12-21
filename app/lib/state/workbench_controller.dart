@@ -12,13 +12,24 @@ import '../bridge/orbit_bridge.dart';
 import '../l10n/strings.dart';
 import '../models/clipboard_entry.dart';
 import '../models/command_manual.dart';
+import '../models/monitor_models.dart';
 import '../models/orbit_models.dart';
 import '../theme/orbit_font_bundle.dart';
 import '../utils/app_update_service.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
 
-enum OrbitPage { workspace, hosts, sftp, tunnels, handbook, clipboard, identities, sync, settings }
+enum OrbitPage {
+  workspace,
+  hosts,
+  sftp,
+  tunnels,
+  handbook,
+  clipboard,
+  identities,
+  sync,
+  settings,
+}
 
 enum WorkspaceSplitSide {
   left,
@@ -26,7 +37,8 @@ enum WorkspaceSplitSide {
   top,
   bottom;
 
-  Axis get axis => this == left || this == right ? Axis.horizontal : Axis.vertical;
+  Axis get axis =>
+      this == left || this == right ? Axis.horizontal : Axis.vertical;
   bool get before => this == left || this == top;
 }
 
@@ -69,7 +81,10 @@ class SftpTabState {
   String? error;
 
   bool get isConnecting =>
-      state == 'connecting' || state == 'verifying' || state == 'authenticating' || state == 'initializing';
+      state == 'connecting' ||
+      state == 'verifying' ||
+      state == 'authenticating' ||
+      state == 'initializing';
 
   final List<String> backStack = [];
   final List<String> forwardStack = [];
@@ -144,7 +159,10 @@ class TerminalPaneState {
   final String username;
 
   bool get isLocal => sessionKind == 'local';
-  String get protocolBadge => adapterProfile?.badge ?? (isLocal ? (localProfile?.badge ?? 'LOCAL') : 'SSH');
+  bool get isLocalAgent => isLocal && adapterProfile?.kind == 'agent';
+  String get protocolBadge =>
+      adapterProfile?.badge ??
+      (isLocal ? (localProfile?.badge ?? 'LOCAL') : 'SSH');
 
   String state = 'connecting';
   String statusMessage = '';
@@ -189,9 +207,9 @@ class WorkspaceTabState {
   bool get canAddPane => panes.length < 2;
   String get title => panes.isEmpty ? 'SSH' : panes.first.title;
   TerminalPaneState get focusedPane => panes.firstWhere(
-        (p) => p.paneId == focusedPaneId,
-        orElse: () => panes.first,
-      );
+    (p) => p.paneId == focusedPaneId,
+    orElse: () => panes.first,
+  );
 }
 
 typedef _SplitMove = ({
@@ -215,6 +233,9 @@ class PasswordPromptRequest {
     this.initialPath,
     this.tunnelId,
     this.tunnelSshSessionId,
+    this.adapter,
+    this.splitInActiveTab = false,
+    this.splitAxis = Axis.horizontal,
   });
 
   final String title;
@@ -230,6 +251,9 @@ class PasswordPromptRequest {
   final String? initialPath;
   final String? tunnelId;
   final String? tunnelSshSessionId;
+  final TerminalAdapterProfileModel? adapter;
+  final bool splitInActiveTab;
+  final Axis splitAxis;
 }
 
 class WorkbenchController extends ChangeNotifier {
@@ -237,15 +261,17 @@ class WorkbenchController extends ChangeNotifier {
     this.bridge, {
     OrbitFontBundle? fontBundle,
     AppUpdateService? updateService,
-  })  : _fontBundle = fontBundle,
-        _updateService = updateService ?? AppUpdateService(),
-        _updateState = AppUpdateState(
-          currentVersion: (updateService ?? AppUpdateService()).currentVersion,
-        );
+    this.autoPollMiniTelemetry = false,
+  }) : _fontBundle = fontBundle,
+       _updateService = updateService ?? AppUpdateService(),
+       _updateState = AppUpdateState(
+         currentVersion: (updateService ?? AppUpdateService()).currentVersion,
+       );
 
   final OrbitBridge bridge;
   final OrbitFontBundle? _fontBundle;
   final AppUpdateService _updateService;
+  final bool autoPollMiniTelemetry;
   AppUpdateState _updateState;
   AppUpdateCancelToken? _updateCancelToken;
   int _lastUpdateProgressNotifyMicros = 0;
@@ -285,7 +311,8 @@ class WorkbenchController extends ChangeNotifier {
   String? _lastSeenSystemClipboardText;
   bool _clipboardSyncing = false;
 
-  List<ClipboardEntryModel> get clipboardHistory => List.unmodifiable(_clipboardHistory);
+  List<ClipboardEntryModel> get clipboardHistory =>
+      List.unmodifiable(_clipboardHistory);
 
   ClipboardEntryModel? get selectedClipboardEntry {
     final id = selectedClipboardEntryId;
@@ -299,11 +326,14 @@ class WorkbenchController extends ChangeNotifier {
   List<HostModel> hosts = [];
   List<HostGroupModel> groups = [];
   List<KnownHostModel> knownHosts = [];
+  List<SshKeyMetaModel> sshKeys = [];
+  List<SnippetModel> snippets = [];
   List<LocalShellProfileModel> localShells = [];
   List<TerminalAdapterProfileModel> terminalAdapters = [];
   List<TunnelRuleModel> tunnels = [];
   final Map<String, TunnelStatusModel> _tunnelStatuses = {};
-  late final Map<String, TunnelStatusModel> tunnelStatuses = UnmodifiableMapView(_tunnelStatuses);
+  late final Map<String, TunnelStatusModel> tunnelStatuses =
+      UnmodifiableMapView(_tunnelStatuses);
   final _activeTunnelCount = ValueNotifier<int>(0);
   final _tunnelStats = <String, ValueNotifier<int>>{};
   final _tunnelTotals = ValueNotifier<int>(0);
@@ -317,6 +347,40 @@ class WorkbenchController extends ChangeNotifier {
   int get activeTunnelCount => _activeTunnelCount.value;
   bool tunnelDrawerOpen = false;
   double tunnelDrawerWidth = 420;
+  bool tmuxDrawerOpen = false;
+  double tmuxDrawerWidth = 400;
+  bool monitorDrawerOpen = false;
+  double monitorDrawerWidth = 430;
+
+  final Map<String, TmuxListResultModel> _tmuxBySession = {};
+  final Set<String> _tmuxLoadingSessions = {};
+  final Map<String, String> _tmuxErrors = {};
+
+  TmuxListResultModel? tmuxResultFor(String sessionId) =>
+      _tmuxBySession[sessionId];
+  bool isTmuxLoading(String sessionId) =>
+      _tmuxLoadingSessions.contains(sessionId);
+  String? tmuxErrorFor(String sessionId) => _tmuxErrors[sessionId];
+
+  int monitorDrawerTab = 0; // 0:overview 1:disks 2:processes 3:ports 4:services
+  bool monitorAutoRefresh = true;
+  bool showMiniTelemetryBar = true;
+  Timer? _monitorTimer;
+  final Map<String, ServerMonitorSnapshotModel> _monitorBySession = {};
+  final Map<String, ServerMonitorSnapshotModel> _monitorByHostId = {};
+  final Map<String, MonitorHistoryBuffer> _monitorHistoryBySession = {};
+  final Set<String> _monitorLoadingSessions = {};
+  final Map<String, String> _monitorErrors = {};
+
+  ServerMonitorSnapshotModel? monitorSnapshotFor(String sessionId) =>
+      _monitorBySession[sessionId];
+  ServerMonitorSnapshotModel? monitorSnapshotForHost(String hostId) =>
+      _monitorByHostId[hostId];
+  MonitorHistoryBuffer? monitorHistoryFor(String sessionId) =>
+      _monitorHistoryBySession[sessionId];
+  bool isMonitorLoading(String sessionId) =>
+      _monitorLoadingSessions.contains(sessionId);
+  String? monitorErrorFor(String sessionId) => _monitorErrors[sessionId];
   bool localShellsLoading = false;
   String hostPlatform = Platform.operatingSystem;
   AppPreferencesModel preferences = const AppPreferencesModel();
@@ -337,10 +401,32 @@ class WorkbenchController extends ChangeNotifier {
   // SFTP drawer state
   bool sftpDrawerOpen = false;
   double sftpDrawerWidth = 420;
+  bool sftpAutoFollowCwd = false;
+  Timer? _cwdFollowTimer;
+  String? _lastAutoFollowedCwd;
+
+  bool broadcastEnabled = false;
+  final Set<String> broadcastSessionIds = {};
+
+  final Map<String, RecordingStatusModel> _recordingsBySession = {};
+
+  RecordingStatusModel? recordingFor(String sessionId) =>
+      _recordingsBySession[sessionId];
+
+  bool isPaneInBroadcast(String sessionId) =>
+      broadcastEnabled && broadcastSessionIds.contains(sessionId);
+
+  List<TerminalPaneState> get allRunningPanes => [
+    for (final tab in tabs)
+      for (final p in tab.panes)
+        if (p.state == 'running') p,
+  ];
   SftpTabState? _drawerTab;
   TerminalPaneState? _waitingDrawerPane;
-  String? get activeSftpSshSessionId => _drawerTab?.sshSessionId ?? _waitingDrawerPane?.sessionId;
-  String? get activeSftpSessionId => _drawerTab?.state == 'running' ? _drawerTab?.sftpSessionId : null;
+  String? get activeSftpSshSessionId =>
+      _drawerTab?.sshSessionId ?? _waitingDrawerPane?.sessionId;
+  String? get activeSftpSessionId =>
+      _drawerTab?.state == 'running' ? _drawerTab?.sftpSessionId : null;
   String get sftpTargetTitle {
     final tab = _drawerTab;
     if (tab == null) return _waitingDrawerPane?.title ?? '';
@@ -366,7 +452,8 @@ class WorkbenchController extends ChangeNotifier {
     return _waitingDrawerPane?.statusMessage ?? '';
   }
 
-  bool get hasSftpDrawerTarget => _drawerTab != null || _waitingDrawerPane != null;
+  bool get hasSftpDrawerTarget =>
+      _drawerTab != null || _waitingDrawerPane != null;
   String get sftpPath => _drawerTab?.currentPath ?? '~';
   String get sftpParentPath => _drawerTab?.parentPath ?? '/';
   List<SftpEntryModel> get sftpEntries => _drawerTab?.entries ?? const [];
@@ -401,7 +488,9 @@ class WorkbenchController extends ChangeNotifier {
     if (pane != null && (pane.state == 'error' || pane.state == 'exited')) {
       return pane.statusMessage.trim().isNotEmpty
           ? pane.statusMessage
-          : (pane.state == 'exited' ? 'SSH 会话已退出，无法启动 SFTP' : 'SSH 连接失败，无法启动 SFTP');
+          : (pane.state == 'exited'
+                ? 'SSH 会话已退出，无法启动 SFTP'
+                : 'SSH 连接失败，无法启动 SFTP');
     }
     return null;
   }
@@ -422,8 +511,10 @@ class WorkbenchController extends ChangeNotifier {
   final _transferUpdates = ValueNotifier<int>(0);
   final _activeTransferCount = ValueNotifier<int>(0);
   Listenable get transferUpdates => _transferUpdates;
-  ValueListenable<int> get activeTransferCountListenable => _activeTransferCount;
-  final Map<String, Timer> _uploadRefreshTimers = {}; // sftpSessionId -> debounce timer
+  ValueListenable<int> get activeTransferCountListenable =>
+      _activeTransferCount;
+  final Map<String, Timer> _uploadRefreshTimers =
+      {}; // sftpSessionId -> debounce timer
   final Map<String, Completer<SftpTransferModel>> _downloadWaiters = {};
   final List<_ExternalEditWatch> _externalEditWatches = [];
   final Map<String, Future<void>> _selectionChains = {};
@@ -489,7 +580,9 @@ class WorkbenchController extends ChangeNotifier {
 
   List<SftpConflictPromptModel> conflictsForSession(String? sessionId) {
     if (sessionId == null || sessionId.isEmpty) return const [];
-    return _conflictQueue.where((p) => _transfers[p.transferId]?.sessionId == sessionId).toList(growable: false);
+    return _conflictQueue
+        .where((p) => _transfers[p.transferId]?.sessionId == sessionId)
+        .toList(growable: false);
   }
 
   bool hasTerminalSftpConflict(String sshSessionId) =>
@@ -517,12 +610,15 @@ class WorkbenchController extends ChangeNotifier {
     return id == null ? null : _tabById(id) ?? tabs.firstOrNull;
   }
 
-  WorkspaceTabState? _tabById(String id) => tabs.where((tab) => tab.tabId == id).firstOrNull;
+  WorkspaceTabState? _tabById(String id) =>
+      tabs.where((tab) => tab.tabId == id).firstOrNull;
 
   TerminalPaneState? get focusedPane => activeTab?.focusedPane;
 
   SftpTabState? get activeSftpTab {
-    if (activeSftpTabId == null) return sftpTabs.isNotEmpty ? sftpTabs.first : null;
+    if (activeSftpTabId == null) {
+      return sftpTabs.isNotEmpty ? sftpTabs.first : null;
+    }
     for (final tab in sftpTabs) {
       if (tab.tabId == activeSftpTabId) return tab;
     }
@@ -549,8 +645,12 @@ class WorkbenchController extends ChangeNotifier {
     final factor = sftpPageSortAsc ? 1 : -1;
     filtered.sort((a, b) {
       if (a.isDirLike != b.isDirLike) return a.isDirLike ? -1 : 1;
-      if (sftpPageSortBy == 'size' && a.size != b.size) return (a.size - b.size) * factor;
-      if (sftpPageSortBy == 'mtime' && a.mtime != b.mtime) return (a.mtime - b.mtime) * factor;
+      if (sftpPageSortBy == 'size' && a.size != b.size) {
+        return (a.size - b.size) * factor;
+      }
+      if (sftpPageSortBy == 'mtime' && a.mtime != b.mtime) {
+        return (a.mtime - b.mtime) * factor;
+      }
       return a.name.toLowerCase().compareTo(b.name.toLowerCase()) * factor;
     });
     tab._cachedEntriesRef = tab.entries;
@@ -563,14 +663,17 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   LocalShellProfileModel? get defaultLocalShell =>
-      localShells.where((s) => s.isDefault).firstOrNull ?? localShells.firstOrNull;
+      localShells.where((s) => s.isDefault).firstOrNull ??
+      localShells.firstOrNull;
 
   int get activeLocalSessionCount {
     var count = 0;
     for (final tab in tabs) {
       for (final p in tab.panes) {
         if (p.isLocal &&
-            (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating')) {
+            (p.state == 'running' ||
+                p.state == 'connecting' ||
+                p.state == 'authenticating')) {
           count++;
         }
       }
@@ -583,14 +686,18 @@ class WorkbenchController extends ChangeNotifier {
     for (final tab in tabs) {
       for (final p in tab.panes) {
         if (!p.isLocal &&
-            (p.state == 'running' || p.state == 'connecting' || p.state == 'authenticating')) {
+            (p.state == 'running' ||
+                p.state == 'connecting' ||
+                p.state == 'authenticating')) {
           count++;
         }
       }
     }
     for (final ft in sftpTabs) {
       if (ft.ownsSshSession &&
-          (ft.state == 'running' || ft.state == 'connecting' || ft.state == 'authenticating')) {
+          (ft.state == 'running' ||
+              ft.state == 'connecting' ||
+              ft.state == 'authenticating')) {
         count++;
       }
     }
@@ -604,7 +711,8 @@ class WorkbenchController extends ChangeNotifier {
   int get aggregateTransferSpeedBps => _runningSpeedBps;
   bool get hasFailedTransfers => _failedTransferCount > 0;
   int get completedDownloadRevision => _completedDownloadRevision;
-  SftpTransferModel transferNewestFirst(int index) => _transfers[_transferOrder[_transferOrder.length - 1 - index]]!;
+  SftpTransferModel transferNewestFirst(int index) =>
+      _transfers[_transferOrder[_transferOrder.length - 1 - index]]!;
 
   void _scheduleTransferUpdate() {
     _transferNotifyTimer ??= Timer(const Duration(milliseconds: 80), () {
@@ -614,8 +722,8 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   List<TerminalPaneState> get allSshPanes => [
-        for (final tab in tabs) ...tab.panes,
-      ];
+    for (final tab in tabs) ...tab.panes,
+  ];
 
   List<HostModel> get filteredHosts {
     final q = hostSearch.trim().toLowerCase();
@@ -649,8 +757,12 @@ class WorkbenchController extends ChangeNotifier {
     final factor = sftpSortAsc ? 1 : -1;
     filtered.sort((a, b) {
       if (a.isDirLike != b.isDirLike) return a.isDirLike ? -1 : 1;
-      if (sftpSortBy == 'size' && a.size != b.size) return (a.size - b.size) * factor;
-      if (sftpSortBy == 'mtime' && a.mtime != b.mtime) return (a.mtime - b.mtime) * factor;
+      if (sftpSortBy == 'size' && a.size != b.size) {
+        return (a.size - b.size) * factor;
+      }
+      if (sftpSortBy == 'mtime' && a.mtime != b.mtime) {
+        return (a.mtime - b.mtime) * factor;
+      }
       return a.name.toLowerCase().compareTo(b.name.toLowerCase()) * factor;
     });
     _drawerCachedEntriesRef = sftpEntries;
@@ -662,7 +774,8 @@ class WorkbenchController extends ChangeNotifier {
     return filtered;
   }
 
-  String _nextId(String prefix) => '$prefix-${DateTime.now().microsecondsSinceEpoch}-${_idSeq++}';
+  String _nextId(String prefix) =>
+      '$prefix-${DateTime.now().microsecondsSinceEpoch}-${_idSeq++}';
 
   Future<void> initialize() async {
     try {
@@ -683,6 +796,8 @@ class WorkbenchController extends ChangeNotifier {
       hosts = boot.hosts;
       groups = boot.groups;
       knownHosts = boot.knownHosts;
+      sshKeys = boot.sshKeys;
+      snippets = boot.snippets;
       localShells = boot.localShells;
       terminalAdapters = boot.terminalAdapters;
       tunnels = boot.tunnels;
@@ -730,11 +845,16 @@ class WorkbenchController extends ChangeNotifier {
         unawaited(syncSystemClipboard(silent: true));
       }
     }
-    if (page == OrbitPage.workspace && next == OrbitPage.sftp && sftpDrawerOpen && _drawerTab != null) {
+    if (page == OrbitPage.workspace &&
+        next == OrbitPage.sftp &&
+        sftpDrawerOpen &&
+        _drawerTab != null) {
       activeSftpTabId = _drawerTab!.tabId;
     }
     page = next;
-    if (next == OrbitPage.workspace && sftpDrawerOpen && (_waitingDrawerPane != null || _drawerTab == null)) {
+    if (next == OrbitPage.workspace &&
+        sftpDrawerOpen &&
+        (_waitingDrawerPane != null || _drawerTab == null)) {
       unawaited(_followDrawerPane(focusedPane));
     }
     _syncVisibilities();
@@ -810,7 +930,9 @@ class WorkbenchController extends ChangeNotifier {
     bool preserveExistingSource = false,
     DateTime? copiedAt,
   }) {
-    if (_disposed || text.trim().isEmpty || text.length > maxClipboardEntryChars) {
+    if (_disposed ||
+        text.trim().isEmpty ||
+        text.length > maxClipboardEntryChars) {
       return null;
     }
     final now = copiedAt ?? DateTime.now();
@@ -818,7 +940,8 @@ class WorkbenchController extends ChangeNotifier {
     late final ClipboardEntryModel entry;
     if (existingIdx >= 0) {
       final prev = _clipboardHistory.removeAt(existingIdx);
-      final nextSource = preserveExistingSource || source == ClipboardEntrySource.system
+      final nextSource =
+          preserveExistingSource || source == ClipboardEntrySource.system
           ? prev.source
           : source;
       entry = prev.copyWith(copiedAt: now, source: nextSource);
@@ -865,7 +988,8 @@ class WorkbenchController extends ChangeNotifier {
     final selectedId = selectedClipboardEntryId;
     _clipboardHistory.removeWhere((e) => !e.pinned);
     if (_clipboardHistory.length == before) return;
-    if (selectedId != null && !_clipboardHistory.any((e) => e.id == selectedId)) {
+    if (selectedId != null &&
+        !_clipboardHistory.any((e) => e.id == selectedId)) {
       selectedClipboardEntryId = null;
     }
     _scheduleClipboardHistorySave();
@@ -930,7 +1054,8 @@ class WorkbenchController extends ChangeNotifier {
       return;
     }
     var insertAt = 0;
-    while (insertAt < _clipboardHistory.length && _clipboardHistory[insertAt].pinned) {
+    while (insertAt < _clipboardHistory.length &&
+        _clipboardHistory[insertAt].pinned) {
       insertAt++;
     }
     while (insertAt < _clipboardHistory.length &&
@@ -967,7 +1092,9 @@ class WorkbenchController extends ChangeNotifier {
         if (item is! Map) continue;
         final map = Map<String, dynamic>.from(item);
         final entry = ClipboardEntryModel.fromJson(map);
-        if (entry.id.isEmpty || entry.text.trim().isEmpty || entry.text.length > maxClipboardEntryChars) {
+        if (entry.id.isEmpty ||
+            entry.text.trim().isEmpty ||
+            entry.text.length > maxClipboardEntryChars) {
           continue;
         }
         if (seenTexts.add(entry.text)) {
@@ -1085,19 +1212,28 @@ class WorkbenchController extends ChangeNotifier {
         final visible = windowVisible;
         final updates = <Future<void>>[];
         for (final tab in tabs) {
-          final tabVisible = visible && page == OrbitPage.workspace && activeTabId == tab.tabId;
+          final tabVisible =
+              visible &&
+              page == OrbitPage.workspace &&
+              activeTabId == tab.tabId;
           for (final pane in tab.panes) {
             final sessionId = pane.sessionId;
-            if (pane._registeredSessionId != sessionId || pane._appliedVisibility == tabVisible) {
+            if (pane._registeredSessionId != sessionId ||
+                pane._appliedVisibility == tabVisible) {
               continue;
             }
             updates.add(
-              bridge.invoke('setTerminalVisibility', {
-                'sessionId': sessionId,
-                'visible': tabVisible,
-              }).then<void>((_) {
-                if (pane.sessionId == sessionId) pane._appliedVisibility = tabVisible;
-              }).catchError((_) {}),
+              bridge
+                  .invoke('setTerminalVisibility', {
+                    'sessionId': sessionId,
+                    'visible': tabVisible,
+                  })
+                  .then<void>((_) {
+                    if (pane.sessionId == sessionId) {
+                      pane._appliedVisibility = tabVisible;
+                    }
+                  })
+                  .catchError((_) {}),
             );
           }
         }
@@ -1136,14 +1272,36 @@ class WorkbenchController extends ChangeNotifier {
           final writer = clipboardWriter;
           if (writer != null) {
             unawaited(
-              writer(text).then((_) {
-                if (!_disposed) {
-                  _lastSeenSystemClipboardText = text;
-                  recordClipboardText(text, source: ClipboardEntrySource.terminal);
-                  showNotice('已复制 ${text.length} 个字符');
-                }
-              }).catchError((_) {}),
+              writer(text)
+                  .then((_) {
+                    if (!_disposed) {
+                      _lastSeenSystemClipboardText = text;
+                      recordClipboardText(
+                        text,
+                        source: ClipboardEntrySource.terminal,
+                      );
+                      showNotice('已复制 ${text.length} 个字符');
+                    }
+                  })
+                  .catchError((_) {}),
             );
+          }
+        }
+        break;
+      case 'terminalCwd':
+        final sid = event['sessionId'] as String?;
+        final cwd = event['cwd'] as String?;
+        if (sid != null &&
+            cwd != null &&
+            cwd.trim().isNotEmpty &&
+            sftpAutoFollowCwd &&
+            sftpDrawerOpen &&
+            activeSftpSshSessionId == sid &&
+            activeSftpSessionId != null) {
+          final normalized = cwd.trim();
+          if (normalized != sftpPath && normalized != _lastAutoFollowedCwd) {
+            _lastAutoFollowedCwd = normalized;
+            unawaited(refreshSftp(path: normalized));
           }
         }
         break;
@@ -1166,7 +1324,9 @@ class WorkbenchController extends ChangeNotifier {
             if (reason == 'auth-failed') {
               pendingPassword = PasswordPromptRequest(
                 title: pane.title,
-                subtitle: msg.isNotEmpty ? msg : '${pane.username}@${pane.address}:${pane.port}',
+                subtitle: msg.isNotEmpty
+                    ? msg
+                    : '${pane.username}@${pane.address}:${pane.port}',
                 hostId: pane.hostId,
                 address: pane.address,
                 port: pane.port,
@@ -1203,13 +1363,18 @@ class WorkbenchController extends ChangeNotifier {
               sftpTab.statusMessage = '';
               if (msg.isNotEmpty) {
                 sftpTab.error = msg;
-              } else if (sftpTab.error == null || sftpTab.error!.trim().isEmpty) {
-                sftpTab.error = state == 'exited' ? 'SSH 连接已关闭，SFTP 会话中断' : 'SFTP 连接失败';
+              } else if (sftpTab.error == null ||
+                  sftpTab.error!.trim().isEmpty) {
+                sftpTab.error = state == 'exited'
+                    ? 'SSH 连接已关闭，SFTP 会话中断'
+                    : 'SFTP 连接失败';
               }
               notifyListeners();
             } else if (sftpTab.ownsSshSession &&
                 sftpTab.isConnecting &&
-                (state == 'connecting' || state == 'verifying' || state == 'authenticating')) {
+                (state == 'connecting' ||
+                    state == 'verifying' ||
+                    state == 'authenticating')) {
               sftpTab.state = state;
               if (msg.isNotEmpty) sftpTab.statusMessage = msg;
               notifyListeners();
@@ -1227,11 +1392,15 @@ class WorkbenchController extends ChangeNotifier {
         final item = SftpTransferModel.fromJson(event);
         final previous = _transfers[item.transferId];
         if (previous == null) _transferOrder.add(item.transferId);
-        if (previous?.status == 'running') _runningSpeedBps -= previous!.speedBps;
+        if (previous?.status == 'running') {
+          _runningSpeedBps -= previous!.speedBps;
+        }
         if (item.status == 'running') _runningSpeedBps += item.speedBps;
         if (previous?.status == 'failed') _failedTransferCount--;
         if (item.status == 'failed') _failedTransferCount++;
-        if (item.direction == 'download' && item.status == 'completed' && previous?.status != 'completed') {
+        if (item.direction == 'download' &&
+            item.status == 'completed' &&
+            previous?.status != 'completed') {
           _completedDownloadRevision++;
         }
         _transfers[item.transferId] = item;
@@ -1260,7 +1429,8 @@ class WorkbenchController extends ChangeNotifier {
             _conflictQueue.removeWhere((c) => c.transferId == item.transferId);
             notifyListeners();
           }
-          if (item.direction == 'upload' && (item.status == 'completed' || item.status == 'cancelled')) {
+          if (item.direction == 'upload' &&
+              (item.status == 'completed' || item.status == 'cancelled')) {
             unawaited(cleanupStagedUploadFile(item.localPath));
           }
         }
@@ -1277,12 +1447,15 @@ class WorkbenchController extends ChangeNotifier {
         break;
       case 'tunnelStatus':
         final raw = event['status'];
-        final status = TunnelStatusModel.fromJson(raw is Map<String, dynamic> ? raw : event);
+        final status = TunnelStatusModel.fromJson(
+          raw is Map<String, dynamic> ? raw : event,
+        );
         final previous = _tunnelStatuses[status.tunnelId];
         if (_applyTunnelStatus(status)) {
           if (previous != null &&
               status.runId == previous.runId &&
-              status.state == 'running' && previous.isRunning &&
+              status.state == 'running' &&
+              previous.isRunning &&
               status.boundPort == previous.boundPort) {
             // Traffic updates only rebuild this row and the traffic summary.
             final stats = _tunnelStats[status.tunnelId];
@@ -1294,7 +1467,9 @@ class WorkbenchController extends ChangeNotifier {
           if (status.state == 'error' &&
               status.reason == 'auth-failed' &&
               !status.isMultiplexed) {
-            final rule = tunnels.where((t) => t.id == status.tunnelId).firstOrNull;
+            final rule = tunnels
+                .where((t) => t.id == status.tunnelId)
+                .firstOrNull;
             final host = hostById(rule?.hostId ?? status.hostId);
             if (rule != null && host != null) {
               pendingPassword = PasswordPromptRequest(
@@ -1375,9 +1550,12 @@ class WorkbenchController extends ChangeNotifier {
   Future<HostConnectivityTestResult> testHostConnectivity(
     Map<String, dynamic> input,
   ) async {
-    final raw = await bridge.invoke('testHostConnectivity', input) as Map<String, dynamic>;
+    final raw =
+        await bridge.invoke('testHostConnectivity', input)
+            as Map<String, dynamic>;
     final result = HostConnectivityTestResult.fromJson(raw);
-    if (result.hostKeyStatus == 'trusted' && input['trustFingerprint'] != null) {
+    if (result.hostKeyStatus == 'trusted' &&
+        input['trustFingerprint'] != null) {
       unawaited(refreshKnownHosts().catchError((_) {}));
     }
     return result;
@@ -1385,7 +1563,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> cancelHostConnectivityTest(String probeId) async {
     if (probeId.isEmpty) return;
-    await bridge.invoke('cancelHostConnectivityTest', {'probeId': probeId}).catchError((_) {});
+    await bridge
+        .invoke('cancelHostConnectivityTest', {'probeId': probeId})
+        .catchError((_) {});
   }
 
   Future<void> deleteHost(String id) async {
@@ -1439,16 +1619,25 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   Future<void> refreshInventory() async {
-    final rawHosts = await bridge.invoke('listHosts', const {}) as List<dynamic>;
-    final rawGroups = await bridge.invoke('listGroups', const {}) as List<dynamic>;
-    hosts = rawHosts.map((e) => HostModel.fromJson(e as Map<String, dynamic>)).toList();
-    groups = rawGroups.map((e) => HostGroupModel.fromJson(e as Map<String, dynamic>)).toList();
+    final rawHosts =
+        await bridge.invoke('listHosts', const {}) as List<dynamic>;
+    final rawGroups =
+        await bridge.invoke('listGroups', const {}) as List<dynamic>;
+    hosts = rawHosts
+        .map((e) => HostModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+    groups = rawGroups
+        .map((e) => HostGroupModel.fromJson(e as Map<String, dynamic>))
+        .toList();
     notifyListeners();
   }
 
   Future<void> refreshKnownHosts() async {
-    final raw = await bridge.invoke('listKnownHosts', const {}) as List<dynamic>;
-    knownHosts = raw.map((e) => KnownHostModel.fromJson(e as Map<String, dynamic>)).toList();
+    final raw =
+        await bridge.invoke('listKnownHosts', const {}) as List<dynamic>;
+    knownHosts = raw
+        .map((e) => KnownHostModel.fromJson(e as Map<String, dynamic>))
+        .toList();
     notifyListeners();
   }
 
@@ -1487,7 +1676,8 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   Future<void> importLegacyDb() async {
-    final res = await bridge.invoke('importLegacyDb', const {}) as Map<String, dynamic>;
+    final res =
+        await bridge.invoke('importLegacyDb', const {}) as Map<String, dynamic>;
     await refreshInventory();
     showNotice(
       '已导入 ${res['importedHosts']} 台主机、${res['importedGroups']} 个分组（跳过 ${res['skippedHosts']} 台已存在）',
@@ -1541,11 +1731,13 @@ class WorkbenchController extends ChangeNotifier {
     });
     for (final other in cascaded) {
       unawaited(
-        bridge.invoke('sftpResolveConflict', {
-          'promptId': other.promptId,
-          'decision': decision,
-          'applyAll': true,
-        }).catchError((_) {}),
+        bridge
+            .invoke('sftpResolveConflict', {
+              'promptId': other.promptId,
+              'decision': decision,
+              'applyAll': true,
+            })
+            .catchError((_) {}),
       );
     }
   }
@@ -1607,7 +1799,13 @@ class WorkbenchController extends ChangeNotifier {
     }
     if (req.hostId != null) {
       final host = hosts.firstWhere((h) => h.id == req.hostId);
-      await openHostTab(host, passwordOverride: password);
+      await openHostTab(
+        host,
+        passwordOverride: password,
+        adapter: req.adapter,
+        splitInActiveTab: req.splitInActiveTab,
+        splitAxis: req.splitAxis,
+      );
     } else if (req.address != null && req.username != null) {
       await openQuickConnect(
         username: req.username!,
@@ -1627,7 +1825,9 @@ class WorkbenchController extends ChangeNotifier {
     bool splitInActiveTab = false,
     Axis splitAxis = Axis.horizontal,
   }) async {
-    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+    if (host.auth == 'password' &&
+        !host.hasPassword &&
+        passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: host.name,
         subtitle: '${host.username}@${host.address}:${host.port}',
@@ -1635,6 +1835,9 @@ class WorkbenchController extends ChangeNotifier {
         address: host.address,
         port: host.port,
         username: host.username,
+        adapter: adapter,
+        splitInActiveTab: splitInActiveTab,
+        splitAxis: splitAxis,
       );
       notifyListeners();
       return;
@@ -1855,7 +2058,11 @@ class WorkbenchController extends ChangeNotifier {
     page = OrbitPage.workspace;
     _syncVisibilities();
     notifyListeners();
-    await _connectLocalPane(pane, cwdOverride: cwd, adapterSession: sessionName);
+    await _connectLocalPane(
+      pane,
+      cwdOverride: cwd,
+      adapterSession: sessionName,
+    );
   }
 
   Future<void> _connectLocalPane(
@@ -1885,7 +2092,11 @@ class WorkbenchController extends ChangeNotifier {
         'cols': initialSize.$1,
         'rows': initialSize.$2,
       });
-      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
       pane._registeredSessionId = attemptSid;
       pane._appliedSize = initialSize;
       if (pane.state != 'exited' && pane.state != 'error') {
@@ -1897,7 +2108,11 @@ class WorkbenchController extends ChangeNotifier {
       pane._appliedVisibility = null;
       _syncVisibilities();
     } catch (e) {
-      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
       pane.state = 'error';
       pane.statusMessage = e.toString().replaceFirst('Exception: ', '');
       notifyListeners();
@@ -1929,12 +2144,17 @@ class WorkbenchController extends ChangeNotifier {
         if (pane.hostId == null) 'username': pane.username,
         'password': ?passwordOverride,
         'mode': 'shell',
-        if (pane.adapterProfile != null) 'terminalAdapter': pane.adapterProfile!.id,
+        if (pane.adapterProfile != null)
+          'terminalAdapter': pane.adapterProfile!.id,
         if (pane.adapterProfile != null) 'adapterSession': pane.sessionId,
         'cols': initialSize.$1,
         'rows': initialSize.$2,
       });
-      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
       pane._registeredSessionId = attemptSid;
       pane._appliedSize = initialSize;
       if (pane.state != 'exited' && pane.state != 'error') {
@@ -1948,9 +2168,14 @@ class WorkbenchController extends ChangeNotifier {
       notifyListeners();
       pane._appliedVisibility = null;
       _syncVisibilities();
+      _syncMonitorTimer();
       await refreshInventory();
     } catch (e) {
-      if (_disposed || _findPaneById(pane.paneId) == null || pane.sessionId != attemptSid) return;
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
       pane.state = 'error';
       pane.statusMessage = e.toString().replaceFirst('Exception: ', '');
       notifyListeners();
@@ -1964,12 +2189,12 @@ class WorkbenchController extends ChangeNotifier {
     bool splitInActiveTab = false,
     Axis splitAxis = Axis.horizontal,
   }) => openHostTab(
-        host,
-        passwordOverride: passwordOverride,
-        adapter: adapter,
-        splitInActiveTab: splitInActiveTab,
-        splitAxis: splitAxis,
-      );
+    host,
+    passwordOverride: passwordOverride,
+    adapter: adapter,
+    splitInActiveTab: splitInActiveTab,
+    splitAxis: splitAxis,
+  );
 
   Future<void> reconnectPane(
     TerminalPaneState pane, {
@@ -1995,7 +2220,9 @@ class WorkbenchController extends ChangeNotifier {
   void activateTab(String tabId, {String? paneId}) {
     if (paneId != null) {
       final tab = _tabById(tabId);
-      if (tab != null && tab.focusedPaneId != paneId && tab.panes.any((pane) => pane.paneId == paneId)) {
+      if (tab != null &&
+          tab.focusedPaneId != paneId &&
+          tab.panes.any((pane) => pane.paneId == paneId)) {
         if (tabId == activeTabId && page == OrbitPage.workspace) {
           focusPane(tab, paneId);
           return;
@@ -2007,7 +2234,9 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   void restoreTabSelection(String? tabId, OrbitPage nextPage) {
-    final nextTabId = tabId == null || _tabById(tabId) != null ? tabId : activeTabId;
+    final nextTabId = tabId == null || _tabById(tabId) != null
+        ? tabId
+        : activeTabId;
     if (activeTabId == nextTabId && page == nextPage) return;
     activeTabId = nextTabId;
     page = nextPage;
@@ -2019,7 +2248,9 @@ class WorkbenchController extends ChangeNotifier {
   void reorderTab(String tabId, {String? targetTabId, bool after = false}) {
     if (tabId == targetTabId) return;
     final from = tabs.indexWhere((tab) => tab.tabId == tabId);
-    final target = targetTabId == null ? tabs.length : tabs.indexWhere((tab) => tab.tabId == targetTabId);
+    final target = targetTabId == null
+        ? tabs.length
+        : tabs.indexWhere((tab) => tab.tabId == targetTabId);
     if (from < 0 || target < 0) return;
     var to = target + (targetTabId != null && after ? 1 : 0);
     if (from < to) to--;
@@ -2034,8 +2265,7 @@ class WorkbenchController extends ChangeNotifier {
     String targetTabId,
     WorkspaceSplitSide side, {
     String? targetPaneId,
-  }) =>
-      _splitMove(data, targetTabId, side, targetPaneId) != null;
+  }) => _splitMove(data, targetTabId, side, targetPaneId) != null;
 
   _SplitMove? _splitMove(
     TerminalDragData data,
@@ -2046,7 +2276,8 @@ class WorkbenchController extends ChangeNotifier {
     final source = _tabById(data.tabId);
     final target = _tabById(targetTabId);
     if (source == null || target == null || target.panes.isEmpty) return null;
-    if (targetPaneId != null && !target.panes.any((p) => p.paneId == targetPaneId)) {
+    if (targetPaneId != null &&
+        !target.panes.any((p) => p.paneId == targetPaneId)) {
       return null;
     }
     final pane = data.paneId == null
@@ -2060,7 +2291,9 @@ class WorkbenchController extends ChangeNotifier {
       if (source.canAddPane) return null;
       if (source.splitAxis == side.axis) {
         final wouldSwap = (source.panes.first == pane) != side.before;
-        if (!wouldSwap || targetPaneId == null || targetPaneId == pane.paneId) return null;
+        if (!wouldSwap || targetPaneId == null || targetPaneId == pane.paneId) {
+          return null;
+        }
       }
     }
     return (source: source, target: target, pane: pane);
@@ -2075,7 +2308,9 @@ class WorkbenchController extends ChangeNotifier {
     final move = _splitMove(data, targetTabId, side, targetPaneId);
     if (move == null) return false;
     final (:source, :target, :pane) = move;
-    final ratio = source == target && target.splitAxis == side.axis ? 1 - target.splitRatio : 0.5;
+    final ratio = source == target && target.splitAxis == side.axis
+        ? 1 - target.splitRatio
+        : 0.5;
     if (source == target) {
       source.panes.remove(pane);
     } else {
@@ -2121,7 +2356,9 @@ class WorkbenchController extends ChangeNotifier {
       return;
     }
     tab.splitRatio = 0.5;
-    if (tab.focusedPaneId == pane.paneId) tab.focusedPaneId = tab.panes.first.paneId;
+    if (tab.focusedPaneId == pane.paneId) {
+      tab.focusedPaneId = tab.panes.first.paneId;
+    }
   }
 
   void _showMovedPane(WorkspaceTabState tab, TerminalPaneState pane) {
@@ -2164,7 +2401,11 @@ class WorkbenchController extends ChangeNotifier {
     if (cur == null || !cur.canAddPane) return;
     final src = cur.focusedPane;
     if (src.isLocal && src.localProfile != null) {
-      await openLocalShellTab(src.localProfile!, splitInActiveTab: true, splitAxis: axis);
+      await openLocalShellTab(
+        src.localProfile!,
+        splitInActiveTab: true,
+        splitAxis: axis,
+      );
       return;
     }
     if (src.hostId != null) {
@@ -2227,7 +2468,9 @@ class WorkbenchController extends ChangeNotifier {
     final previousFocus = focusedPane;
     final tab = tabs.removeAt(idx);
     if (activeTabId == tabId) {
-      activeTabId = tabs.isNotEmpty ? tabs[(idx - 1).clamp(0, tabs.length - 1)].tabId : null;
+      activeTabId = tabs.isNotEmpty
+          ? tabs[(idx - 1).clamp(0, tabs.length - 1)].tabId
+          : null;
     }
     final sessionIds = tab.panes.map((p) => p.sessionId).toList();
     var drawerCleared = false;
@@ -2246,7 +2489,9 @@ class WorkbenchController extends ChangeNotifier {
     _syncVisibilities();
     notifyListeners();
     for (final sid in sessionIds) {
-      await bridge.invoke('closeSession', {'sessionId': sid}).catchError((_) {});
+      await bridge
+          .invoke('closeSession', {'sessionId': sid})
+          .catchError((_) {});
     }
   }
 
@@ -2257,20 +2502,66 @@ class WorkbenchController extends ChangeNotifier {
     bool scrollToBottom = true,
   }) {
     if (data.isEmpty) return Future.value();
+    final encoded = utf8.encode(data);
+    final original = bridge.supportsBinaryInput ? null : data;
+
+    if (sftpAutoFollowCwd &&
+        sftpDrawerOpen &&
+        activeSftpSshSessionId == sessionId &&
+        (data.contains('\r') || data.contains('\n'))) {
+      _cwdFollowTimer?.cancel();
+      _cwdFollowTimer = Timer(const Duration(milliseconds: 450), () {
+        if (_disposed || !sftpAutoFollowCwd || !sftpDrawerOpen) return;
+        if (activeSftpSshSessionId != sessionId) return;
+        unawaited(_pollTerminalCwdForSftp(sessionId));
+      });
+    }
+
+    if (broadcastEnabled && broadcastSessionIds.contains(sessionId)) {
+      final targets = broadcastSessionIds
+          .where((id) => _findPaneBySessionId(id)?.state == 'running')
+          .toList();
+      if (targets.isNotEmpty) {
+        return Future.wait([
+          for (final targetId in targets)
+            _enqueueTerminalInput(
+              targetId,
+              encoded,
+              originalText: original,
+              clearSelection: clearSelection,
+              scrollToBottom: scrollToBottom,
+            ),
+        ]).then((_) {});
+      }
+    }
+
     return _enqueueTerminalInput(
       sessionId,
-      utf8.encode(data),
-      originalText: bridge.supportsBinaryInput ? null : data,
+      encoded,
+      originalText: original,
       clearSelection: clearSelection,
       scrollToBottom: scrollToBottom,
     );
   }
 
   Future<void> sendInputBytes(String sessionId, List<int> data) {
-    if (data.isEmpty || (data is! Uint8List && data.any((byte) => byte < 0 || byte > 255))) {
+    if (data.isEmpty ||
+        (data is! Uint8List && data.any((byte) => byte < 0 || byte > 255))) {
       return Future.value();
     }
-    return _enqueueTerminalInput(sessionId, Uint8List.fromList(data), scrollToBottom: false);
+    final bytes = Uint8List.fromList(data);
+    if (broadcastEnabled && broadcastSessionIds.contains(sessionId)) {
+      final targets = broadcastSessionIds
+          .where((id) => _findPaneBySessionId(id)?.state == 'running')
+          .toList();
+      if (targets.isNotEmpty) {
+        return Future.wait([
+          for (final targetId in targets)
+            _enqueueTerminalInput(targetId, bytes, scrollToBottom: false),
+        ]).then((_) {});
+      }
+    }
+    return _enqueueTerminalInput(sessionId, bytes, scrollToBottom: false);
   }
 
   Future<void> _enqueueTerminalInput(
@@ -2282,7 +2573,9 @@ class WorkbenchController extends ChangeNotifier {
   }) {
     final byteCount = bytes.length;
     final pane = _findPaneBySessionId(sessionId);
-    if (pane == null || pane.state != 'running' || pane._registeredSessionId != sessionId) {
+    if (pane == null ||
+        pane.state != 'running' ||
+        pane._registeredSessionId != sessionId) {
       return Future.value();
     }
     if (pane._pendingInputBytes + byteCount > 2 * 1024 * 1024) {
@@ -2292,7 +2585,11 @@ class WorkbenchController extends ChangeNotifier {
     pane._pendingInputBytes += byteCount;
     return pane._inputTail = pane._inputTail.then((_) async {
       try {
-        if (_disposed || _findPaneBySessionId(sessionId) != pane || pane.state != 'running') return;
+        if (_disposed ||
+            _findPaneBySessionId(sessionId) != pane ||
+            pane.state != 'running') {
+          return;
+        }
         await bridge.sendTerminalBytes(
           sessionId,
           bytes,
@@ -2301,7 +2598,9 @@ class WorkbenchController extends ChangeNotifier {
           scrollToBottom: scrollToBottom,
         );
       } catch (error) {
-        if (!_disposed && _findPaneBySessionId(sessionId) == pane && pane.state == 'running') {
+        if (!_disposed &&
+            _findPaneBySessionId(sessionId) == pane &&
+            pane.state == 'running') {
           pane.state = 'error';
           pane.statusMessage = '终端输入未完整写入：$error';
           notifyListeners();
@@ -2326,7 +2625,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> _syncPaneSize(TerminalPaneState pane) async {
     final sid = pane.sessionId;
-    if (pane._registeredSessionId != sid || pane._resizingSessionId == sid) return;
+    if (pane._registeredSessionId != sid || pane._resizingSessionId == sid) {
+      return;
+    }
     pane._resizingSessionId = sid;
     try {
       while (!_disposed && _findPaneBySessionId(sid) == pane) {
@@ -2348,22 +2649,30 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   Future<void> scrollTerminal(String sessionId, int deltaLines) async {
-    await bridge.invoke('scrollTerminal', {
-      'sessionId': sessionId,
-      'deltaLines': deltaLines,
-    }).catchError((_) {});
+    await bridge
+        .invoke('scrollTerminal', {
+          'sessionId': sessionId,
+          'deltaLines': deltaLines,
+        })
+        .catchError((_) {});
   }
 
   Future<void> scrollTerminalToBottom(String sessionId) async {
-    await bridge.invoke('scrollTerminal', {'sessionId': sessionId, 'toBottom': true}).catchError((_) {});
+    await bridge
+        .invoke('scrollTerminal', {'sessionId': sessionId, 'toBottom': true})
+        .catchError((_) {});
   }
 
   Future<void> clearTerminal(String sessionId) async {
-    await bridge.invoke('clearTerminal', {'sessionId': sessionId}).catchError((_) {});
+    await bridge
+        .invoke('clearTerminal', {'sessionId': sessionId})
+        .catchError((_) {});
   }
 
   Future<void> resetTerminal(String sessionId) async {
-    await bridge.invoke('resetTerminal', {'sessionId': sessionId}).catchError((_) {});
+    await bridge
+        .invoke('resetTerminal', {'sessionId': sessionId})
+        .catchError((_) {});
   }
 
   Future<void> _enqueueSelectionOp(
@@ -2379,25 +2688,31 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> selectAllTerminal(String sessionId) {
     _pendingDragSelections.remove(sessionId);
     return _enqueueSelectionOp(sessionId, () async {
-      await bridge.invoke('selectAllTerminal', {'sessionId': sessionId}).catchError((_) {});
+      await bridge
+          .invoke('selectAllTerminal', {'sessionId': sessionId})
+          .catchError((_) {});
     });
   }
 
   Future<void> selectTerminalWord(String sessionId, int row, int col) {
     _pendingDragSelections.remove(sessionId);
     return _enqueueSelectionOp(sessionId, () async {
-      await bridge.invoke('selectTerminalWord', {
-        'sessionId': sessionId,
-        'row': row,
-        'col': col,
-      }).catchError((_) {});
+      await bridge
+          .invoke('selectTerminalWord', {
+            'sessionId': sessionId,
+            'row': row,
+            'col': col,
+          })
+          .catchError((_) {});
     });
   }
 
   Future<void> selectTerminalLine(String sessionId, int row) {
     _pendingDragSelections.remove(sessionId);
     return _enqueueSelectionOp(sessionId, () async {
-      await bridge.invoke('selectTerminalLine', {'sessionId': sessionId, 'row': row}).catchError((_) {});
+      await bridge
+          .invoke('selectTerminalLine', {'sessionId': sessionId, 'row': row})
+          .catchError((_) {});
     });
   }
 
@@ -2418,13 +2733,15 @@ class WorkbenchController extends ChangeNotifier {
         while (true) {
           final next = _pendingDragSelections.remove(sessionId);
           if (next == null) break;
-          await bridge.invoke('setTerminalSelection', {
-            'sessionId': sessionId,
-            'startRow': next.$1,
-            'startCol': next.$2,
-            'endRow': next.$3,
-            'endCol': next.$4,
-          }).catchError((_) {});
+          await bridge
+              .invoke('setTerminalSelection', {
+                'sessionId': sessionId,
+                'startRow': next.$1,
+                'startCol': next.$2,
+                'endRow': next.$3,
+                'endCol': next.$4,
+              })
+              .catchError((_) {});
         }
       } finally {
         _drainingDragSelections.remove(sessionId);
@@ -2435,19 +2752,25 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> clearSelection(String sessionId) {
     _pendingDragSelections.remove(sessionId);
     return _enqueueSelectionOp(sessionId, () async {
-      await bridge.invoke('clearTerminalSelection', {'sessionId': sessionId}).catchError((_) {});
+      await bridge
+          .invoke('clearTerminalSelection', {'sessionId': sessionId})
+          .catchError((_) {});
     });
   }
 
   Future<String> extractSelection(String sessionId) async {
     final pane = _findPaneBySessionId(sessionId);
-    if (pane != null && pane.state != 'running' && pane.state != 'exited') return '';
+    if (pane != null && pane.state != 'running' && pane.state != 'exited') {
+      return '';
+    }
     final pending = _selectionChains[sessionId];
     if (pending != null) {
       await pending.catchError((_) {});
     }
     try {
-      final raw = await bridge.invoke('extractSelection', {'sessionId': sessionId}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('extractSelection', {'sessionId': sessionId})
+              as Map<String, dynamic>;
       return raw['text'] as String? ?? '';
     } catch (_) {
       return '';
@@ -2530,7 +2853,10 @@ class WorkbenchController extends ChangeNotifier {
     final sequence = ++pane._searchSequence;
     pane.searchPattern = pattern;
     bool current() =>
-        !_disposed && sequence == pane._searchSequence && pane.sessionId == sid && _findPaneBySessionId(sid) == pane;
+        !_disposed &&
+        sequence == pane._searchSequence &&
+        pane.sessionId == sid &&
+        _findPaneBySessionId(sid) == pane;
     if (debounce && pattern.isNotEmpty) {
       await Future<void>.delayed(const Duration(milliseconds: 90));
     }
@@ -2567,10 +2893,15 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> toggleSftpDrawer({TerminalPaneState? pane}) async {
     // Clicking the folder button of the pane already shown in the drawer closes it;
     // clicking a different pane switches the drawer to that pane.
-    final showsThisPane = pane != null && sftpDrawerOpen && activeSftpSshSessionId == pane.sessionId;
+    final showsThisPane =
+        pane != null &&
+        sftpDrawerOpen &&
+        activeSftpSshSessionId == pane.sessionId;
     sftpDrawerOpen = pane == null ? !sftpDrawerOpen : !showsThisPane;
     if (sftpDrawerOpen) {
       tunnelDrawerOpen = false;
+      tmuxDrawerOpen = false;
+      monitorDrawerOpen = false;
     }
     if (pane != null && sftpDrawerOpen) {
       final prevPage = page;
@@ -2620,7 +2951,8 @@ class WorkbenchController extends ChangeNotifier {
         final parentDir = idx <= 0 ? '/' : remoteFilePath.substring(0, idx);
         for (final ft in sftpTabs) {
           if (ft.sftpSessionId == sftpSessionId &&
-              (ft.currentPath == parentDir || remoteFilePath.startsWith('${ft.currentPath}/'))) {
+              (ft.currentPath == parentDir ||
+                  remoteFilePath.startsWith('${ft.currentPath}/'))) {
             unawaited(refreshSftpTab(tabId: ft.tabId, silent: true));
           }
         }
@@ -2652,7 +2984,10 @@ class WorkbenchController extends ChangeNotifier {
   }) async {
     final existing = sftpTabs
         .where(
-          (tab) => tab.ownsSshSession && tab.host?.id == host.id && (tab.state == 'running' || tab.isConnecting),
+          (tab) =>
+              tab.ownsSshSession &&
+              tab.host?.id == host.id &&
+              (tab.state == 'running' || tab.isConnecting),
         )
         .firstOrNull;
     if (existing != null) {
@@ -2663,7 +2998,9 @@ class WorkbenchController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+    if (host.auth == 'password' &&
+        !host.hasPassword &&
+        passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: 'SFTP · ${host.name}',
         subtitle: '${host.username}@${host.address}:${host.port}',
@@ -2740,7 +3077,9 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> sftpMkdir(String name) async {
     final sftpId = activeSftpSessionId;
     if (sftpId == null || name.trim().isEmpty) return;
-    final target = sftpPath == '/' ? '/${name.trim()}' : '$sftpPath/${name.trim()}';
+    final target = sftpPath == '/'
+        ? '/${name.trim()}'
+        : '$sftpPath/${name.trim()}';
     await bridge.invoke('sftpMkdir', {'sftpSessionId': sftpId, 'path': target});
     if (activeSftpSessionId == sftpId) await refreshSftp();
   }
@@ -2753,10 +3092,12 @@ class WorkbenchController extends ChangeNotifier {
       throw Exception('文件名称不能包含路径分隔符');
     }
     final target = sftpPath == '/' ? '/$clean' : '$sftpPath/$clean';
-    final raw = await bridge.invoke('sftpCreateFile', {
-      'sftpSessionId': sftpId,
-      'path': target,
-    }) as Map<String, dynamic>;
+    final raw =
+        await bridge.invoke('sftpCreateFile', {
+              'sftpSessionId': sftpId,
+              'path': target,
+            })
+            as Map<String, dynamic>;
     if (activeSftpSessionId == sftpId) await refreshSftp();
     return SftpEntryModel.fromJson(raw);
   }
@@ -2779,7 +3120,9 @@ class WorkbenchController extends ChangeNotifier {
     if (sftpId == null || newName.trim().isEmpty) return;
     final idx = oldPath.lastIndexOf('/');
     final parent = idx <= 0 ? '/' : oldPath.substring(0, idx);
-    final nextPath = parent == '/' ? '/${newName.trim()}' : '$parent/${newName.trim()}';
+    final nextPath = parent == '/'
+        ? '/${newName.trim()}'
+        : '$parent/${newName.trim()}';
     await bridge.invoke('sftpRename', {
       'sftpSessionId': sftpId,
       'oldPath': oldPath,
@@ -2884,7 +3227,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> setSftpSpeedLimitLive(int bps) async {
     unawaited(
-      bridge.invoke('sftpSetSpeedLimit', {'speedLimitBps': bps}).catchError((_) {}),
+      bridge
+          .invoke('sftpSetSpeedLimit', {'speedLimitBps': bps})
+          .catchError((_) {}),
     );
     await updatePreferences(preferences.copyWith(sftpSpeedLimitBps: bps));
   }
@@ -2962,7 +3307,9 @@ class WorkbenchController extends ChangeNotifier {
   }) async {
     page = OrbitPage.sftp;
     _syncVisibilities();
-    if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+    if (host.auth == 'password' &&
+        !host.hasPassword &&
+        passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: 'SFTP · ${host.name}',
         subtitle: '${host.username}@${host.address}:${host.port}',
@@ -3013,7 +3360,9 @@ class WorkbenchController extends ChangeNotifier {
     page = OrbitPage.sftp;
     _syncVisibilities();
 
-    final cleanTitle = (name != null && name.trim().isNotEmpty) ? name.trim() : '$username@$address';
+    final cleanTitle = (name != null && name.trim().isNotEmpty)
+        ? name.trim()
+        : '$username@$address';
     final tab = SftpTabState(
       tabId: _nextId('ftab'),
       title: cleanTitle,
@@ -3054,11 +3403,15 @@ class WorkbenchController extends ChangeNotifier {
     String title,
     TerminalPaneState? pane,
   ) {
-    final host = pane?.hostId == null ? null : hosts.where((h) => h.id == pane!.hostId).firstOrNull;
+    final host = pane?.hostId == null
+        ? null
+        : hosts.where((h) => h.id == pane!.hostId).firstOrNull;
     final tab = SftpTabState(
       tabId: _nextId('ftab'),
       title: title,
-      subtitle: pane == null ? title : '${pane.username}@${pane.address}:${pane.port}',
+      subtitle: pane == null
+          ? title
+          : '${pane.username}@${pane.address}:${pane.port}',
       sourceKind: 'terminal',
       sshSessionId: sshSessionId,
       host: host,
@@ -3095,9 +3448,13 @@ class WorkbenchController extends ChangeNotifier {
         'mode': 'sftp',
       });
       if (_disposed) return;
-      if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != seq || tab.sshSessionId != attemptSshId) {
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != seq ||
+          tab.sshSessionId != attemptSshId) {
         unawaited(
-          bridge.invoke('closeSession', {'sessionId': attemptSshId}).catchError((_) {}),
+          bridge
+              .invoke('closeSession', {'sessionId': attemptSshId})
+              .catchError((_) {}),
         );
         return;
       }
@@ -3107,14 +3464,17 @@ class WorkbenchController extends ChangeNotifier {
       await _attachSftpChannelToTab(tab, seq);
     } catch (e) {
       if (_disposed) return;
-      if (_findSftpTabById(tab.tabId) == null || tab.sshSessionId != attemptSshId) {
+      if (_findSftpTabById(tab.tabId) == null ||
+          tab.sshSessionId != attemptSshId) {
         return;
       }
       final errMsg = e.toString().replaceFirst('Exception: ', '').trim();
       if (tab.connectSeq != seq) {
         if (tab.state == 'error' &&
             errMsg.isNotEmpty &&
-            (tab.error == null || tab.error!.trim().isEmpty || tab.error == 'SFTP 连接失败')) {
+            (tab.error == null ||
+                tab.error!.trim().isEmpty ||
+                tab.error == 'SFTP 连接失败')) {
           tab.error = errMsg;
           notifyListeners();
         }
@@ -3135,10 +3495,14 @@ class WorkbenchController extends ChangeNotifier {
     tab.statusMessage = '正在初始化 SFTP 子系统...';
     notifyListeners();
     try {
-      final res = await bridge.invoke('openSftp', {'sshSessionId': tab.sshSessionId}) as Map<String, dynamic>;
+      final res =
+          await bridge.invoke('openSftp', {'sshSessionId': tab.sshSessionId})
+              as Map<String, dynamic>;
       if (_disposed) return;
       if (_findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) {
-        await bridge.invoke('closeSftp', {'sftpSessionId': res['sftpSessionId']}).catchError((_) {});
+        await bridge
+            .invoke('closeSftp', {'sftpSessionId': res['sftpSessionId']})
+            .catchError((_) {});
         return;
       }
       tab.sftpSessionId = res['sftpSessionId'] as String;
@@ -3146,11 +3510,17 @@ class WorkbenchController extends ChangeNotifier {
       tab.statusMessage = '';
       final resolvedHome = res['home'] as String? ?? '/';
       final desired =
-          (tab.initialPath.trim().isNotEmpty && tab.initialPath.trim() != '~') ? tab.initialPath.trim() : resolvedHome;
+          (tab.initialPath.trim().isNotEmpty && tab.initialPath.trim() != '~')
+          ? tab.initialPath.trim()
+          : resolvedHome;
       tab.currentPath = desired;
       await refreshSftpTab(tabId: tab.tabId, path: desired);
     } catch (e) {
-      if (_disposed || _findSftpTabById(tab.tabId) == null || tab.connectSeq != connectSeq) return;
+      if (_disposed ||
+          _findSftpTabById(tab.tabId) == null ||
+          tab.connectSeq != connectSeq) {
+        return;
+      }
       final errMsg = e.toString().replaceFirst('Exception: ', '').trim();
       tab.state = 'error';
       tab.loading = false;
@@ -3158,7 +3528,9 @@ class WorkbenchController extends ChangeNotifier {
       tab.error = errMsg.isNotEmpty ? errMsg : '无法启动 SFTP 子系统';
       if (tab.ownsSshSession) {
         unawaited(
-          bridge.invoke('closeSession', {'sessionId': tab.sshSessionId}).catchError((_) {}),
+          bridge
+              .invoke('closeSession', {'sessionId': tab.sshSessionId})
+              .catchError((_) {}),
         );
       }
       notifyListeners();
@@ -3177,7 +3549,9 @@ class WorkbenchController extends ChangeNotifier {
       ++tab.connectSeq;
       ++tab.listSeq;
       unawaited(
-        bridge.invoke('closeSession', {'sessionId': oldSshId}).catchError((_) {}),
+        bridge
+            .invoke('closeSession', {'sessionId': oldSshId})
+            .catchError((_) {}),
       );
       tab.sshSessionId = _nextId('sftp-page-ssh');
       await _connectSftpTab(tab, passwordOverride: passwordOverride);
@@ -3192,7 +3566,8 @@ class WorkbenchController extends ChangeNotifier {
         notifyListeners();
         await _attachSftpChannelToTab(tab, seq);
       } else if (tab.host != null) {
-        final latest = hosts.where((h) => h.id == tab.host!.id).firstOrNull ?? tab.host!;
+        final latest =
+            hosts.where((h) => h.id == tab.host!.id).firstOrNull ?? tab.host!;
         await closeSftpTab(tabId);
         await openSftpHostTab(latest, passwordOverride: passwordOverride);
       } else {
@@ -3214,7 +3589,9 @@ class WorkbenchController extends ChangeNotifier {
     ++tab.listSeq;
     _removeTrust(tab.sshSessionId);
     if (activeSftpTabId == tabId) {
-      activeSftpTabId = sftpTabs.isNotEmpty ? sftpTabs[(idx - 1).clamp(0, sftpTabs.length - 1)].tabId : null;
+      activeSftpTabId = sftpTabs.isNotEmpty
+          ? sftpTabs[(idx - 1).clamp(0, sftpTabs.length - 1)].tabId
+          : null;
     }
 
     final sftpId = tab.sftpSessionId;
@@ -3222,7 +3599,9 @@ class WorkbenchController extends ChangeNotifier {
       for (final item in transfers.values) {
         if (item.sessionId == sftpId && item.isActive) {
           unawaited(
-            bridge.invoke('sftpCancelTransfer', {'transferId': item.transferId}).catchError((_) {}),
+            bridge
+                .invoke('sftpCancelTransfer', {'transferId': item.transferId})
+                .catchError((_) {}),
           );
         }
       }
@@ -3230,9 +3609,13 @@ class WorkbenchController extends ChangeNotifier {
     notifyListeners();
 
     if (tab.ownsSshSession) {
-      await bridge.invoke('closeSession', {'sessionId': tab.sshSessionId}).catchError((_) {});
+      await bridge
+          .invoke('closeSession', {'sessionId': tab.sshSessionId})
+          .catchError((_) {});
     } else if (sftpId != null) {
-      await bridge.invoke('closeSftp', {'sftpSessionId': sftpId}).catchError((_) {});
+      await bridge
+          .invoke('closeSftp', {'sftpSessionId': sftpId})
+          .catchError((_) {});
     }
   }
 
@@ -3257,10 +3640,12 @@ class WorkbenchController extends ChangeNotifier {
     }
 
     try {
-      final raw = await bridge.invoke('sftpList', {
-        'sftpSessionId': sftpId,
-        'path': targetPath,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('sftpList', {
+                'sftpSessionId': sftpId,
+                'path': targetPath,
+              })
+              as Map<String, dynamic>;
       if (_disposed ||
           _findSftpTabById(tab.tabId) == null ||
           tab.connectSeq != connSeq ||
@@ -3269,7 +3654,10 @@ class WorkbenchController extends ChangeNotifier {
         return;
       }
       final res = SftpListResultModel.fromJson(raw);
-      if (recordHistory && previousPath.isNotEmpty && previousPath != '~' && res.path != previousPath) {
+      if (recordHistory &&
+          previousPath.isNotEmpty &&
+          previousPath != '~' &&
+          res.path != previousPath) {
         if (tab.backStack.lastOrNull != previousPath) {
           tab.backStack.add(previousPath);
           if (tab.backStack.length > 50) tab.backStack.removeAt(0);
@@ -3297,7 +3685,10 @@ class WorkbenchController extends ChangeNotifier {
         tab.error = e.toString().replaceFirst('Exception: ', '');
       }
     } finally {
-      if (!_disposed && _findSftpTabById(tab.tabId) != null && tab.connectSeq == connSeq && tab.listSeq == reqSeq) {
+      if (!_disposed &&
+          _findSftpTabById(tab.tabId) != null &&
+          tab.connectSeq == connSeq &&
+          tab.listSeq == reqSeq) {
         tab.loading = false;
         notifyListeners();
       }
@@ -3328,11 +3719,18 @@ class WorkbenchController extends ChangeNotifier {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
     final clean = name.trim();
-    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        clean.isEmpty) {
+      return;
+    }
     if (clean.contains('/') || clean.contains('\\')) {
       throw Exception('目录名称不能包含路径分隔符');
     }
-    final target = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
+    final target = tab.currentPath == '/'
+        ? '/$clean'
+        : '${tab.currentPath}/$clean';
     await bridge.invoke('sftpMkdir', {'sftpSessionId': sftpId, 'path': target});
     await refreshSftpTab(tabId: tab.tabId);
   }
@@ -3341,15 +3739,24 @@ class WorkbenchController extends ChangeNotifier {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
     final clean = name.trim();
-    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return null;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        clean.isEmpty) {
+      return null;
+    }
     if (clean.contains('/') || clean.contains('\\')) {
       throw Exception('文件名称不能包含路径分隔符');
     }
-    final target = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
-    final raw = await bridge.invoke('sftpCreateFile', {
-      'sftpSessionId': sftpId,
-      'path': target,
-    }) as Map<String, dynamic>;
+    final target = tab.currentPath == '/'
+        ? '/$clean'
+        : '${tab.currentPath}/$clean';
+    final raw =
+        await bridge.invoke('sftpCreateFile', {
+              'sftpSessionId': sftpId,
+              'path': target,
+            })
+            as Map<String, dynamic>;
     await refreshSftpTab(tabId: tab.tabId);
     return SftpEntryModel.fromJson(raw);
   }
@@ -3358,13 +3765,19 @@ class WorkbenchController extends ChangeNotifier {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
     final clean = linkName.trim();
-    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty || targetPath.trim().isEmpty) {
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        clean.isEmpty ||
+        targetPath.trim().isEmpty) {
       return;
     }
     if (clean.contains('/') || clean.contains('\\')) {
       throw Exception('链接名称不能包含路径分隔符');
     }
-    final linkFull = tab.currentPath == '/' ? '/$clean' : '${tab.currentPath}/$clean';
+    final linkFull = tab.currentPath == '/'
+        ? '/$clean'
+        : '${tab.currentPath}/$clean';
     await bridge.invoke('sftpCreateSymlink', {
       'sftpSessionId': sftpId,
       'linkPath': linkFull,
@@ -3377,7 +3790,12 @@ class WorkbenchController extends ChangeNotifier {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
     final clean = newName.trim();
-    if (tab == null || sftpId == null || tab.state != 'running' || clean.isEmpty) return;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        clean.isEmpty) {
+      return;
+    }
     if (clean == entry.name) return;
     if (clean.contains('/') || clean.contains('\\')) {
       throw Exception('名称不能包含路径分隔符');
@@ -3408,7 +3826,12 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> sftpTabDelete(List<SftpEntryModel> entries) async {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
-    if (tab == null || sftpId == null || tab.state != 'running' || entries.isEmpty) return;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        entries.isEmpty) {
+      return;
+    }
     for (final entry in entries) {
       await bridge.invoke('sftpDelete', {
         'sftpSessionId': sftpId,
@@ -3425,7 +3848,12 @@ class WorkbenchController extends ChangeNotifier {
   }) async {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
-    if (tab == null || sftpId == null || tab.state != 'running' || localPaths.isEmpty) return;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        localPaths.isEmpty) {
+      return;
+    }
     transferQueueOpen = true;
     _transferUpdates.value++;
     final res = await bridge.invoke('sftpUpload', {
@@ -3449,7 +3877,12 @@ class WorkbenchController extends ChangeNotifier {
   ) async {
     final tab = activeSftpTab;
     final sftpId = tab?.sftpSessionId;
-    if (tab == null || sftpId == null || tab.state != 'running' || entries.isEmpty) return;
+    if (tab == null ||
+        sftpId == null ||
+        tab.state != 'running' ||
+        entries.isEmpty) {
+      return;
+    }
     transferQueueOpen = true;
     _transferUpdates.value++;
     final res = await bridge.invoke('sftpDownload', {
@@ -3480,7 +3913,8 @@ class WorkbenchController extends ChangeNotifier {
     return sftpTargetTitle.isNotEmpty ? sftpTargetTitle : 'global';
   }
 
-  List<String> bookmarksForKey(String key) => List.unmodifiable(preferences.sftpBookmarks[key] ?? const <String>[]);
+  List<String> bookmarksForKey(String key) =>
+      List.unmodifiable(preferences.sftpBookmarks[key] ?? const <String>[]);
 
   bool isPathBookmarked(String key, String remotePath) =>
       (preferences.sftpBookmarks[key] ?? const <String>[]).contains(remotePath);
@@ -3489,7 +3923,8 @@ class WorkbenchController extends ChangeNotifier {
     final clean = remotePath.trim();
     if (clean.isEmpty) return;
     final nextMap = <String, List<String>>{
-      for (final entry in preferences.sftpBookmarks.entries) entry.key: List<String>.from(entry.value),
+      for (final entry in preferences.sftpBookmarks.entries)
+        entry.key: List<String>.from(entry.value),
     };
     final list = nextMap.putIfAbsent(key, () => <String>[]);
     final removed = list.remove(clean);
@@ -3507,12 +3942,14 @@ class WorkbenchController extends ChangeNotifier {
     int? maxBytes,
     bool tailMode = false,
   }) async {
-    final raw = await bridge.invoke('sftpReadPreview', {
-      'sftpSessionId': sftpSessionId,
-      'path': path,
-      'maxBytes': ?maxBytes,
-      'tailMode': tailMode,
-    }) as Map<String, dynamic>;
+    final raw =
+        await bridge.invoke('sftpReadPreview', {
+              'sftpSessionId': sftpSessionId,
+              'path': path,
+              'maxBytes': ?maxBytes,
+              'tailMode': tailMode,
+            })
+            as Map<String, dynamic>;
     return SftpFilePreviewModel.fromJson(raw);
   }
 
@@ -3523,13 +3960,15 @@ class WorkbenchController extends ChangeNotifier {
     int? expectedMtime,
     bool force = false,
   }) async {
-    final raw = await bridge.invoke('sftpWriteFile', {
-      'sftpSessionId': sftpSessionId,
-      'path': path,
-      'content': content,
-      'expectedMtime': ?expectedMtime,
-      'force': force,
-    }) as Map<String, dynamic>;
+    final raw =
+        await bridge.invoke('sftpWriteFile', {
+              'sftpSessionId': sftpSessionId,
+              'path': path,
+              'content': content,
+              'expectedMtime': ?expectedMtime,
+              'force': force,
+            })
+            as Map<String, dynamic>;
     final entry = SftpEntryModel.fromJson(raw);
     _scheduleUploadDirRefresh(sftpSessionId, path);
     return entry;
@@ -3546,13 +3985,17 @@ class WorkbenchController extends ChangeNotifier {
       entry.name,
     );
     final localDir = localFile.parent.path;
-    final res = await bridge.invoke('sftpDownload', {
-      'sftpSessionId': sftpSessionId,
-      'remotePaths': [entry.path],
-      'localDir': localDir,
-      'conflictDecision': 'overwrite',
-    }) as Map<String, dynamic>;
-    final ids = (res['transferIds'] as List<dynamic>? ?? const []).map((e) => '$e').toList();
+    final res =
+        await bridge.invoke('sftpDownload', {
+              'sftpSessionId': sftpSessionId,
+              'remotePaths': [entry.path],
+              'localDir': localDir,
+              'conflictDecision': 'overwrite',
+            })
+            as Map<String, dynamic>;
+    final ids = (res['transferIds'] as List<dynamic>? ?? const [])
+        .map((e) => '$e')
+        .toList();
     if (ids.isNotEmpty) {
       final tid = ids.first;
       final existing = _transfers[tid];
@@ -3616,7 +4059,8 @@ class WorkbenchController extends ChangeNotifier {
         if (!await targetFile.exists()) return;
         final nextStat = await targetFile.stat();
         final nextMs = nextStat.modified.millisecondsSinceEpoch;
-        if (nextMs <= watch.lastUploadedMtimeMs && nextStat.size == watch.lastUploadedSize) {
+        if (nextMs <= watch.lastUploadedMtimeMs &&
+            nextStat.size == watch.lastUploadedSize) {
           return;
         }
         watch.uploading = true;
@@ -3674,7 +4118,9 @@ class WorkbenchController extends ChangeNotifier {
           port: pane.port,
         );
         final created = focusedPane;
-        if (created != null && created.state == 'running' && remotePath != '~') {
+        if (created != null &&
+            created.state == 'running' &&
+            remotePath != '~') {
           await sendInput(
             created.sessionId,
             'cd -- ${quotePosixShellArg(remotePath)}\r',
@@ -3701,7 +4147,9 @@ class WorkbenchController extends ChangeNotifier {
     final sshId = activeSftpSshSessionId ?? focusedPane?.sessionId;
     if (sshId == null) return;
     try {
-      final raw = await bridge.invoke('getTerminalWorkingDir', {'sessionId': sshId}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('getTerminalWorkingDir', {'sessionId': sshId})
+              as Map<String, dynamic>;
       if (activeSftpSshSessionId != sshId) return;
       final cwd = raw['cwd'] as String?;
       if (cwd != null && cwd.trim().isNotEmpty) {
@@ -3717,15 +4165,19 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> syncSftpTabWithTerminalCwd(String tabId) async {
     final tab = _findSftpTabById(tabId);
     if (tab == null) return;
-    final targetSshId = !tab.ownsSshSession ? tab.sshSessionId : focusedPane?.sessionId;
+    final targetSshId = !tab.ownsSshSession
+        ? tab.sshSessionId
+        : focusedPane?.sessionId;
     if (targetSshId == null) {
       showNotice('当前标签未关联运行中的 SSH 终端');
       return;
     }
     try {
-      final raw = await bridge.invoke('getTerminalWorkingDir', {
-        'sessionId': targetSshId,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('getTerminalWorkingDir', {
+                'sessionId': targetSshId,
+              })
+              as Map<String, dynamic>;
       final cwd = raw['cwd'] as String?;
       if (cwd != null && cwd.trim().isNotEmpty) {
         await refreshSftpTab(tabId: tabId, path: cwd.trim());
@@ -3741,8 +4193,12 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> refreshSyncBootstrap() async {
     try {
-      final rawStatus = await bridge.invoke('syncGetStatus', const {}) as Map<String, dynamic>;
-      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final rawStatus =
+          await bridge.invoke('syncGetStatus', const {})
+              as Map<String, dynamic>;
+      final rawDefaults =
+          await bridge.invoke('syncGetDefaults', const {})
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(rawStatus);
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
     } catch (_) {
@@ -3785,14 +4241,16 @@ class WorkbenchController extends ChangeNotifier {
     required bool keepSignedIn,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncLogin', {
-        'serverUrl': serverUrl.trim(),
-        'allowInsecureHttp': allowInsecureHttp,
-        'email': email.trim(),
-        'password': password,
-        'rememberEmail': rememberEmail,
-        'keepSignedIn': keepSignedIn,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncLogin', {
+                'serverUrl': serverUrl.trim(),
+                'allowInsecureHttp': allowInsecureHttp,
+                'email': email.trim(),
+                'password': password,
+                'rememberEmail': rememberEmail,
+                'keepSignedIn': keepSignedIn,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       return true;
     });
@@ -3814,15 +4272,18 @@ class WorkbenchController extends ChangeNotifier {
     required bool keepSignedIn,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRegister', {
-        'serverUrl': serverUrl.trim(),
-        'allowInsecureHttp': allowInsecureHttp,
-        'email': email.trim(),
-        'password': password,
-        if (inviteCode != null && inviteCode.trim().isNotEmpty) 'inviteCode': inviteCode.trim(),
-        'rememberEmail': rememberEmail,
-        'keepSignedIn': keepSignedIn,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncRegister', {
+                'serverUrl': serverUrl.trim(),
+                'allowInsecureHttp': allowInsecureHttp,
+                'email': email.trim(),
+                'password': password,
+                if (inviteCode != null && inviteCode.trim().isNotEmpty)
+                  'inviteCode': inviteCode.trim(),
+                'rememberEmail': rememberEmail,
+                'keepSignedIn': keepSignedIn,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       return true;
     });
@@ -3869,16 +4330,18 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> syncLogout({bool revokeDevice = true}) async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncLogout', {
-        'revokeDevice': revokeDevice,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncLogout', {'revokeDevice': revokeDevice})
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       syncDevices = [];
       syncRevisions = [];
       syncRevisionsHasMore = false;
       syncRevisionsNextCursor = null;
       pendingRecoveryKey = null;
-      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final rawDefaults =
+          await bridge.invoke('syncGetDefaults', const {})
+              as Map<String, dynamic>;
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
       showNotice('已退出同步账号并清除本地令牌');
     });
@@ -3886,14 +4349,20 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<bool> syncLogoutAll() async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncLogoutAll', const {}) as Map<String, dynamic>;
-      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      final raw =
+          await bridge.invoke('syncLogoutAll', const {})
+              as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(
+        raw['status'] as Map<String, dynamic>,
+      );
       syncDevices = [];
       syncRevisions = [];
       syncRevisionsHasMore = false;
       syncRevisionsNextCursor = null;
       pendingRecoveryKey = null;
-      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final rawDefaults =
+          await bridge.invoke('syncGetDefaults', const {})
+              as Map<String, dynamic>;
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
       final revokedDevices = (raw['revokedDevices'] as num?)?.toInt() ?? 0;
       return revokedDevices;
@@ -3910,17 +4379,23 @@ class WorkbenchController extends ChangeNotifier {
     required String newPassword,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncChangePassword', {
-        'currentPassword': currentPassword,
-        'newPassword': newPassword,
-      }) as Map<String, dynamic>;
-      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      final raw =
+          await bridge.invoke('syncChangePassword', {
+                'currentPassword': currentPassword,
+                'newPassword': newPassword,
+              })
+              as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(
+        raw['status'] as Map<String, dynamic>,
+      );
       syncDevices = [];
       syncRevisions = [];
       syncRevisionsHasMore = false;
       syncRevisionsNextCursor = null;
       pendingRecoveryKey = null;
-      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final rawDefaults =
+          await bridge.invoke('syncGetDefaults', const {})
+              as Map<String, dynamic>;
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
       return true;
     });
@@ -3936,10 +4411,12 @@ class WorkbenchController extends ChangeNotifier {
     required String confirmation,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncDeleteAccount', {
-        'currentPassword': currentPassword,
-        'confirmation': confirmation.trim(),
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncDeleteAccount', {
+                'currentPassword': currentPassword,
+                'confirmation': confirmation.trim(),
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       syncDevices = [];
       syncRevisions = [];
@@ -3947,7 +4424,9 @@ class WorkbenchController extends ChangeNotifier {
       syncRevisionsNextCursor = null;
       syncServerMeta = null;
       pendingRecoveryKey = null;
-      final rawDefaults = await bridge.invoke('syncGetDefaults', const {}) as Map<String, dynamic>;
+      final rawDefaults =
+          await bridge.invoke('syncGetDefaults', const {})
+              as Map<String, dynamic>;
       syncDefaults = SyncFormDefaultsModel.fromJson(rawDefaults);
       return true;
     });
@@ -3963,10 +4442,12 @@ class WorkbenchController extends ChangeNotifier {
     required String newMasterPassword,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncChangeVaultPassword', {
-        'currentAccountPassword': currentAccountPassword,
-        'newMasterPassword': newMasterPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncChangeVaultPassword', {
+                'currentAccountPassword': currentAccountPassword,
+                'newMasterPassword': newMasterPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       return true;
     });
@@ -3982,11 +4463,15 @@ class WorkbenchController extends ChangeNotifier {
     required String newMasterPassword,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRotateVault', {
-        'currentAccountPassword': currentAccountPassword,
-        'newMasterPassword': newMasterPassword,
-      }) as Map<String, dynamic>;
-      syncStatus = SyncStatusModel.fromJson(raw['status'] as Map<String, dynamic>);
+      final raw =
+          await bridge.invoke('syncRotateVault', {
+                'currentAccountPassword': currentAccountPassword,
+                'newMasterPassword': newMasterPassword,
+              })
+              as Map<String, dynamic>;
+      syncStatus = SyncStatusModel.fromJson(
+        raw['status'] as Map<String, dynamic>,
+      );
       final key = raw['recoveryKey'] as String?;
       if (key != null && key.isNotEmpty) {
         pendingRecoveryKey = key;
@@ -4001,13 +4486,13 @@ class WorkbenchController extends ChangeNotifier {
     return false;
   }
 
-  Future<bool> syncDeleteVault({
-    required String currentAccountPassword,
-  }) async {
+  Future<bool> syncDeleteVault({required String currentAccountPassword}) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncDeleteVault', {
-        'currentAccountPassword': currentAccountPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncDeleteVault', {
+                'currentAccountPassword': currentAccountPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       syncRevisions = [];
       syncRevisionsHasMore = false;
@@ -4024,9 +4509,11 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<bool> syncCreateVault(String masterPassword) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncCreateVault', {
-        'masterPassword': masterPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncCreateVault', {
+                'masterPassword': masterPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(
         raw['status'] as Map<String, dynamic>,
       );
@@ -4043,9 +4530,11 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<bool> syncUnlockVault(String masterPassword) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncUnlockVault', {
-        'masterPassword': masterPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncUnlockVault', {
+                'masterPassword': masterPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       return true;
     });
@@ -4065,12 +4554,16 @@ class WorkbenchController extends ChangeNotifier {
     String? currentAccountPassword,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRecoverVault', {
-        'recoveryKey': recoveryKey.trim(),
-        if (newMasterPassword != null && newMasterPassword.isNotEmpty) 'newMasterPassword': newMasterPassword,
-        if (currentAccountPassword != null && currentAccountPassword.isNotEmpty)
-          'currentAccountPassword': currentAccountPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncRecoverVault', {
+                'recoveryKey': recoveryKey.trim(),
+                if (newMasterPassword != null && newMasterPassword.isNotEmpty)
+                  'newMasterPassword': newMasterPassword,
+                if (currentAccountPassword != null &&
+                    currentAccountPassword.isNotEmpty)
+                  'currentAccountPassword': currentAccountPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       return true;
     });
@@ -4086,7 +4579,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> syncLockVault() async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncLockVault', const {}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncLockVault', const {})
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       showNotice('已立即锁定保管库并清除内存密钥');
     });
@@ -4094,11 +4589,18 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> syncNow() async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncNow', const {}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncNow', const {}) as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       await refreshInventory();
       await refreshKnownHosts();
-      showNotice(syncStatus.conflicts.isEmpty ? '云端同步完成' : '检测到同步冲突，请手动选择保留版本');
+      showNotice(
+        !syncStatus.vaultUnlocked
+            ? '已重新连接同步服务器，请解锁保管库'
+            : syncStatus.conflicts.isEmpty
+            ? '云端同步完成'
+            : '检测到同步冲突，请手动选择保留版本',
+      );
       unawaited(loadSyncManageData());
     });
   }
@@ -4107,9 +4609,11 @@ class WorkbenchController extends ChangeNotifier {
     List<Map<String, String>> resolutions,
   ) async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncResolveConflicts', {
-        'resolutions': resolutions,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncResolveConflicts', {
+                'resolutions': resolutions,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       await refreshInventory();
       await refreshKnownHosts();
@@ -4127,14 +4631,16 @@ class WorkbenchController extends ChangeNotifier {
     String? currentAccountPassword,
   }) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncUpdatePreferences', {
-        'autoSync': ?autoSync,
-        'keepSignedIn': ?keepSignedIn,
-        'writeMode': ?writeMode,
-        'syncPasswords': ?syncPasswords,
-        'masterPassword': ?masterPassword,
-        'currentAccountPassword': ?currentAccountPassword,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncUpdatePreferences', {
+                'autoSync': ?autoSync,
+                'keepSignedIn': ?keepSignedIn,
+                'writeMode': ?writeMode,
+                'syncPasswords': ?syncPasswords,
+                'masterPassword': ?masterPassword,
+                'currentAccountPassword': ?currentAccountPassword,
+              })
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(
         raw['status'] as Map<String, dynamic>,
       );
@@ -4157,10 +4663,15 @@ class WorkbenchController extends ChangeNotifier {
     return false;
   }
 
-  (List<SyncRevisionModel>, SyncRevisionPaginationModel) _parseRevisionsResult(dynamic raw) {
+  (List<SyncRevisionModel>, SyncRevisionPaginationModel) _parseRevisionsResult(
+    dynamic raw,
+  ) {
     if (raw is List<dynamic>) {
       return (
-        raw.whereType<Map<String, dynamic>>().map(SyncRevisionModel.fromJson).toList(),
+        raw
+            .whereType<Map<String, dynamic>>()
+            .map(SyncRevisionModel.fromJson)
+            .toList(),
         const SyncRevisionPaginationModel(),
       );
     }
@@ -4170,7 +4681,9 @@ class WorkbenchController extends ChangeNotifier {
           .map(SyncRevisionModel.fromJson)
           .toList();
       final pag = raw['pagination'] is Map<String, dynamic>
-          ? SyncRevisionPaginationModel.fromJson(raw['pagination'] as Map<String, dynamic>)
+          ? SyncRevisionPaginationModel.fromJson(
+              raw['pagination'] as Map<String, dynamic>,
+            )
           : const SyncRevisionPaginationModel();
       return (items, pag);
     }
@@ -4183,8 +4696,12 @@ class WorkbenchController extends ChangeNotifier {
     notifyListeners();
     try {
       final results = await Future.wait([
-        bridge.invoke('syncListDevices', const {}).catchError((_) => const <dynamic>[]),
-        bridge.invoke('syncListRevisions', const {'limit': 20}).catchError((_) => const <dynamic>[]),
+        bridge
+            .invoke('syncListDevices', const {})
+            .catchError((_) => const <dynamic>[]),
+        bridge
+            .invoke('syncListRevisions', const {'limit': 20})
+            .catchError((_) => const <dynamic>[]),
       ]);
       if (_disposed) return;
       syncDevices = (results[0] as List<dynamic>)
@@ -4250,7 +4767,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<bool> syncClearRevisions() async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncClearRevisions', const {}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncClearRevisions', const {})
+              as Map<String, dynamic>;
       syncRevisions = [];
       syncRevisionsHasMore = false;
       syncRevisionsNextCursor = null;
@@ -4265,10 +4784,12 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<bool> syncRenameDevice(String deviceId, String name) async {
     final res = await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRenameDevice', {
-        'deviceId': deviceId,
-        'name': name.trim(),
-      }) as List<dynamic>;
+      final raw =
+          await bridge.invoke('syncRenameDevice', {
+                'deviceId': deviceId,
+                'name': name.trim(),
+              })
+              as List<dynamic>;
       syncDevices = raw
           .whereType<Map<String, dynamic>>()
           .map(SyncDeviceModel.fromJson)
@@ -4288,15 +4809,21 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> syncRevokeDevice(String deviceId) async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRevokeDevice', {'deviceId': deviceId}) as List<dynamic>;
-      syncDevices = raw.map((e) => SyncDeviceModel.fromJson(e as Map<String, dynamic>)).toList();
+      final raw =
+          await bridge.invoke('syncRevokeDevice', {'deviceId': deviceId})
+              as List<dynamic>;
+      syncDevices = raw
+          .map((e) => SyncDeviceModel.fromJson(e as Map<String, dynamic>))
+          .toList();
       showNotice('已吊销目标设备会话');
     });
   }
 
   Future<void> syncRestoreRevision(String revision) async {
     await _runSyncAction(() async {
-      final raw = await bridge.invoke('syncRestoreRevision', {'revision': revision}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('syncRestoreRevision', {'revision': revision})
+              as Map<String, dynamic>;
       syncStatus = SyncStatusModel.fromJson(raw);
       await refreshInventory();
       await refreshTunnels();
@@ -4335,14 +4862,20 @@ class WorkbenchController extends ChangeNotifier {
         return _updateState;
       }
 
-      final cmp = compareSemanticVersions(release.version, _updateService.currentVersion);
+      final cmp = compareSemanticVersions(
+        release.version,
+        _updateService.currentVersion,
+      );
       if (cmp > 0) {
-        final keepReady = _updateState.phase == AppUpdatePhase.readyToInstall &&
+        final keepReady =
+            _updateState.phase == AppUpdatePhase.readyToInstall &&
             _updateState.latestRelease?.version == release.version &&
             _updateState.downloadedPath != null &&
             File(_updateState.downloadedPath!).existsSync();
         _updateState = _updateState.copyWith(
-          phase: keepReady ? AppUpdatePhase.readyToInstall : AppUpdatePhase.available,
+          phase: keepReady
+              ? AppUpdatePhase.readyToInstall
+              : AppUpdatePhase.available,
           latestRelease: release,
           clearDownloadedPath: !keepReady,
           clearErrorMessage: true,
@@ -4394,7 +4927,9 @@ class WorkbenchController extends ChangeNotifier {
       return _updateState.downloadedPath;
     }
     if (release.installerAsset == null) {
-      final url = release.htmlUrl.isNotEmpty ? release.htmlUrl : updateReleasesUrl;
+      final url = release.htmlUrl.isNotEmpty
+          ? release.htmlUrl
+          : updateReleasesUrl;
       await openExternalLink(url);
       return null;
     }
@@ -4419,7 +4954,8 @@ class WorkbenchController extends ChangeNotifier {
           if (_disposed || token.isCancelled) return;
           final nowMicros = DateTime.now().microsecondsSinceEpoch;
           final finished = total > 0 && received >= total;
-          if (!finished && nowMicros - _lastUpdateProgressNotifyMicros < 60000) {
+          if (!finished &&
+              nowMicros - _lastUpdateProgressNotifyMicros < 60000) {
             return;
           }
           _lastUpdateProgressNotifyMicros = nowMicros;
@@ -4491,7 +5027,9 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> skipAvailableUpdate() async {
     final version = _updateState.latestRelease?.version;
     if (version == null || version.isEmpty) return;
-    await updatePreferences(preferences.copyWith(skippedUpdateVersion: version));
+    await updatePreferences(
+      preferences.copyWith(skippedUpdateVersion: version),
+    );
     showNotice('${strings.t('updates.skippedNotice')} v$version');
   }
 
@@ -4518,13 +5056,17 @@ class WorkbenchController extends ChangeNotifier {
     final id = status.tunnelId;
     if (id.isEmpty) return false;
     final current = _tunnelStatuses[id];
-    if (status.runId > 0 && status.runId <= (_retiredTunnelRuns[id] ?? 0)) return false;
-    if (current != null &&
-        (status.runId < current.runId ||
-            (status.runId == current.runId && status.revision < current.revision))) {
+    if (status.runId > 0 && status.runId <= (_retiredTunnelRuns[id] ?? 0)) {
       return false;
     }
-    if (status.ephemeral && (status.state == 'stopped' || status.state == 'error')) {
+    if (current != null &&
+        (status.runId < current.runId ||
+            (status.runId == current.runId &&
+                status.revision < current.revision))) {
+      return false;
+    }
+    if (status.ephemeral &&
+        (status.state == 'stopped' || status.state == 'error')) {
       _retireTunnel(id, status.runId);
     } else {
       _tunnelStatuses[id] = status;
@@ -4550,15 +5092,17 @@ class WorkbenchController extends ChangeNotifier {
     return null;
   }
 
-  TunnelStatusModel? tunnelStatusFor(String tunnelId) => _tunnelStatuses[tunnelId];
+  TunnelStatusModel? tunnelStatusFor(String tunnelId) =>
+      _tunnelStatuses[tunnelId];
 
   List<TunnelStatusModel> get ephemeralTunnelStatuses => _tunnelStatuses.values
       .where((s) => s.ephemeral && s.state != 'stopped')
       .toList(growable: false);
 
-  List<TunnelStatusModel> activeTunnelsForSession(String sshSessionId) => _tunnelStatuses.values
-      .where((s) => s.sshSessionId == sshSessionId && s.isActive)
-      .toList(growable: false);
+  List<TunnelStatusModel> activeTunnelsForSession(String sshSessionId) =>
+      _tunnelStatuses.values
+          .where((s) => s.sshSessionId == sshSessionId && s.isActive)
+          .toList(growable: false);
 
   int activeTunnelCountForPane(TerminalPaneState pane) {
     if (pane.isLocal) return 0;
@@ -4566,7 +5110,10 @@ class WorkbenchController extends ChangeNotifier {
     for (final s in _tunnelStatuses.values) {
       if (!s.isActive) continue;
       if (s.sshSessionId == pane.sessionId ||
-          (!s.ephemeral && pane.hostId != null && pane.hostId!.isNotEmpty && s.hostId == pane.hostId)) {
+          (!s.ephemeral &&
+              pane.hostId != null &&
+              pane.hostId!.isNotEmpty &&
+              s.hostId == pane.hostId)) {
         count++;
       }
     }
@@ -4616,6 +5163,8 @@ class WorkbenchController extends ChangeNotifier {
     tunnelDrawerOpen = pane == null ? !tunnelDrawerOpen : !showsThisPane;
     if (tunnelDrawerOpen) {
       sftpDrawerOpen = false;
+      tmuxDrawerOpen = false;
+      monitorDrawerOpen = false;
     }
     if (pane != null && tunnelDrawerOpen) {
       final prevPage = page;
@@ -4638,12 +5187,861 @@ class WorkbenchController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void toggleTmuxDrawer({TerminalPaneState? pane}) {
+    final targetPane = pane ?? focusedPane;
+    if (targetPane?.isLocalAgent == true) {
+      showNotice('Agent 终端不支持直接附加 tmux，请切换到本地 Shell 终端');
+      return;
+    }
+    final showsThisPane =
+        pane != null && tmuxDrawerOpen && focusedPane?.paneId == pane.paneId;
+    tmuxDrawerOpen = pane == null ? !tmuxDrawerOpen : !showsThisPane;
+    if (tmuxDrawerOpen) {
+      sftpDrawerOpen = false;
+      tunnelDrawerOpen = false;
+      monitorDrawerOpen = false;
+    }
+    if (pane != null && tmuxDrawerOpen) {
+      final prevPage = page;
+      final prevTabId = activeTabId;
+      page = OrbitPage.workspace;
+      for (final tab in tabs) {
+        if (tab.panes.any((p) => p.paneId == pane.paneId)) {
+          activeTabId = tab.tabId;
+          tab.focusedPaneId = pane.paneId;
+          break;
+        }
+      }
+      if (page != prevPage || activeTabId != prevTabId) _syncVisibilities();
+    }
+    notifyListeners();
+    final active = focusedPane;
+    if (tmuxDrawerOpen && active != null && active.state == 'running') {
+      unawaited(refreshTmuxSessions(active.sessionId));
+    }
+  }
+
+  void setTmuxDrawerWidth(double width) {
+    tmuxDrawerWidth = width.clamp(300.0, 680.0);
+    notifyListeners();
+  }
+
+  Future<TmuxListResultModel?> refreshTmuxSessions(String sessionId) async {
+    if (_disposed || _tmuxLoadingSessions.contains(sessionId)) {
+      return _tmuxBySession[sessionId];
+    }
+    _tmuxLoadingSessions.add(sessionId);
+    _tmuxErrors.remove(sessionId);
+    notifyListeners();
+    try {
+      final raw =
+          await bridge.invoke('listTmuxSessions', {'sessionId': sessionId})
+              as Map<String, dynamic>;
+      if (_disposed) return null;
+      final parsed = TmuxListResultModel.fromJson(raw);
+      _tmuxBySession[sessionId] = parsed;
+      return parsed;
+    } catch (e) {
+      if (!_disposed) {
+        _tmuxErrors[sessionId] = e.toString().replaceFirst('Exception: ', '');
+      }
+      return null;
+    } finally {
+      _tmuxLoadingSessions.remove(sessionId);
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> createTmuxSession(
+    String sessionId,
+    String name, {
+    String? cwd,
+  }) async {
+    await bridge.invoke('createTmuxSession', {
+      'sessionId': sessionId,
+      'name': name,
+      if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+    });
+    showNotice('${strings.t('tmux.createdNotice')}: $name');
+    await refreshTmuxSessions(sessionId);
+  }
+
+  Future<void> renameTmuxSession(
+    String sessionId,
+    String target,
+    String newName,
+  ) async {
+    await bridge.invoke('renameTmuxSession', {
+      'sessionId': sessionId,
+      'target': target,
+      'newName': newName,
+    });
+    showNotice('${strings.t('tmux.renamedNotice')}: $newName');
+    await refreshTmuxSessions(sessionId);
+  }
+
+  Future<void> killTmuxSession(String sessionId, String target) async {
+    try {
+      await bridge.invoke('killTmuxSession', {
+        'sessionId': sessionId,
+        'target': target,
+      });
+      showNotice(strings.t('tmux.killedNotice'));
+      await refreshTmuxSessions(sessionId);
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> detachTmuxSession(String sessionId, String target) async {
+    try {
+      await bridge.invoke('detachTmuxSession', {
+        'sessionId': sessionId,
+        'target': target,
+      });
+      showNotice(strings.t('tmux.detachedNotice'));
+      await refreshTmuxSessions(sessionId);
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> openMultiplexedSshPane(
+    TerminalPaneState parentPane, {
+    required String title,
+    String? command,
+    String? tmuxTarget,
+    String? tmuxWindowId,
+    String? dockerLogsId,
+    String? dockerExecId,
+    String? systemdLogsUnit,
+    bool splitInActiveTab = false,
+    Axis splitAxis = Axis.horizontal,
+  }) async {
+    if (parentPane.isLocal || parentPane.state != 'running') {
+      showNotice('请先等待 SSH 会话连接就绪');
+      return;
+    }
+    final pane = TerminalPaneState(
+      paneId: _nextId('pane'),
+      sessionId: _nextId('mux'),
+      hostId: parentPane.hostId,
+      title: title,
+      address: parentPane.address,
+      port: parentPane.port,
+      username: parentPane.username,
+      cols: _lastTerminalCols,
+      rows: _lastTerminalRows,
+    );
+
+    final cur = activeTab;
+    if (splitInActiveTab && cur != null && cur.canAddPane) {
+      cur.splitAxis = splitAxis;
+      cur.panes.add(pane);
+      cur.focusedPaneId = pane.paneId;
+    } else {
+      final tab = WorkspaceTabState(
+        tabId: _nextId('tab'),
+        panes: [pane],
+        focusedPaneId: pane.paneId,
+      );
+      tabs.add(tab);
+      activeTabId = tab.tabId;
+    }
+    page = OrbitPage.workspace;
+    pane.state = 'connecting';
+    pane.statusMessage = '正在复用 SSH 通道打开终端...';
+    _syncVisibilities();
+    notifyListeners();
+
+    final attemptSid = pane.sessionId;
+    final initialSize = (pane.cols, pane.rows);
+    try {
+      await bridge.invoke('openMultiplexedSession', {
+        'parentSessionId': parentPane.sessionId,
+        'sessionId': attemptSid,
+        'title': title,
+        if (command != null && command.isNotEmpty) 'command': command,
+        if (tmuxTarget != null && tmuxTarget.isNotEmpty)
+          'tmuxTarget': tmuxTarget,
+        if (tmuxWindowId != null && tmuxWindowId.isNotEmpty)
+          'tmuxWindowId': tmuxWindowId,
+        if (dockerLogsId != null && dockerLogsId.isNotEmpty)
+          'dockerLogsId': dockerLogsId,
+        if (dockerExecId != null && dockerExecId.isNotEmpty)
+          'dockerExecId': dockerExecId,
+        if (systemdLogsUnit != null && systemdLogsUnit.isNotEmpty)
+          'systemdLogsUnit': systemdLogsUnit,
+        'cols': initialSize.$1,
+        'rows': initialSize.$2,
+      });
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
+      pane._registeredSessionId = attemptSid;
+      pane._appliedSize = initialSize;
+      if (pane.state != 'exited' && pane.state != 'error') {
+        pane.state = 'running';
+        pane.statusMessage = '';
+      }
+      unawaited(_syncPaneSize(pane));
+      notifyListeners();
+      pane._appliedVisibility = null;
+      _syncVisibilities();
+    } catch (e) {
+      if (_disposed ||
+          _findPaneById(pane.paneId) == null ||
+          pane.sessionId != attemptSid) {
+        return;
+      }
+      pane.state = 'error';
+      pane.statusMessage = e.toString().replaceFirst('Exception: ', '');
+      notifyListeners();
+    }
+  }
+
+  // ---- Server Monitoring, Processes, Ports & Services ----
+
+  List<String> sectionsForMonitorTab(int tabIndex) => switch (tabIndex) {
+    1 => const ['overview', 'disks'],
+    2 => const ['overview', 'processes'],
+    3 => const ['overview', 'ports'],
+    4 => const ['overview', 'services'],
+    _ => const ['overview', 'disks', 'gpu'],
+  };
+
+  void toggleMonitorDrawer({TerminalPaneState? pane}) {
+    final showsThisPane =
+        pane != null && monitorDrawerOpen && focusedPane?.paneId == pane.paneId;
+    monitorDrawerOpen = pane == null ? !monitorDrawerOpen : !showsThisPane;
+    if (monitorDrawerOpen) {
+      sftpDrawerOpen = false;
+      tunnelDrawerOpen = false;
+      tmuxDrawerOpen = false;
+    }
+    if (pane != null && monitorDrawerOpen) {
+      final prevPage = page;
+      final prevTabId = activeTabId;
+      page = OrbitPage.workspace;
+      for (final tab in tabs) {
+        if (tab.panes.any((p) => p.paneId == pane.paneId)) {
+          activeTabId = tab.tabId;
+          tab.focusedPaneId = pane.paneId;
+          break;
+        }
+      }
+      if (page != prevPage || activeTabId != prevTabId) _syncVisibilities();
+    }
+    notifyListeners();
+    _syncMonitorTimer();
+    final active = focusedPane;
+    if (monitorDrawerOpen &&
+        active != null &&
+        !active.isLocal &&
+        active.state == 'running') {
+      unawaited(
+        refreshServerMonitor(
+          active.sessionId,
+          sections: sectionsForMonitorTab(monitorDrawerTab),
+        ),
+      );
+    }
+  }
+
+  void setMonitorDrawerWidth(double width) {
+    monitorDrawerWidth = width.clamp(340.0, 720.0);
+    notifyListeners();
+  }
+
+  void setMonitorDrawerTab(int index) {
+    final clamped = index.clamp(0, 4);
+    if (monitorDrawerTab == clamped) return;
+    monitorDrawerTab = clamped;
+    notifyListeners();
+    final active = focusedPane;
+    if (active != null && !active.isLocal && active.state == 'running') {
+      unawaited(
+        refreshServerMonitor(
+          active.sessionId,
+          sections: sectionsForMonitorTab(clamped),
+        ),
+      );
+    }
+  }
+
+  void toggleMonitorAutoRefresh() {
+    monitorAutoRefresh = !monitorAutoRefresh;
+    notifyListeners();
+    _syncMonitorTimer();
+  }
+
+  void toggleMiniTelemetryBar() {
+    showMiniTelemetryBar = !showMiniTelemetryBar;
+    notifyListeners();
+    _syncMonitorTimer();
+  }
+
+  void _syncMonitorTimer() {
+    _monitorTimer?.cancel();
+    _monitorTimer = null;
+    if (_disposed || !windowVisible || page != OrbitPage.workspace) return;
+    final active = focusedPane;
+    if (active == null || active.isLocal || active.state != 'running') return;
+    final shouldPollDrawer = monitorDrawerOpen && monitorAutoRefresh;
+    final shouldPollMini =
+        autoPollMiniTelemetry && showMiniTelemetryBar && monitorAutoRefresh;
+    if (!shouldPollDrawer && !shouldPollMini) return;
+
+    final interval = shouldPollDrawer
+        ? const Duration(milliseconds: 2500)
+        : const Duration(milliseconds: 3500);
+    _monitorTimer = Timer.periodic(interval, (_) {
+      if (_disposed || !windowVisible || page != OrbitPage.workspace) return;
+      final cur = focusedPane;
+      if (cur == null || cur.isLocal || cur.state != 'running') return;
+      final secs = monitorDrawerOpen
+          ? sectionsForMonitorTab(monitorDrawerTab)
+          : const ['summary'];
+      unawaited(refreshServerMonitor(cur.sessionId, sections: secs));
+    });
+  }
+
+  Future<ServerMonitorSnapshotModel?> refreshServerMonitor(
+    String sessionId, {
+    List<String> sections = const ['summary'],
+  }) async {
+    if (_disposed || _monitorLoadingSessions.contains(sessionId)) {
+      return _monitorBySession[sessionId];
+    }
+    _monitorLoadingSessions.add(sessionId);
+    _monitorErrors.remove(sessionId);
+    notifyListeners();
+    try {
+      final raw = await bridge.invoke('fetchServerMonitor', {
+        'sessionId': sessionId,
+        'sections': sections,
+      });
+      if (_disposed || raw is! Map<String, dynamic>) return null;
+      final incoming = ServerMonitorSnapshotModel.fromJson(raw);
+      final prev = _monitorBySession[sessionId];
+      final merged = prev != null ? prev.mergeFrom(incoming) : incoming;
+      _monitorBySession[sessionId] = merged;
+      final pane = _findPaneBySessionId(sessionId);
+      if (pane?.hostId != null && pane!.hostId!.isNotEmpty) {
+        _monitorByHostId[pane.hostId!] = merged;
+      }
+      _monitorHistoryBySession
+          .putIfAbsent(sessionId, MonitorHistoryBuffer.new)
+          .push(merged.overview);
+      return merged;
+    } catch (e) {
+      if (!_disposed) {
+        _monitorErrors[sessionId] = e.toString().replaceFirst(
+          'Exception: ',
+          '',
+        );
+      }
+      return null;
+    } finally {
+      _monitorLoadingSessions.remove(sessionId);
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> killRemoteProcess(
+    String sessionId,
+    int pid, {
+    bool force = false,
+  }) async {
+    try {
+      await bridge.invoke('killRemoteProcess', {
+        'sessionId': sessionId,
+        'pid': pid,
+        'force': force,
+      });
+      showNotice(force ? '已发送 SIGKILL 至 PID $pid' : '已发送 SIGTERM 至 PID $pid');
+      await refreshServerMonitor(
+        sessionId,
+        sections: const ['overview', 'processes'],
+      );
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> controlDockerContainer(
+    String sessionId,
+    String containerId,
+    String action,
+  ) async {
+    try {
+      await bridge.invoke('controlDockerContainer', {
+        'sessionId': sessionId,
+        'containerId': containerId,
+        'action': action,
+      });
+      showNotice('已执行 docker $action');
+      await refreshServerMonitor(
+        sessionId,
+        sections: const ['overview', 'services'],
+      );
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> openDockerLogs(
+    TerminalPaneState pane,
+    String containerId,
+    String containerName,
+  ) async {
+    await openMultiplexedSshPane(
+      pane,
+      title: 'docker logs · $containerName',
+      dockerLogsId: containerId,
+      splitInActiveTab: activeTab?.canAddPane == true,
+    );
+  }
+
+  Future<void> openDockerShell(
+    TerminalPaneState pane,
+    String containerId,
+    String containerName,
+  ) async {
+    await openMultiplexedSshPane(
+      pane,
+      title: 'docker exec · $containerName',
+      dockerExecId: containerId,
+      splitInActiveTab: activeTab?.canAddPane == true,
+    );
+  }
+
+  Future<void> controlSystemdService(
+    String sessionId,
+    String unit,
+    String action,
+  ) async {
+    try {
+      await bridge.invoke('controlSystemdService', {
+        'sessionId': sessionId,
+        'unit': unit,
+        'action': action,
+      });
+      showNotice('已执行 systemctl $action $unit');
+      await refreshServerMonitor(
+        sessionId,
+        sections: const ['overview', 'services'],
+      );
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+    }
+  }
+
+  Future<void> openSystemdLogs(TerminalPaneState pane, String unit) async {
+    await openMultiplexedSshPane(
+      pane,
+      title: 'logs · $unit',
+      systemdLogsUnit: unit,
+      splitInActiveTab: activeTab?.canAddPane == true,
+    );
+  }
+
+  Future<void> forwardListeningPort(
+    TerminalPaneState pane,
+    ListeningPortModel port,
+  ) async {
+    final destHost =
+        (port.address == '0.0.0.0' ||
+            port.address == '::' ||
+            port.address == '*')
+        ? '127.0.0.1'
+        : port.address;
+    final label = port.process.isNotEmpty
+        ? '${port.process}:${port.port}'
+        : 'Port ${port.port}';
+    final ok = await startEphemeralTunnel(
+      sshSessionId: pane.sessionId,
+      ruleInput: {
+        'name': label,
+        'type': 'L',
+        'listenHost': '127.0.0.1',
+        'listenPort': port.port,
+        'destHost': destHost,
+        'destPort': port.port,
+        'autoReconnect': false,
+      },
+    );
+    if (ok) {
+      toggleTunnelDrawer(pane: pane);
+    }
+  }
+
+  // ---- SSH Private Key Vault & ~/.ssh/config Import ----
+
+  Future<void> refreshSshKeys() async {
+    try {
+      final raw = await bridge.invoke('listSshKeys', const {});
+      if (_disposed || raw is! List) return;
+      sshKeys = raw
+          .whereType<Map<String, dynamic>>()
+          .map(SshKeyMetaModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {
+      // Non-fatal refresh error.
+    }
+  }
+
+  Future<SshKeyMetaModel> saveSshKey({
+    String? id,
+    required String name,
+    String? privateKeyPem,
+    String? passphrase,
+    bool clearPassphrase = false,
+    String notes = '',
+  }) async {
+    final raw =
+        await bridge.invoke('saveSshKey', {
+              if (id != null && id.isNotEmpty) 'id': id,
+              'name': name,
+              if (privateKeyPem != null && privateKeyPem.isNotEmpty)
+                'privateKeyPem': privateKeyPem,
+              if (passphrase != null && passphrase.isNotEmpty)
+                'passphrase': passphrase,
+              'clearPassphrase': clearPassphrase,
+              'notes': notes,
+            })
+            as Map<String, dynamic>;
+    final saved = SshKeyMetaModel.fromJson(raw);
+    await refreshSshKeys();
+    showNotice('已保存 SSH 私钥：${saved.name}');
+    return saved;
+  }
+
+  Future<SshKeyMetaModel> generateSshKey({
+    required String name,
+    String? passphrase,
+    String? comment,
+    String notes = '',
+  }) async {
+    final raw =
+        await bridge.invoke('generateSshKey', {
+              'name': name,
+              if (passphrase != null && passphrase.isNotEmpty)
+                'passphrase': passphrase,
+              if (comment != null && comment.isNotEmpty) 'comment': comment,
+              'notes': notes,
+            })
+            as Map<String, dynamic>;
+    final saved = SshKeyMetaModel.fromJson(raw);
+    await refreshSshKeys();
+    showNotice('已生成 Ed25519 密钥对：${saved.name}');
+    return saved;
+  }
+
+  Future<void> deleteSshKey(String id) async {
+    await bridge.invoke('deleteSshKey', {'id': id});
+    await refreshSshKeys();
+    await refreshInventory();
+    showNotice('已删除 SSH 私钥');
+  }
+
+  Future<SshConfigScanResultModel> scanSshConfig({String? path}) async {
+    final raw =
+        await bridge.invoke('scanSshConfig', {
+              if (path != null && path.isNotEmpty) 'path': path,
+            })
+            as Map<String, dynamic>;
+    return SshConfigScanResultModel.fromJson(raw);
+  }
+
+  Future<Map<String, dynamic>> importSshConfig({
+    required List<SshConfigCandidateModel> entries,
+    bool importKeys = true,
+    String? group,
+  }) async {
+    final raw =
+        await bridge.invoke('importSshConfig', {
+              'entries': entries.map((e) => e.toJson()).toList(),
+              'importKeys': importKeys,
+              if (group != null && group.isNotEmpty) 'group': group,
+            })
+            as Map<String, dynamic>;
+    await refreshInventory();
+    await refreshSshKeys();
+    final h = (raw['importedHosts'] as num?)?.toInt() ?? 0;
+    final k = (raw['importedKeys'] as num?)?.toInt() ?? 0;
+    final j = (raw['linkedJumps'] as num?)?.toInt() ?? 0;
+    final warnings = (raw['keyWarnings'] as List<dynamic>? ?? const [])
+        .map((e) => e.toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final summary = '导入完成：$h 台主机 · $k 把私钥 · $j 条跳板机关联';
+    if (warnings.isEmpty) {
+      showNotice(summary);
+    } else {
+      final detail = warnings.take(2).join('；');
+      final more = warnings.length > 2 ? '（另有 ${warnings.length - 2} 项）' : '';
+      showNotice('$summary。$detail$more');
+    }
+    return raw;
+  }
+
+  // ---- Snippets, Broadcast Input, Recording & SFTP Auto-Follow CWD ----
+
+  Future<void> refreshSnippets() async {
+    try {
+      final raw = await bridge.invoke('listSnippets', const {});
+      if (_disposed || raw is! List) return;
+      snippets = raw
+          .whereType<Map<String, dynamic>>()
+          .map(SnippetModel.fromJson)
+          .toList();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<SnippetModel> saveSnippet({
+    String? id,
+    required String name,
+    String group = '',
+    required String command,
+    String description = '',
+    bool autoExecute = false,
+    bool favorite = false,
+  }) async {
+    final raw =
+        await bridge.invoke('saveSnippet', {
+              if (id != null && id.isNotEmpty) 'id': id,
+              'name': name,
+              'group': group,
+              'command': command,
+              'description': description,
+              'autoExecute': autoExecute,
+              'favorite': favorite,
+            })
+            as Map<String, dynamic>;
+    final saved = SnippetModel.fromJson(raw);
+    await refreshSnippets();
+    showNotice('已保存命令片段：${saved.name}');
+    return saved;
+  }
+
+  Future<void> deleteSnippet(String id) async {
+    await bridge.invoke('deleteSnippet', {'id': id});
+    await refreshSnippets();
+    showNotice('已删除命令片段');
+  }
+
+  Future<void> executeSnippetRendered(
+    SnippetModel snippet,
+    String renderedCommand, {
+    String? sessionId,
+  }) async {
+    final target = sessionId != null
+        ? _findPaneBySessionId(sessionId)
+        : focusedPane;
+    if (target == null || target.state != 'running') {
+      showNotice('请先打开并选中一个运行中的终端会话');
+      return;
+    }
+    final payload = snippet.autoExecute
+        ? '$renderedCommand\r'
+        : renderedCommand;
+    await sendInput(target.sessionId, payload);
+    page = OrbitPage.workspace;
+    notifyListeners();
+    showNotice(
+      snippet.autoExecute
+          ? '已执行片段：${snippet.name}'
+          : '已填入片段：${snippet.name}（请核对后回车）',
+    );
+  }
+
+  void toggleBroadcastMode({TerminalPaneState? triggerPane}) {
+    if (broadcastEnabled) {
+      disableBroadcastMode();
+      return;
+    }
+    final running = allRunningPanes;
+    if (running.isEmpty) {
+      showNotice('当前没有运行中的终端会话可开启广播');
+      return;
+    }
+    broadcastSessionIds.clear();
+    final tabPanes =
+        activeTab?.panes.where((p) => p.state == 'running').toList() ??
+        const [];
+    if (tabPanes.length >= 2) {
+      broadcastSessionIds.addAll(tabPanes.map((p) => p.sessionId));
+    } else {
+      broadcastSessionIds.addAll(running.map((p) => p.sessionId));
+    }
+    if (triggerPane != null && triggerPane.state == 'running') {
+      broadcastSessionIds.add(triggerPane.sessionId);
+    }
+    broadcastEnabled = true;
+    showNotice('已开启广播输入：同步发送至 ${broadcastSessionIds.length} 个终端');
+    notifyListeners();
+  }
+
+  void toggleBroadcastSession(String sessionId) {
+    if (broadcastSessionIds.contains(sessionId)) {
+      broadcastSessionIds.remove(sessionId);
+      if (broadcastSessionIds.isEmpty) {
+        broadcastEnabled = false;
+      }
+    } else {
+      broadcastSessionIds.add(sessionId);
+      broadcastEnabled = true;
+    }
+    notifyListeners();
+  }
+
+  void disableBroadcastMode() {
+    if (!broadcastEnabled && broadcastSessionIds.isEmpty) return;
+    broadcastEnabled = false;
+    broadcastSessionIds.clear();
+    showNotice('已关闭广播输入');
+    notifyListeners();
+  }
+
+  Future<RecordingStatusModel?> startSessionRecording(
+    String sessionId, {
+    required String path,
+    String format = 'cast',
+    String? title,
+  }) async {
+    try {
+      final raw =
+          await bridge.invoke('startSessionRecording', {
+                'sessionId': sessionId,
+                'path': path,
+                'format': format,
+                if (title != null && title.isNotEmpty) 'title': title,
+              })
+              as Map<String, dynamic>;
+      final status = RecordingStatusModel.fromJson(raw);
+      _recordingsBySession[sessionId] = status;
+      showNotice('开始录制会话 → $path');
+      notifyListeners();
+      return status;
+    } catch (e) {
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+      return null;
+    }
+  }
+
+  Future<RecordingStatusModel?> stopSessionRecording(String sessionId) async {
+    try {
+      final raw = await bridge.invoke('stopSessionRecording', {
+        'sessionId': sessionId,
+      });
+      _recordingsBySession.remove(sessionId);
+      notifyListeners();
+      if (raw is Map<String, dynamic>) {
+        final status = RecordingStatusModel.fromJson(raw);
+        showNotice('录制已保存：${status.path}');
+        return status;
+      }
+      showNotice('已停止会话录制');
+      return null;
+    } catch (e) {
+      _recordingsBySession.remove(sessionId);
+      notifyListeners();
+      showNotice(e.toString().replaceFirst('Exception: ', ''));
+      return null;
+    }
+  }
+
+  void toggleSftpAutoFollowCwd() {
+    sftpAutoFollowCwd = !sftpAutoFollowCwd;
+    _lastAutoFollowedCwd = null;
+    notifyListeners();
+    if (sftpAutoFollowCwd) {
+      showNotice('已开启 SFTP 自动跟随终端当前目录');
+      unawaited(syncSftpDrawerWithTerminalCwd());
+    } else {
+      _cwdFollowTimer?.cancel();
+      showNotice('已关闭 SFTP 自动跟随目录');
+    }
+  }
+
+  Future<void> _pollTerminalCwdForSftp(String sshId) async {
+    try {
+      final raw =
+          await bridge.invoke('getTerminalWorkingDir', {'sessionId': sshId})
+              as Map<String, dynamic>;
+      if (_disposed || !sftpAutoFollowCwd || activeSftpSshSessionId != sshId) {
+        return;
+      }
+      final cwd = (raw['cwd'] as String?)?.trim();
+      if (cwd != null &&
+          cwd.isNotEmpty &&
+          cwd != sftpPath &&
+          cwd != _lastAutoFollowedCwd) {
+        _lastAutoFollowedCwd = cwd;
+        await refreshSftp(path: cwd);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> attachTmuxSession(
+    TerminalPaneState sourcePane,
+    TmuxSessionModel session, {
+    TmuxWindowModel? window,
+    TmuxAttachMode mode = TmuxAttachMode.newTab,
+  }) async {
+    if (sourcePane.isLocalAgent ||
+        (sourcePane.adapterProfile?.kind == 'agent' &&
+            mode == TmuxAttachMode.currentPane)) {
+      showNotice('Agent 终端不支持在当前进程附加 tmux，请打开独立 Shell 终端');
+      return;
+    }
+    final target = session.id.isNotEmpty ? session.id : session.name;
+    final label = window != null
+        ? 'tmux:${session.name}/${window.name}'
+        : 'tmux:${session.name}';
+    if (mode == TmuxAttachMode.currentPane || sourcePane.isLocal) {
+      String quote(String v) => "'${v.replaceAll("'", r"'\''")}'";
+      final qTarget = quote(target);
+      final cmd = window != null
+          ? 'tmux select-window -t ${quote(window.id)} 2>/dev/null; '
+                'if [ -n "\$TMUX" ]; then tmux switch-client -t $qTarget; '
+                'else tmux attach-session -t $qTarget; fi\r'
+          : 'if [ -n "\$TMUX" ]; then tmux switch-client -t $qTarget; '
+                'else tmux attach-session -t $qTarget; fi\r';
+      await sendInput(sourcePane.sessionId, cmd);
+      showNotice('已进入 $label');
+      return;
+    }
+
+    final split =
+        mode == TmuxAttachMode.splitHorizontal ||
+        mode == TmuxAttachMode.splitVertical;
+    final axis = mode == TmuxAttachMode.splitVertical
+        ? Axis.vertical
+        : Axis.horizontal;
+    await openMultiplexedSshPane(
+      sourcePane,
+      title: '${sourcePane.title} · $label',
+      tmuxTarget: target,
+      tmuxWindowId: window?.id,
+      splitInActiveTab: split,
+      splitAxis: axis,
+    );
+  }
+
   Future<void> refreshTunnels() async {
     try {
       final refresh = ++_tunnelRefresh;
       final before = Map.of(_tunnelStatuses);
-      final rawRules = await bridge.invoke('listTunnels', const {}) as List<dynamic>;
-      final rawStatuses = await bridge.invoke('listTunnelStatuses', const {}) as List<dynamic>;
+      final rawRules =
+          await bridge.invoke('listTunnels', const {}) as List<dynamic>;
+      final rawStatuses =
+          await bridge.invoke('listTunnelStatuses', const {}) as List<dynamic>;
       if (_disposed || refresh != _tunnelRefresh) return;
       tunnels = rawRules
           .whereType<Map<String, dynamic>>()
@@ -4656,13 +6054,19 @@ class WorkbenchController extends ChangeNotifier {
         _applyTunnelStatus(status);
       }
       for (final entry in before.entries) {
-        if (!seen.contains(entry.key) && identical(entry.value, _tunnelStatuses[entry.key])) {
+        if (!seen.contains(entry.key) &&
+            identical(entry.value, _tunnelStatuses[entry.key])) {
           _retireTunnel(entry.key, entry.value.runId);
         }
       }
       final validIds = tunnels.map((t) => t.id).toSet();
-      for (final id in _tunnelStats.keys.where((id) =>
-          !validIds.contains(id) && !_tunnelStatuses.containsKey(id)).toList()) {
+      for (final id
+          in _tunnelStats.keys
+              .where(
+                (id) =>
+                    !validIds.contains(id) && !_tunnelStatuses.containsKey(id),
+              )
+              .toList()) {
         _tunnelStats.remove(id)?.dispose();
       }
       _recomputeActiveTunnelCount();
@@ -4673,7 +6077,8 @@ class WorkbenchController extends ChangeNotifier {
   }
 
   Future<TunnelRuleModel> saveTunnel(Map<String, dynamic> input) async {
-    final raw = await bridge.invoke('saveTunnel', input) as Map<String, dynamic>;
+    final raw =
+        await bridge.invoke('saveTunnel', input) as Map<String, dynamic>;
     final saved = TunnelRuleModel.fromJson(raw);
     await refreshTunnels();
     showNotice(strings.t('tunnels.savedNotice'));
@@ -4706,7 +6111,9 @@ class WorkbenchController extends ChangeNotifier {
         showNotice(strings.t('tunnels.missingHost'));
         return false;
       }
-      if (host.auth == 'password' && !host.hasPassword && passwordOverride == null) {
+      if (host.auth == 'password' &&
+          !host.hasPassword &&
+          passwordOverride == null) {
         pendingPassword = PasswordPromptRequest(
           title: '隧道 · ${rule.name}',
           subtitle: '${host.username}@${host.address}:${host.port}',
@@ -4722,12 +6129,15 @@ class WorkbenchController extends ChangeNotifier {
     }
 
     try {
-      final raw = await bridge.invoke('startTunnel', {
-        'tunnelId': rule.id,
-        if (useMultiplex) 'sshSessionId': sid,
-        if (!useMultiplex && shareConnection) 'shareConnection': true,
-        if (passwordOverride != null && passwordOverride.isNotEmpty) 'password': passwordOverride,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('startTunnel', {
+                'tunnelId': rule.id,
+                if (useMultiplex) 'sshSessionId': sid,
+                if (!useMultiplex && shareConnection) 'shareConnection': true,
+                if (passwordOverride != null && passwordOverride.isNotEmpty)
+                  'password': passwordOverride,
+              })
+              as Map<String, dynamic>;
       if (_disposed) return false;
       final status = TunnelStatusModel.fromJson(raw);
       if (!_applyTunnelStatus(status)) return false;
@@ -4735,11 +6145,15 @@ class WorkbenchController extends ChangeNotifier {
       notifyListeners();
       if (!status.isRunning) {
         if (status.state == 'reconnecting') {
-          showNotice(status.message ?? strings.t('tunnels.status.reconnecting'));
+          showNotice(
+            status.message ?? strings.t('tunnels.status.reconnecting'),
+          );
         }
         return false;
       }
-      showNotice('${strings.t('tunnels.startedNotice')}：${rule.name} (${status.listenEndpoint})');
+      showNotice(
+        '${strings.t('tunnels.startedNotice')}：${rule.name} (${status.listenEndpoint})',
+      );
       return true;
     } catch (e) {
       if (!_disposed) {
@@ -4757,21 +6171,27 @@ class WorkbenchController extends ChangeNotifier {
     required Map<String, dynamic> ruleInput,
   }) async {
     final hostId = (ruleInput['hostId'] as String?)?.trim();
-    if (hostId != null && hostId.isNotEmpty && _findPaneBySessionId(sshSessionId)?.hostId != hostId) {
+    if (hostId != null &&
+        hostId.isNotEmpty &&
+        _findPaneBySessionId(sshSessionId)?.hostId != hostId) {
       showNotice(strings.t('tunnels.hostMismatch'));
       return false;
     }
     try {
-      final raw = await bridge.invoke('startTunnel', {
-        'sshSessionId': sshSessionId,
-        'rule': ruleInput,
-      }) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('startTunnel', {
+                'sshSessionId': sshSessionId,
+                'rule': ruleInput,
+              })
+              as Map<String, dynamic>;
       if (_disposed) return false;
       final status = TunnelStatusModel.fromJson(raw);
       if (!_applyTunnelStatus(status)) return false;
       _recomputeActiveTunnelCount();
       notifyListeners();
-      showNotice('${strings.t('tunnels.startedNotice')}：${status.name} (${status.listenEndpoint})');
+      showNotice(
+        '${strings.t('tunnels.startedNotice')}：${status.name} (${status.listenEndpoint})',
+      );
       return true;
     } catch (e) {
       if (!_disposed) {
@@ -4783,7 +6203,9 @@ class WorkbenchController extends ChangeNotifier {
 
   Future<void> stopTunnel(String tunnelId) async {
     try {
-      final raw = await bridge.invoke('stopTunnel', {'tunnelId': tunnelId}) as Map<String, dynamic>;
+      final raw =
+          await bridge.invoke('stopTunnel', {'tunnelId': tunnelId})
+              as Map<String, dynamic>;
       if (_disposed) return;
       final status = TunnelStatusModel.fromJson(raw);
       if (!_applyTunnelStatus(status)) return;
@@ -4800,7 +6222,8 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> stopAllTunnels({String? sshSessionId}) async {
     try {
       await bridge.invoke('stopAllTunnels', {
-        if (sshSessionId != null && sshSessionId.isNotEmpty) 'sshSessionId': sshSessionId,
+        if (sshSessionId != null && sshSessionId.isNotEmpty)
+          'sshSessionId': sshSessionId,
       });
       await refreshTunnels();
       if (!_disposed) {
@@ -4820,6 +6243,8 @@ class WorkbenchController extends ChangeNotifier {
     _updateCancelToken?.cancel();
     _updateCancelToken = null;
     _noticeTimer?.cancel();
+    _monitorTimer?.cancel();
+    _cwdFollowTimer?.cancel();
     _clipboardSaveTimer?.cancel();
     _clipboardSyncTimer?.cancel();
     _eventSub?.cancel();

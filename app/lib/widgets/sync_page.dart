@@ -919,6 +919,14 @@ class _SyncPageState extends State<SyncPage> {
                           label: Text(
                             st.phase == 'syncing' ? '同步中...' : '立即同步',
                           ),
+                        )
+                      else if (!st.signedIn &&
+                          st.phase == 'offline' &&
+                          st.serverUrl.isNotEmpty)
+                        ElevatedButton.icon(
+                          onPressed: busy ? null : ctrl.syncNow,
+                          icon: const Icon(LucideIcons.refreshCw, size: 14),
+                          label: const Text('重试连接'),
                         ),
                     ],
                   ),

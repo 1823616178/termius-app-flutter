@@ -2,6 +2,115 @@ import 'dart:typed_data';
 
 import 'typography_preferences.dart';
 
+class SshKeyMetaModel {
+  const SshKeyMetaModel({
+    required this.id,
+    required this.name,
+    required this.algorithm,
+    required this.fingerprint,
+    required this.publicKey,
+    this.hasPassphrase = false,
+    this.notes = '',
+    this.createdAt = '',
+    this.updatedAt = '',
+  });
+
+  final String id;
+  final String name;
+  final String algorithm;
+  final String fingerprint;
+  final String publicKey;
+  final bool hasPassphrase;
+  final String notes;
+  final String createdAt;
+  final String updatedAt;
+
+  String get shortAlgo => algorithm.replaceFirst('ssh-', '').toUpperCase();
+
+  factory SshKeyMetaModel.fromJson(Map<String, dynamic> j) => SshKeyMetaModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        algorithm: j['algorithm'] as String? ?? '',
+        fingerprint: j['fingerprint'] as String? ?? '',
+        publicKey: j['publicKey'] as String? ?? '',
+        hasPassphrase: j['hasPassphrase'] == true,
+        notes: j['notes'] as String? ?? '',
+        createdAt: j['createdAt'] as String? ?? '',
+        updatedAt: j['updatedAt'] as String? ?? '',
+      );
+}
+
+class SshConfigCandidateModel {
+  const SshConfigCandidateModel({
+    required this.alias,
+    required this.address,
+    required this.port,
+    required this.username,
+    this.identityFile,
+    this.identityFileExists = false,
+    this.proxyJump,
+    this.keepalive = 30,
+    this.alreadyExists = false,
+  });
+
+  final String alias;
+  final String address;
+  final int port;
+  final String username;
+  final String? identityFile;
+  final bool identityFileExists;
+  final String? proxyJump;
+  final int keepalive;
+  final bool alreadyExists;
+
+  factory SshConfigCandidateModel.fromJson(Map<String, dynamic> j) =>
+      SshConfigCandidateModel(
+        alias: j['alias'] as String? ?? '',
+        address: j['address'] as String? ?? '',
+        port: (j['port'] as num?)?.toInt() ?? 22,
+        username: j['username'] as String? ?? 'root',
+        identityFile: j['identityFile'] as String?,
+        identityFileExists: j['identityFileExists'] == true,
+        proxyJump: j['proxyJump'] as String?,
+        keepalive: (j['keepalive'] as num?)?.toInt() ?? 30,
+        alreadyExists: j['alreadyExists'] == true,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'alias': alias,
+        'address': address,
+        'port': port,
+        'username': username,
+        'identityFile': identityFile,
+        'identityFileExists': identityFileExists,
+        'proxyJump': proxyJump,
+        'keepalive': keepalive,
+        'alreadyExists': alreadyExists,
+      };
+}
+
+class SshConfigScanResultModel {
+  const SshConfigScanResultModel({
+    required this.path,
+    required this.exists,
+    required this.candidates,
+  });
+
+  final String path;
+  final bool exists;
+  final List<SshConfigCandidateModel> candidates;
+
+  factory SshConfigScanResultModel.fromJson(Map<String, dynamic> j) =>
+      SshConfigScanResultModel(
+        path: j['path'] as String? ?? '',
+        exists: j['exists'] == true,
+        candidates: (j['candidates'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(SshConfigCandidateModel.fromJson)
+            .toList(),
+      );
+}
+
 class HostModel {
   const HostModel({
     required this.id,
@@ -10,6 +119,13 @@ class HostModel {
     required this.port,
     required this.username,
     required this.auth,
+    this.privateKeyId,
+    this.jumpHostId,
+    this.proxyType = 'none',
+    this.proxyHost = '',
+    this.proxyPort = 0,
+    this.proxyUsername = '',
+    this.hasProxyPassword = false,
     required this.keepalive,
     this.groupId,
     required this.group,
@@ -25,7 +141,14 @@ class HostModel {
   final String address;
   final int port;
   final String username;
-  final String auth; // 'password' | 'agent'
+  final String auth; // 'password' | 'agent' | 'key'
+  final String? privateKeyId;
+  final String? jumpHostId;
+  final String proxyType; // 'none' | 'socks5' | 'http'
+  final String proxyHost;
+  final int proxyPort;
+  final String proxyUsername;
+  final bool hasProxyPassword;
   final int keepalive;
   final String? groupId;
   final String group;
@@ -35,6 +158,12 @@ class HostModel {
   final String? lastUsedAt;
   final String updatedAt;
 
+  bool get hasProxy =>
+      (proxyType == 'socks5' || proxyType == 'http') &&
+      proxyHost.isNotEmpty &&
+      proxyPort > 0;
+  bool get hasJumpHost => jumpHostId != null && jumpHostId!.isNotEmpty;
+
   factory HostModel.fromJson(Map<String, dynamic> j) => HostModel(
         id: j['id'] as String,
         name: j['name'] as String,
@@ -42,6 +171,13 @@ class HostModel {
         port: (j['port'] as num).toInt(),
         username: j['username'] as String,
         auth: j['auth'] as String? ?? 'password',
+        privateKeyId: j['privateKeyId'] as String?,
+        jumpHostId: j['jumpHostId'] as String?,
+        proxyType: j['proxyType'] as String? ?? 'none',
+        proxyHost: j['proxyHost'] as String? ?? '',
+        proxyPort: (j['proxyPort'] as num?)?.toInt() ?? 0,
+        proxyUsername: j['proxyUsername'] as String? ?? '',
+        hasProxyPassword: j['hasProxyPassword'] == true,
         keepalive: (j['keepalive'] as num?)?.toInt() ?? 30,
         groupId: j['groupId'] as String?,
         group: j['group'] as String? ?? '',
@@ -678,6 +814,8 @@ class BootstrapModel {
     this.terminalAdapters = const [],
     this.tunnels = const [],
     this.tunnelStatuses = const [],
+    this.sshKeys = const [],
+    this.snippets = const [],
   });
 
   final String platform;
@@ -693,6 +831,8 @@ class BootstrapModel {
   final List<TerminalAdapterProfileModel> terminalAdapters;
   final List<TunnelRuleModel> tunnels;
   final List<TunnelStatusModel> tunnelStatuses;
+  final List<SshKeyMetaModel> sshKeys;
+  final List<SnippetModel> snippets;
 
   factory BootstrapModel.fromJson(Map<String, dynamic> j) {
     final enc = j['encryption'] as Map<String, dynamic>? ?? const {};
@@ -727,6 +867,14 @@ class BootstrapModel {
       tunnelStatuses: (j['tunnelStatuses'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(TunnelStatusModel.fromJson)
+          .toList(),
+      sshKeys: (j['sshKeys'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(SshKeyMetaModel.fromJson)
+          .toList(),
+      snippets: (j['snippets'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(SnippetModel.fromJson)
           .toList(),
     );
   }
@@ -1524,3 +1672,194 @@ class SyncRevisionModel {
       );
 }
 
+enum TmuxAttachMode {
+  newTab,
+  splitHorizontal,
+  splitVertical,
+  currentPane,
+}
+
+class TmuxWindowModel {
+  const TmuxWindowModel({
+    required this.id,
+    required this.index,
+    required this.name,
+    required this.active,
+    required this.panes,
+    required this.currentCommand,
+    required this.currentPath,
+  });
+
+  final String id;
+  final int index;
+  final String name;
+  final bool active;
+  final int panes;
+  final String currentCommand;
+  final String currentPath;
+
+  factory TmuxWindowModel.fromJson(Map<String, dynamic> j) => TmuxWindowModel(
+        id: j['id'] as String? ?? '',
+        index: (j['index'] as num?)?.toInt() ?? 0,
+        name: j['name'] as String? ?? '',
+        active: j['active'] == true,
+        panes: (j['panes'] as num?)?.toInt() ?? 1,
+        currentCommand: j['currentCommand'] as String? ?? '',
+        currentPath: j['currentPath'] as String? ?? '',
+      );
+}
+
+class TmuxSessionModel {
+  const TmuxSessionModel({
+    required this.id,
+    required this.name,
+    required this.windowsCount,
+    required this.attached,
+    required this.createdEpoch,
+    required this.activityEpoch,
+    this.windows = const [],
+  });
+
+  final String id;
+  final String name;
+  final int windowsCount;
+  final int attached;
+  final int createdEpoch;
+  final int activityEpoch;
+  final List<TmuxWindowModel> windows;
+
+  bool get isAttached => attached > 0;
+
+  factory TmuxSessionModel.fromJson(Map<String, dynamic> j) => TmuxSessionModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        windowsCount: (j['windowsCount'] as num?)?.toInt() ?? 0,
+        attached: (j['attached'] as num?)?.toInt() ?? 0,
+        createdEpoch: (j['createdEpoch'] as num?)?.toInt() ?? 0,
+        activityEpoch: (j['activityEpoch'] as num?)?.toInt() ?? 0,
+        windows: (j['windows'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(TmuxWindowModel.fromJson)
+            .toList(),
+      );
+}
+
+class TmuxListResultModel {
+  const TmuxListResultModel({
+    required this.installed,
+    required this.serverRunning,
+    this.version,
+    this.sessions = const [],
+    this.error,
+  });
+
+  final bool installed;
+  final bool serverRunning;
+  final String? version;
+  final List<TmuxSessionModel> sessions;
+  final String? error;
+
+  factory TmuxListResultModel.fromJson(Map<String, dynamic> j) =>
+      TmuxListResultModel(
+        installed: j['installed'] == true,
+        serverRunning: j['serverRunning'] == true,
+        version: j['version'] as String?,
+        sessions: (j['sessions'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(TmuxSessionModel.fromJson)
+            .toList(),
+        error: j['error'] as String?,
+      );
+}
+
+class SnippetVariable {
+  const SnippetVariable({required this.name, this.defaultValue = ''});
+
+  final String name;
+  final String defaultValue;
+}
+
+final RegExp _snippetVarPattern = RegExp(r'\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)(?::([^}]*))?\s*\}\}');
+
+List<SnippetVariable> extractSnippetVariables(String command) {
+  final seen = <String>{};
+  final out = <SnippetVariable>[];
+  for (final m in _snippetVarPattern.allMatches(command)) {
+    final name = m.group(1)!.trim();
+    if (seen.add(name)) {
+      out.add(SnippetVariable(
+        name: name,
+        defaultValue: (m.group(2) ?? '').trim(),
+      ));
+    }
+  }
+  return out;
+}
+
+String renderSnippetCommand(String command, Map<String, String> values) {
+  return command.replaceAllMapped(_snippetVarPattern, (m) {
+    final name = m.group(1)!.trim();
+    final fallback = (m.group(2) ?? '').trim();
+    return values[name] ?? fallback;
+  });
+}
+
+class SnippetModel {
+  const SnippetModel({
+    required this.id,
+    required this.name,
+    this.group = '',
+    required this.command,
+    this.description = '',
+    this.autoExecute = false,
+    this.favorite = false,
+    this.updatedAt = '',
+  });
+
+  final String id;
+  final String name;
+  final String group;
+  final String command;
+  final String description;
+  final bool autoExecute;
+  final bool favorite;
+  final String updatedAt;
+
+  List<SnippetVariable> get variables => extractSnippetVariables(command);
+
+  factory SnippetModel.fromJson(Map<String, dynamic> j) => SnippetModel(
+        id: j['id'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        group: j['group'] as String? ?? '',
+        command: j['command'] as String? ?? '',
+        description: j['description'] as String? ?? '',
+        autoExecute: j['autoExecute'] == true,
+        favorite: j['favorite'] == true,
+        updatedAt: j['updatedAt'] as String? ?? '',
+      );
+}
+
+class RecordingStatusModel {
+  const RecordingStatusModel({
+    required this.active,
+    required this.path,
+    required this.format,
+    required this.bytesWritten,
+    required this.startedAtMs,
+  });
+
+  final bool active;
+  final String path;
+  final String format; // 'cast' | 'txt'
+  final int bytesWritten;
+  final int startedAtMs;
+
+  factory RecordingStatusModel.fromJson(Map<String, dynamic> j) =>
+      RecordingStatusModel(
+        active: j['active'] == true,
+        path: j['path'] as String? ?? '',
+        format: j['format'] as String? ?? 'cast',
+        bytesWritten: (j['bytesWritten'] as num?)?.toInt() ?? 0,
+        startedAtMs: (j['startedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}

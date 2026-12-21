@@ -17,12 +17,14 @@ class OrbitTitleBar extends StatelessWidget {
     required this.drag,
     required this.onMinimize,
     required this.onClose,
+    this.onOpenCommandPalette,
   });
 
   final WorkbenchController controller;
   final WorkspaceDrag drag;
   final VoidCallback onMinimize;
   final VoidCallback onClose;
+  final VoidCallback? onOpenCommandPalette;
 
   @override
   Widget build(BuildContext context) {
@@ -75,6 +77,43 @@ class OrbitTitleBar extends StatelessWidget {
           else
             brand,
           Expanded(child: WorkspaceTabStrip(controller: controller, drag: drag)),
+          if (onOpenCommandPalette != null)
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Tooltip(
+                message: '全局命令面板 (Ctrl+Shift+K / Ctrl+Shift+P)',
+                child: OrbitPressable(
+                  onTap: onOpenCommandPalette,
+                  pressScale: 0.94,
+                  builder: (context, hovered, _) => Container(
+                    height: 24,
+                    padding: const EdgeInsets.symmetric(horizontal: 7),
+                    decoration: BoxDecoration(
+                      color: hovered ? c.surface2 : c.surface1,
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(
+                        color: hovered ? c.accentPrimaryRing : c.borderControl,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(LucideIcons.search, size: 12, color: c.accentPrimary),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Ctrl+Shift+K',
+                          style: TextStyle(
+                            color: hovered ? c.textPrimary : c.textMuted,
+                            fontSize: 10.5,
+                            fontFamily: 'JetBrains Mono',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           LocalShellQuickButton(controller: controller),
           // Window controls (desktop only)
           if (isDesktopPlatform) ...[

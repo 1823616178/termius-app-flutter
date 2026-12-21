@@ -1,10 +1,12 @@
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../theme/flutter_material.dart';
+import '../models/monitor_models.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import 'orbit_ui.dart';
+import 'ssh_config_import_dialog.dart';
 
 class HostsPage extends StatelessWidget {
   const HostsPage({
@@ -59,6 +61,21 @@ class HostsPage extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 10),
+                  if (!compact) ...[
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        showDialog<void>(
+                          context: context,
+                          builder: (_) => SshConfigImportDialog(
+                            controller: controller,
+                          ),
+                        );
+                      },
+                      icon: const Icon(LucideIcons.fileCode2, size: 14),
+                      label: const Text('导入 SSH Config'),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   ElevatedButton.icon(
                     onPressed: onNewHost,
                     icon: const Icon(LucideIcons.plus, size: 15),
@@ -183,9 +200,22 @@ class HostsPage extends StatelessWidget {
                                           ),
                                         ),
                                         const SizedBox(height: 2),
-                                        Text(
-                                          '认证：${h.auth == 'agent' ? 'OpenSSH Agent' : (h.hasPassword ? '已加密保存密码' : '连接时输入密码')}',
-                                          style: TextStyle(color: c.textMuted, fontSize: 11),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '认证：${h.auth == 'agent' ? 'OpenSSH Agent' : (h.auth == 'key' ? '私钥库' : (h.hasPassword ? '已加密保存密码' : '连接时输入密码'))}'
+                                                '${h.hasJumpHost ? ' · 跳板机' : (h.hasProxy ? ' · ${h.proxyType.toUpperCase()}' : '')}',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(color: c.textMuted, fontSize: 11),
+                                              ),
+                                            ),
+                                            if (runningHostIds.contains(h.id))
+                                              _HostLiveMetricsPill(
+                                                snapshot: controller.monitorSnapshotForHost(h.id),
+                                              ),
+                                          ],
                                         ),
                                         const Spacer(),
                                         _HostActions(
@@ -295,6 +325,39 @@ class _HostActions extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+}
+
+class _HostLiveMetricsPill extends StatelessWidget {
+  const _HostLiveMetricsPill({required this.snapshot});
+
+  final ServerMonitorSnapshotModel? snapshot;
+
+  @override
+  Widget build(BuildContext context) {
+    final snap = snapshot;
+    if (snap == null) return const SizedBox.shrink();
+    final c = context.orbit;
+    final cpu = snap.overview.cpuPercent;
+    final mem = snap.overview.memPercent;
+    return Container(
+      margin: const EdgeInsets.only(left: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: c.surface2,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: c.borderSubtle),
+      ),
+      child: Text(
+        'CPU ${cpu.toStringAsFixed(0)}% · MEM ${mem.toStringAsFixed(0)}%',
+        style: TextStyle(
+          color: cpu >= 85 || mem >= 85 ? c.warning : c.accentSecondary,
+          fontSize: 9.5,
+          fontWeight: FontWeight.w600,
+          fontFamily: 'JetBrains Mono',
+        ),
+      ),
     );
   }
 }

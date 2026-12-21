@@ -20,6 +20,7 @@ import 'utils/display_corner_insets.dart';
 import 'utils/platform_file_io.dart';
 import 'widgets/clipboard_history_page.dart';
 import 'widgets/command_handbook_page.dart';
+import 'widgets/command_palette.dart';
 import 'widgets/dialogs.dart';
 import 'widgets/host_sidebar.dart';
 import 'widgets/hosts_page.dart';
@@ -75,7 +76,11 @@ Future<void> main() async {
   }
 
   final bridge = OrbitBridge.open();
-  final controller = WorkbenchController(bridge, fontBundle: OrbitFontBundle());
+  final controller = WorkbenchController(
+    bridge,
+    fontBundle: OrbitFontBundle(),
+    autoPollMiniTelemetry: true,
+  );
   runApp(
     GraphiteOrbitApp(controller: controller, autoCheckUpdatesOnStartup: true),
   );
@@ -561,6 +566,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       builder: (_) => HostEditorDialog(
         initial: host,
         groups: widget.controller.groups,
+        sshKeys: widget.controller.sshKeys,
+        allHosts: widget.controller.hosts,
         encryptionAvailable: widget.controller.encryptionAvailable,
         defaultKeepalive: widget.controller.preferences.sshKeepaliveInterval,
         globalKeepaliveOverride:
@@ -1084,6 +1091,13 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                                   unawaited(_handleMinimizeButton()),
                               onClose: () =>
                                   unawaited(_handleCloseButton(shellCtx)),
+                              onOpenCommandPalette: () => unawaited(
+                                openCommandPaletteDialog(
+                                  shellCtx,
+                                  controller: ctrl,
+                                  onNewHost: () => _openHostEditor(shellCtx),
+                                ),
+                              ),
                             ),
                             Expanded(
                               child: ctrl.initError != null
@@ -1467,6 +1481,65 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               : shell;
           final workbench = CallbackShortcuts(
             bindings: {
+              const SingleActivator(
+                LogicalKeyboardKey.keyK,
+                control: true,
+                shift: true,
+              ): () {
+                unawaited(
+                  openCommandPaletteDialog(
+                    shellCtx,
+                    controller: ctrl,
+                    onNewHost: () => _openHostEditor(shellCtx),
+                  ),
+                );
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.keyP,
+                control: true,
+                shift: true,
+              ): () {
+                unawaited(
+                  openCommandPaletteDialog(
+                    shellCtx,
+                    controller: ctrl,
+                    onNewHost: () => _openHostEditor(shellCtx),
+                  ),
+                );
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.keyK,
+                meta: true,
+              ): () {
+                unawaited(
+                  openCommandPaletteDialog(
+                    shellCtx,
+                    controller: ctrl,
+                    onNewHost: () => _openHostEditor(shellCtx),
+                  ),
+                );
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.keyM,
+                control: true,
+                shift: true,
+              ): () {
+                ctrl.toggleMonitorDrawer();
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.keyX,
+                control: true,
+                shift: true,
+              ): () {
+                ctrl.toggleTmuxDrawer();
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.keyB,
+                control: true,
+                shift: true,
+              ): () {
+                ctrl.toggleBroadcastMode(triggerPane: ctrl.focusedPane);
+              },
               const SingleActivator(
                 LogicalKeyboardKey.keyT,
                 control: true,
