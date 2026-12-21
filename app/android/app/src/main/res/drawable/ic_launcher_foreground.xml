@@ -4,11 +4,15 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- A compact mobile-only terminal panel. The large simple silhouette stays
+         legible after Android applies a circular or squircle launcher mask. -->
     <path
         android:fillColor="@color/orbit_icon_foreground"
-        android:fillType="evenOdd"
-        android:pathData="M54,12A42,42 0,1 0,54 96A42,42 0,1 0,54 12M54,20A34,34 0,1 1,54 88A34,34 0,1 1,54 20" />
+        android:pathData="M37,21L71,21A16,16 0,0 1,87 37L87,71A16,16 0,0 1,71 87L37,87A16,16 0,0 1,21 71L21,37A16,16 0,0 1,37 21Z" />
     <path
-        android:fillColor="#FF080B0A"
-        android:pathData="M31,43L43,54L31,65L27,61L35,54L27,47Z M47,64L79,64L79,70L47,70Z" />
+        android:fillColor="@color/orbit_icon_ink"
+        android:pathData="M35,45L47,54L35,63L31,58L39,54L31,50Z M51,61L74,61L74,67L51,67Z" />
+    <path
+        android:fillColor="@color/orbit_icon_accent"
+        android:pathData="M72,32A6,6 0,1 0,72 44A6,6 0,1 0,72 32Z" />
 </vector>
