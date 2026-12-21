@@ -174,7 +174,10 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          # AGP 9.3's lint runtime uses JDK 21 APIs. Keep CI aligned with
+          # the supported toolchain so release lint does not crash in a
+          # transitive Android plugin.
+          java-version: '21'
           cache: gradle
 
       - name: Set up Android SDK

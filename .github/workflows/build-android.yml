@@ -37,7 +37,8 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          # Keep Android CI on the JDK used by the current AGP/lint toolchain.
+          java-version: '21'
           cache: gradle
 
       - name: Set up Android SDK
