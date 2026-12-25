@@ -1966,14 +1966,41 @@ void main() {
     final cat = find.byType(SwordCat);
     expect(tester.getTopLeft(cat).dx, 0);
     expect(tester.getSize(cat), const Size(48, 90));
+    // Track the dark pixels of the upper eye while the cat is sideways.
+    Future<double> eyeCenter() async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.descendant(of: cat, matching: find.byType(RepaintBoundary)),
+      );
+      final center = await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final rgba = (await image.toByteData())!;
+          final ink = <int>[];
+          for (var y = 27; y < 37; y++) {
+            for (var x = 2; x < 20; x++) {
+              final index = 4 * (y * image.width + x);
+              if (rgba.getUint8(index + 3) > 200 && rgba.getUint8(index) < 100) {
+                ink.add(x);
+              }
+            }
+          }
+          return ink.reduce((a, b) => a + b) / ink.length;
+        } finally {
+          image.dispose();
+        }
+      });
+      return center!;
+    }
+    final restingEye = await eyeCenter();
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: Offset.zero);
     addTearDown(mouse.removePointer);
-    await mouse.moveTo(tester.getCenter(cat) + const Offset(12, -10));
+    await mouse.moveTo(tester.getCenter(cat) + const Offset(20, 0));
     await tester.pump();
     expect(tester.binding.hasScheduledFrame, isTrue);
     await tester.pumpAndSettle();
     expect(tester.getSize(cat).width, 48);
+    expect(await eyeCenter(), greaterThan(restingEye + 1));
     await tester.tap(cat);
     await tester.pump();
     expect(tester.binding.hasScheduledFrame, isTrue);
