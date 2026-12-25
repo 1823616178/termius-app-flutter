@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show Float32List, Int32List, Uint16List;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -1211,8 +1211,12 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
     }
 
-    // Let IME finish composing characters before intercepting raw keys.
-    if (_imeComposing || _composingText.isNotEmpty) {
+    // Windows can leave an empty composition open after deleting the last
+    // Pinyin letter. Handle plain Space normally without resetting the IME.
+    final plainWindowsSpace = key == LogicalKeyboardKey.space &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        !ctrl && !alt && !shift && !meta;
+    if (_composingText.isNotEmpty || (_imeComposing && !plainWindowsSpace)) {
       return KeyEventResult.ignored;
     }
 

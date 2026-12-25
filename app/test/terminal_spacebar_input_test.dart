@@ -199,6 +199,40 @@ void main() {
     expect(env.bridge.sentInputs, [' ', ' ', ' ', '\x1b ', '\x00']);
   });
 
+  testWidgets('Windows Space works after clearing Pinyin before composition ends', (
+    tester,
+  ) async {
+    final env = await _createSession();
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final viewport = tester.state<TerminalViewportState>(find.byType(TerminalViewport));
+    final ime = _FakeWindowsTextInputPlugin();
+    ime.composeBegin(viewport);
+    ime.composeChange(viewport, 'n', 1);
+    ime.composeChange(viewport, '', 0);
+    await tester.pump();
+
+    // The IME still reports an empty composing range but sends no WM_CHAR.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(env.bridge.sentInputs, [' ', ' ']);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    ime.composeChange(viewport, 'ni', 2);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space, character: ' ');
+    ime.composeChange(viewport, '你', 1);
+    ime.composeEnd(viewport);
+    await tester.pump();
+    expect(env.bridge.sentInputs, [' ', ' ', '你']);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   testWidgets('AltGr+Space preserves the layout character on press and repeat', (tester) async {
     final env = await _createSession();
     addTearDown(() async {
