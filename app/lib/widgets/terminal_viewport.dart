@@ -791,7 +791,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         _sendDesktopCommittedText(prefixDelta);
       }
 
-      _imeComposing = true;
+      // Microsoft Pinyin can leave a collapsed range after cancellation or
+      // commit. Keep the native session intact, but only block terminal input
+      // while the range contains preedit text.
+      _imeComposing = preview.isNotEmpty;
       if (preview.isNotEmpty && _composingText != preview && (_snapshot?.displayOffset ?? 0) > 0) {
         unawaited(widget.controller.scrollTerminalToBottom(widget.pane.sessionId));
       }
@@ -1211,8 +1214,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
     }
 
-    // Let IME finish composing characters before intercepting raw keys.
-    if (_imeComposing || _composingText.isNotEmpty) {
+    // Leave Space and Enter to the IME while selecting a candidate.
+    if (_composingText.isNotEmpty || (_useSentinelIme && _imeComposing)) {
       return KeyEventResult.ignored;
     }
 
