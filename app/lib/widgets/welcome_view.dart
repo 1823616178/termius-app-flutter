@@ -79,6 +79,11 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = widget.compactShell || constraints.maxWidth < 640;
+        final cat = SwordCat(
+          label: s.t('welcome.pet'),
+          typing: _quickCtrl.text.isNotEmpty,
+          invalid: _quickError != null,
+        );
         return Container(
           color: c.appBg,
           alignment: compact ? Alignment.topCenter : Alignment.center,
@@ -95,7 +100,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (!compact) ...[
+                  if (!compact)
                     Row(
                       children: [
                         Container(
@@ -144,10 +149,9 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                             ],
                           ),
                         ),
+                        SizedBox(width: 176, height: 110, child: cat),
                       ],
                     ),
-                    const SizedBox(height: 20),
-                  ],
                   // Quick Connect Bar
                   Container(
                     padding: compact
@@ -220,14 +224,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                   ),
                                 ),
                               ),
-                              Flexible(
-                                flex: 5,
-                                child: SwordCat(
-                                  label: s.t('mobile.pet'),
-                                  typing: _quickCtrl.text.isNotEmpty,
-                                  invalid: _quickError != null,
-                                ),
-                              ),
+                              Flexible(flex: 5, child: cat),
                             ],
                           ),
                         Row(

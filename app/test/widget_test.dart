@@ -1946,6 +1946,45 @@ void main() {
     expect(scrollable.position.pixels, greaterThan(0));
   });
 
+  testWidgets('Desktop sword cat reacts to hover, tap and reduced motion', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    addTearDown(controller.dispose);
+    Future<void> showCat({bool reduced = false}) => tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: MediaQuery(
+          data: MediaQueryData(disableAnimations: reduced),
+          child: Scaffold(
+            body: WorkspaceWelcomeView(controller: controller, onNewHost: () {}),
+          ),
+        ),
+      ),
+    );
+    await showCat();
+    final cat = find.byType(SwordCat);
+    expect(tester.getSize(cat), const Size(176, 110));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(cat) + const Offset(30, -10));
+    await tester.pump();
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pumpAndSettle();
+    await tester.tap(cat);
+    await tester.pump();
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await showCat(reduced: true);
+    await tester.pumpAndSettle();
+    await tester.tap(cat, warnIfMissed: false);
+    await tester.pump(const Duration(seconds: 4));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
+
   testWidgets('Phone quick connect supports large text, validation and the keyboard', (tester) async {
     _mockSupportDirectory();
     await tester.binding.setSurfaceSize(const Size(320, 640));
