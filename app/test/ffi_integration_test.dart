@@ -7,6 +7,21 @@ import 'package:graphite_orbit/bridge/orbit_bridge.dart';
 import 'package:graphite_orbit/models/orbit_models.dart';
 import 'package:graphite_orbit/models/typography_preferences.dart';
 
+Future<void> _deleteTestDirectory(Directory directory) async {
+  // Windows can briefly retain native file handles after bridge shutdown.
+  for (var attempt = 0; ; attempt++) {
+    try {
+      await directory.delete(recursive: true);
+      return;
+    } on FileSystemException catch (error) {
+      if (!Platform.isWindows || error.osError?.errorCode != 32 || attempt >= 5) {
+        rethrow;
+      }
+      await Future<void>.delayed(Duration(milliseconds: 50 << attempt));
+    }
+  }
+}
+
 void main() {
   test('Tunnel events preserve the type and stop cancels a pending SSH handshake', () async {
     final dir = await Directory.systemTemp.createTemp('orbit_tunnel_events_');
@@ -52,7 +67,7 @@ void main() {
       await subscription.cancel();
       if (accepted.isCompleted) (await accepted.future).destroy();
       await server.close();
-      await dir.delete(recursive: true);
+      await _deleteTestDirectory(dir);
     }
   });
 
@@ -87,7 +102,7 @@ void main() {
       await subscription.cancel();
       if (accepted.isCompleted) (await accepted.future).destroy();
       await server.close();
-      await dir.delete(recursive: true);
+      await _deleteTestDirectory(dir);
     }
   });
 
@@ -111,7 +126,7 @@ void main() {
       expect(restored.preferences.terminalGpuRendering, isFalse);
     } finally {
       await bridge.shutdown();
-      await directory.delete(recursive: true);
+      await _deleteTestDirectory(directory);
     }
   });
 
@@ -430,7 +445,7 @@ void main() {
       await bridge.invoke('closeSession', {'sessionId': localSid});
     } finally {
       bridge.dispose();
-      await tempDir.delete(recursive: true);
+      await _deleteTestDirectory(tempDir);
     }
   });
 }
