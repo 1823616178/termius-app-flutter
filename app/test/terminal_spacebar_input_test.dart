@@ -199,7 +199,7 @@ void main() {
     expect(env.bridge.sentInputs, [' ', ' ', ' ', '\x1b ', '\x00']);
   });
 
-  testWidgets('Windows Space works after clearing Pinyin before composition ends', (
+  testWidgets('Spacebar works after Windows IME leaves a collapsed composing range', (
     tester,
   ) async {
     final env = await _createSession();
@@ -209,9 +209,68 @@ void main() {
     });
     await _pumpMouseViewport(tester, env);
     final viewport = tester.state<TerminalViewportState>(find.byType(TerminalViewport));
+
+    void collapseAtEnd(String text) {
+      viewport.updateEditingValue(TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+        composing: TextRange.collapsed(text.length),
+      ));
+    }
+
+    collapseAtEnd('');
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(env.bridge.sentInputs, [' ']);
+
+    collapseAtEnd('abc');
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    collapseAtEnd('abc');
+    await tester.pump();
+    expect(env.bridge.sentInputs, [' ', 'abc', ' ']);
+    expect(viewport.currentTextEditingValue!.composing, TextRange.empty);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC, character: 'c');
+    for (var i = 0; i < 5; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyD, character: 'd');
+    await tester.pump();
+    expect(env.bridge.sentInputs.join(), ' abc c     d');
+    env.bridge.sentInputs.clear();
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    viewport.performAction(TextInputAction.newline);
+    await tester.pump();
+    expect(env.bridge.sentInputs, ['\x00', '\r', '\r']);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('Pinyin Spacebar still selects candidate when preedit is visible', (
+    tester,
+  ) async {
+    final env = await _createSession();
     final ime = _FakeWindowsTextInputPlugin();
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.textInput,
+      ime.handleMethodCall,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      tester.testTextInput.register();
+      env.ctrl.dispose();
+    });
+    await _pumpMouseViewport(tester, env);
+    final viewport = tester.state<TerminalViewportState>(find.byType(TerminalViewport));
+    final initialCalls = ime.setEditingStateCalls;
     ime.composeBegin(viewport);
+    // sendKeyEvent defaults to a printable 'n'. An IME-consumed key has
+    // no character until the platform sends a preedit update.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyN, character: '');
     ime.composeChange(viewport, 'n', 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     ime.composeChange(viewport, '', 0);
     await tester.pump();
 
@@ -221,16 +280,22 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
     await tester.pump();
     expect(env.bridge.sentInputs, [' ', ' ']);
+    expect(ime.composing, isTrue);
+    expect(ime.setEditingStateCalls, initialCalls);
 
     await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     ime.composeChange(viewport, 'ni', 2);
     await tester.sendKeyEvent(LogicalKeyboardKey.space, character: ' ');
+    viewport.performAction(TextInputAction.newline);
+    await tester.pump();
+    expect(env.bridge.sentInputs, [' ', ' ']);
     ime.composeChange(viewport, '你', 1);
     ime.composeEnd(viewport);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
     await tester.pump();
-    expect(env.bridge.sentInputs, [' ', ' ', '你']);
+    expect(env.bridge.sentInputs, [' ', ' ', '你', ' ']);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('AltGr+Space preserves the layout character on press and repeat', (tester) async {
@@ -1499,7 +1564,7 @@ class _FakeWindowsTextInputPlugin {
       _compStart = compBase <= compExtent ? compBase : compExtent;
       _compEnd = compBase <= compExtent ? compExtent : compBase;
       composing = _compStart != _compEnd;
-    } else if (call.method == 'TextInput.setClient') {
+    } else if (call.method == 'TextInput.setClient' || call.method == 'TextInput.clearClient') {
       _text = '';
       _selStart = _selEnd = 0;
       _compStart = _compEnd = 0;

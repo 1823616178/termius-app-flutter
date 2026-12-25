@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show Float32List, Int32List, Uint16List;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -791,7 +791,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         _sendDesktopCommittedText(prefixDelta);
       }
 
-      _imeComposing = true;
+      // Microsoft Pinyin can leave a collapsed range after cancellation or
+      // commit. Keep the native session intact, but only block terminal input
+      // while the range contains preedit text.
+      _imeComposing = preview.isNotEmpty;
       if (preview.isNotEmpty && _composingText != preview && (_snapshot?.displayOffset ?? 0) > 0) {
         unawaited(widget.controller.scrollTerminalToBottom(widget.pane.sessionId));
       }
@@ -1211,12 +1214,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       }
     }
 
-    // Windows can leave an empty composition open after deleting the last
-    // Pinyin letter. Handle plain Space normally without resetting the IME.
-    final plainWindowsSpace = key == LogicalKeyboardKey.space &&
-        defaultTargetPlatform == TargetPlatform.windows &&
-        !ctrl && !alt && !shift && !meta;
-    if (_composingText.isNotEmpty || (_imeComposing && !plainWindowsSpace)) {
+    // Leave Space and Enter to the IME while selecting a candidate.
+    if (_composingText.isNotEmpty || (_useSentinelIme && _imeComposing)) {
       return KeyEventResult.ignored;
     }
 
