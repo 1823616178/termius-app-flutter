@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
-import '../l10n/strings.dart';
 import '../models/orbit_models.dart';
 import '../models/typography_preferences.dart';
 import '../state/workbench_controller.dart';
@@ -47,7 +45,6 @@ class _CastReplayPageState extends State<CastReplayPage> {
   double _speed = 1;
   double _position = 0;
   bool _scrubbing = false;
-  int _appliedEvents = 0;
   int _lastGeneration = 0;
   int? _scheduledFrame;
   ViewportSnapshot? _snapshot;
@@ -183,7 +180,6 @@ class _CastReplayPageState extends State<CastReplayPage> {
       _eventCount = (res['eventCount'] as num).toInt();
       _skippedLines = (res['skippedLines'] as num).toInt();
       _position = (res['positionSec'] as num).toDouble();
-      _appliedEvents = 0;
       _nextEventAt = (res['nextEventAt'] as num?)?.toDouble();
       _playing = false;
       _pendingSeek = null;
@@ -278,7 +274,6 @@ class _CastReplayPageState extends State<CastReplayPage> {
         'positionSec': target,
       });
       if (!mounted || _replayId != id) return;
-      _appliedEvents = (res['appliedEvents'] as num).toInt();
       _position = (res['positionSec'] as num).toDouble();
       _nextEventAt = (res['nextEventAt'] as num?)?.toDouble();
       _schedulePull();
@@ -466,42 +461,31 @@ class _CastReplayPageState extends State<CastReplayPage> {
             borderRadius: BorderRadius.circular(10),
             child: ColoredBox(
               color: background,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final scale = math.min(
-                    1.0,
-                    math.min(
-                      constraints.maxWidth / gridWidth,
-                      constraints.maxHeight / gridHeight,
-                    ),
-                  );
-                  return Center(
-                    child: FittedBox(
-                      fit: BoxFit.contain,
-                      child: SizedBox(
-                        width: gridWidth,
-                        height: gridHeight,
-                        child: RepaintBoundary(
-                          child: CustomPaint(
-                            willChange: true,
-                            painter: TerminalCanvasPainter(
-                              repaint: _paintTick,
-                              getSnapshot: () => _snapshot,
-                              layout: layout,
-                              atlas: _atlas,
-                              paragraphs: _paragraphs,
-                              batches: _paintBuffers,
-                              cellWidth: _cellWidth,
-                              cellHeight: _cellHeight,
-                              rowPictures: _rowPictures,
-                              defaultBg: background,
-                            ),
-                          ),
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.contain,
+                  child: SizedBox(
+                    width: gridWidth,
+                    height: gridHeight,
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        willChange: true,
+                        painter: TerminalCanvasPainter(
+                          repaint: _paintTick,
+                          getSnapshot: () => _snapshot,
+                          layout: layout,
+                          atlas: _atlas,
+                          paragraphs: _paragraphs,
+                          batches: _paintBuffers,
+                          cellWidth: _cellWidth,
+                          cellHeight: _cellHeight,
+                          rowPictures: _rowPictures,
+                          defaultBg: background,
                         ),
                       ),
                     ),
-                  );
-                },
+                  ),
+                ),
               ),
             ),
           ),
