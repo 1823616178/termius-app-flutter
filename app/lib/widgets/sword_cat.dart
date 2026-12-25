@@ -7,6 +7,11 @@ import 'orbit_ui.dart';
 
 /// The cat watches the address field and reacts to a tap or a format error.
 class SwordCat extends StatefulWidget {
+  static const double expandedWidth = 128;
+  static const double height = 90;
+
+  static double _width(double reveal) => 48 + (expandedWidth - 48) * reveal;
+
   const SwordCat({
     super.key,
     required this.label,
@@ -35,6 +40,16 @@ class _SwordCatState extends State<SwordCat>
   Timer? _pause;
   Offset _look = Offset.zero;
   bool _enabled = false;
+  bool _expanded = false;
+
+  void _toggle() {
+    setState(() => _expanded = !_expanded);
+    if (_enabled && _expanded) {
+      _hop.forward(from: 0);
+    } else {
+      _hop.reset();
+    }
+  }
 
   @override
   void initState() {
@@ -94,11 +109,12 @@ class _SwordCatState extends State<SwordCat>
   @override
   Widget build(BuildContext context) {
     return Semantics(
-      button: _enabled,
+      button: true,
+      expanded: _expanded,
       label: widget.label,
       child: RepaintBoundary(
         child: MouseRegion(
-          cursor: _enabled ? SystemMouseCursors.click : MouseCursor.defer,
+          cursor: SystemMouseCursors.click,
           onHover: _enabled
               ? (event) {
                   final size = context.size!;
@@ -114,20 +130,28 @@ class _SwordCatState extends State<SwordCat>
           onExit: (_) => setState(() => _look = Offset.zero),
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: _enabled ? () => _hop.forward(from: 0) : null,
-            child: TweenAnimationBuilder<Offset>(
-              tween: Tween(end: _look),
-              duration: _enabled ? OrbitMotion.fast : Duration.zero,
-              curve: Curves.easeOut,
-              builder: (context, look, _) => CustomPaint(
-                size: const Size(144, 90),
-                painter: _SwordCatPainter(
-                  hop: _hop,
-                  idle: _idle,
-                  look: look,
-                  typing: widget.typing,
-                  invalid: widget.invalid,
-                  colors: context.orbit,
+            onTap: _toggle,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(end: _expanded ? 1.0 : 0.0),
+              duration: _enabled
+                  ? const Duration(milliseconds: 380)
+                  : Duration.zero,
+              curve: Curves.easeInOutCubic,
+              builder: (context, reveal, _) => TweenAnimationBuilder<Offset>(
+                tween: Tween(end: _look),
+                duration: _enabled ? OrbitMotion.fast : Duration.zero,
+                curve: Curves.easeOut,
+                builder: (context, look, _) => CustomPaint(
+                  size: Size(SwordCat._width(reveal), SwordCat.height),
+                  painter: _SwordCatPainter(
+                    reveal: reveal,
+                    hop: _hop,
+                    idle: _idle,
+                    look: look,
+                    typing: widget.typing,
+                    invalid: widget.invalid,
+                    colors: context.orbit,
+                  ),
                 ),
               ),
             ),
@@ -140,6 +164,7 @@ class _SwordCatState extends State<SwordCat>
 
 class _SwordCatPainter extends CustomPainter {
   _SwordCatPainter({
+    required this.reveal,
     required this.hop,
     required this.idle,
     required this.look,
@@ -148,6 +173,7 @@ class _SwordCatPainter extends CustomPainter {
     required this.colors,
   }) : super(repaint: Listenable.merge([hop, idle]));
 
+  final double reveal;
   final Animation<double> hop;
   final Animation<double> idle;
   final Offset look;
@@ -163,12 +189,18 @@ class _SwordCatPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final scale = math.min(size.width / 144, size.height / 90);
+    final scale = math.min(
+      size.width / SwordCat._width(reveal),
+      size.height / SwordCat.height,
+    );
+    final hidden = 1 - reveal;
     final bounce = math.sin(hop.value * math.pi);
     final phase = idle.value * math.pi * 2;
     final breath = (1 - math.cos(phase)) / 2;
     final blink = (1 - (idle.value - .42).abs() / .055).clamp(0.0, 1.0);
-    final gaze = typing ? const Offset(-.75, .8) : look;
+    final target = typing ? const Offset(-.75, .8) : look;
+    final tilt = hidden * math.pi / 2;
+    final gaze = Offset.fromDirection(target.direction - tilt, target.distance);
     final jade = colors.accentSecondary;
     final gold = colors.accentPrimaryHover;
     Paint fill(Color color) => Paint()..color = color;
@@ -200,9 +232,15 @@ class _SwordCatPainter extends CustomPainter {
     }
 
     canvas.save();
-    canvas.translate(size.width / 2, size.height);
+    canvas.clipRect(Offset.zero & size);
+    canvas.translate(0, size.height / 2);
     canvas.scale(scale);
-    canvas.translate(-5, -90);
+    // Pivot around the face center, keeping the chin behind the sidebar.
+    canvas.translate(7 + 53 * reveal, 6 * reveal);
+    canvas.rotate(tilt);
+    canvas.save();
+    canvas.scale(reveal);
+    canvas.translate(0, -51);
     oval(0, 51, 76, 76, colors.accentPrimarySoft);
     star(-50, 34, 5, gold);
     star(-42, 21, 2.5, jade);
@@ -225,8 +263,9 @@ class _SwordCatPainter extends CustomPainter {
     oval(0, 16, 5, 12, colors.seal);
     canvas.restore();
 
+    canvas.restore();
     canvas.save();
-    canvas.translate(gaze.dx * 2, 51 - 7 * bounce - 2 * breath);
+    canvas.translate(gaze.dx * 2, -7 * bounce * reveal - 2 * breath);
     canvas.rotate(.08 * gaze.dx + .035 * math.sin(phase));
     canvas.rotate(invalid ? -.18 : .09 * bounce);
     for (final sign in [-1.0, 1.0]) {
@@ -326,7 +365,9 @@ class _SwordCatPainter extends CustomPainter {
     oval(0, 5, 5, 3.6, _ink);
     canvas.restore();
 
-    // Jade scarf, bell and paws resting on the input.
+    // Jade scarf and bell follow the body out.
+    canvas.save();
+    canvas.translate(0, -51);
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         const Rect.fromLTWH(-25, 72, 50, 14),
@@ -337,16 +378,20 @@ class _SwordCatPainter extends CustomPainter {
     final bellX = 4 * math.sin(2 * math.pi * hop.value);
     oval(bellX, 81, 12, 12, gold);
     oval(bellX, 83, 3, 3, _ink);
+    canvas.restore();
+
+    // The two paws grip the edge above and below the face, then land
+    // underneath the bell as the cat turns upright.
     for (final x in [-21.0, 21.0]) {
       canvas.save();
-      canvas.translate(0, x < 0 ? -4 * bounce : -9 * bounce);
-      oval(x, 83, 19, 14, _cream);
+      canvas.translate(
+        x + x.sign * 12 * hidden,
+        32 * reveal - (x < 0 ? 4 : 9) * bounce,
+      );
+      canvas.rotate(-2 * tilt);
+      oval(0, 0, 19, 14, _cream);
       for (final dx in [-2.5, 2.5]) {
-        canvas.drawLine(
-          Offset(x + dx, 86),
-          Offset(x + dx, 89),
-          line(_fur, 1.5),
-        );
+        canvas.drawLine(Offset(dx, 3), Offset(dx, 6), line(_fur, 1.5));
       }
       canvas.restore();
     }
@@ -355,6 +400,7 @@ class _SwordCatPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_SwordCatPainter old) =>
+      old.reveal != reveal ||
       old.typing != typing ||
       old.invalid != invalid ||
       old.hop != hop ||

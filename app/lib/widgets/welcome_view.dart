@@ -79,30 +79,34 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = widget.compactShell || constraints.maxWidth < 640;
-        final cat = SwordCat(
-          label: s.t('welcome.pet'),
-          typing: _quickCtrl.text.isNotEmpty,
-          invalid: _quickError != null,
+        final margin = ((constraints.maxWidth - 820) / 2).clamp(
+          compact ? 14.0 : 40.0,
+          double.infinity,
         );
+        const petSpace = SwordCat.expandedWidth + 8;
+        final titleInset = (petSpace - margin).clamp(0.0, petSpace);
         return Container(
           color: c.appBg,
           alignment: compact ? Alignment.topCenter : Alignment.center,
-          child: SingleChildScrollView(
-            keyboardDismissBehavior: compact
-                ? ScrollViewKeyboardDismissBehavior.onDrag
-                : ScrollViewKeyboardDismissBehavior.manual,
-            padding: EdgeInsets.symmetric(
-              horizontal: compact ? 14 : 40,
-              vertical: compact ? 14 : 32,
+          child: _WelcomeScrollView(
+            compact: compact,
+            cat: SwordCat(
+              label: s.t('welcome.pet'),
+              typing: _quickCtrl.text.isNotEmpty,
+              invalid: _quickError != null,
             ),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 820),
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: margin),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (!compact)
                     Row(
                       children: [
+                        SizedBox(
+                          width: titleInset,
+                          height: SwordCat.height + 20,
+                        ),
                         Container(
                           width: 42,
                           height: 42,
@@ -149,7 +153,6 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                             ],
                           ),
                         ),
-                        SizedBox(width: 176, height: 110, child: cat),
                       ],
                     ),
                   // Quick Connect Bar
@@ -192,8 +195,11 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
+                              SizedBox(
+                                width: (titleInset - 12).clamp(0.0, petSpace),
+                                height: SwordCat.height,
+                              ),
                               Expanded(
-                                flex: 6,
                                 child: Padding(
                                   padding: const EdgeInsets.fromLTRB(
                                     4,
@@ -224,7 +230,6 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                   ),
                                 ),
                               ),
-                              Flexible(flex: 5, child: cat),
                             ],
                           ),
                         Row(
@@ -512,6 +517,33 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
       },
     );
   }
+}
+
+/// Keep the pet flush with the sidebar even when the form is centered.
+class _WelcomeScrollView extends StatelessWidget {
+  const _WelcomeScrollView({
+    required this.compact,
+    required this.cat,
+    required this.child,
+  });
+
+  final bool compact;
+  final Widget cat;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    keyboardDismissBehavior: compact
+        ? ScrollViewKeyboardDismissBehavior.onDrag
+        : ScrollViewKeyboardDismissBehavior.manual,
+    padding: EdgeInsets.symmetric(vertical: compact ? 14 : 32),
+    child: Stack(
+      children: [
+        child,
+        Positioned(left: 0, top: compact ? 5 : 10, child: cat),
+      ],
+    ),
+  );
 }
 
 class _HostCardSection extends StatelessWidget {
