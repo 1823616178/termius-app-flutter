@@ -372,7 +372,7 @@ class _MobileHostFiltersState extends State<_MobileHostFilters> {
                         child: Text(
                           name.isEmpty ? s.t('sidebar.allGroups') : name,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                             color: controller.selectedGroup == name
                                 ? c.accentPrimary
                                 : c.textSecondary,
@@ -450,6 +450,10 @@ class _MobileHostCard extends StatelessWidget {
       'key' => s.t('mobile.key'),
       _ => s.t(host.hasPassword ? 'mobile.savedPassword' : 'mobile.password'),
     };
+    final actionText = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    );
     final details = [
       if (host.group.isNotEmpty) host.group,
       auth,
@@ -557,6 +561,7 @@ class _MobileHostCard extends StatelessWidget {
                 child: FilledButton.icon(
                   onPressed: () => controller.openHostTab(host),
                   style: FilledButton.styleFrom(
+                    textStyle: actionText,
                     backgroundColor: c.accentPrimarySoft,
                     foregroundColor: c.accentPrimaryHover,
                     minimumSize: const Size(0, 48),
@@ -572,6 +577,7 @@ class _MobileHostCard extends StatelessWidget {
                 child: OutlinedButton.icon(
                   onPressed: () => controller.openSftpHostTab(host),
                   style: OutlinedButton.styleFrom(
+                    textStyle: actionText,
                     foregroundColor: c.accentSecondary,
                     minimumSize: const Size(0, 48),
                     padding: const EdgeInsets.symmetric(horizontal: 6),

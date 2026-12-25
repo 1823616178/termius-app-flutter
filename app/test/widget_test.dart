@@ -1992,6 +1992,7 @@ void main() {
           'id': group,
           'name': 'Server $group',
           'address': '2001:db8::1',
+          'port': 22,
           'username': 'deploy',
           'group': group,
         }),

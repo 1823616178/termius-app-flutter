@@ -244,13 +244,8 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                   textInputAction: compact
                                       ? TextInputAction.go
                                       : null,
-                                  onChanged: (_) {
-                                    if (_quickError != null) {
-                                      setState(() => _quickError = null);
-                                    } else {
-                                      setState(() {});
-                                    }
-                                  },
+                                  onChanged: (_) =>
+                                      setState(() => _quickError = null),
                                   onSubmitted: (_) => _submitQuickConnect(),
                                   textAlignVertical: TextAlignVertical.center,
                                   style: TextStyle(
@@ -264,6 +259,18 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                     fontSize: 13,
                                   ),
                                   decoration: InputDecoration(
+                                    contentPadding: compact
+                                        ? const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 14,
+                                          )
+                                        : null,
+                                    hintStyle: compact
+                                        ? TextStyle(
+                                            color: c.textSecondary,
+                                            fontSize: 13,
+                                          )
+                                        : null,
                                     hintText: compact
                                         ? 'user@host[:port]'
                                         : s.t('welcome.quickConnectHint'),
