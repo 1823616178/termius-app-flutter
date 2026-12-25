@@ -159,12 +159,7 @@ class _HostSidebarState extends State<HostSidebar> {
     final c = context.orbit;
     final controller = widget.controller;
     final s = controller.strings;
-    final groupNames = <String>{
-      for (final g in controller.groups) g.name,
-      for (final h in controller.hosts)
-        if (h.group.isNotEmpty) h.group,
-    }.toList()
-      ..sort();
+    final groupNames = controller.hostGroupNames;
     final filtered = controller.filteredHosts;
     final sessions = _hostSessions();
     final focusedHostId =

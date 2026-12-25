@@ -7,6 +7,7 @@ import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
+import 'sword_cat.dart';
 
 /// Lightweight 2D quick-connect workspace welcome view (zero 3D/WebGL overhead).
 class WorkspaceWelcomeView extends StatefulWidget {
@@ -14,10 +15,12 @@ class WorkspaceWelcomeView extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onNewHost,
+    this.compactShell = false,
   });
 
   final WorkbenchController controller;
   final VoidCallback onNewHost;
+  final bool compactShell;
 
   @override
   State<WorkspaceWelcomeView> createState() => _WorkspaceWelcomeViewState();
@@ -38,14 +41,18 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
     if (raw.isEmpty) return;
     final atIdx = raw.lastIndexOf('@');
     if (atIdx <= 0 || atIdx == raw.length - 1) {
-      setState(() => _quickError = '请按 user@host 或 user@host:port 格式输入');
+      setState(
+        () => _quickError = widget.controller.strings.t('mobile.invalid'),
+      );
       return;
     }
     final user = raw.substring(0, atIdx).trim();
     final hostPort = raw.substring(atIdx + 1).trim();
     final parsed = parseHostPort(hostPort);
-    if (parsed.address.isEmpty) {
-      setState(() => _quickError = '请按 user@host[:port] 或 user@[ipv6]:port 格式输入');
+    if (user.isEmpty || parsed.address.isEmpty) {
+      setState(
+        () => _quickError = widget.controller.strings.t('mobile.invalid'),
+      );
       return;
     }
     setState(() => _quickError = null);
@@ -71,11 +78,14 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 640;
+        final compact = widget.compactShell || constraints.maxWidth < 640;
         return Container(
           color: c.appBg,
           alignment: compact ? Alignment.topCenter : Alignment.center,
           child: SingleChildScrollView(
+            keyboardDismissBehavior: compact
+                ? ScrollViewKeyboardDismissBehavior.onDrag
+                : ScrollViewKeyboardDismissBehavior.manual,
             padding: EdgeInsets.symmetric(
               horizontal: compact ? 14 : 40,
               vertical: compact ? 14 : 32,
@@ -85,68 +95,81 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Container(
-                        width: compact ? 48 : 42,
-                        height: compact ? 48 : 42,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(compact ? 14 : 8),
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [c.surface2, c.surfaceChrome],
-                          ),
-                          border: Border.all(color: c.accentPrimaryRing),
-                          boxShadow: [
-                            BoxShadow(
-                              color: c.accentPrimary.withValues(alpha: 0.14),
-                              blurRadius: compact ? 18 : 12,
-                              offset: const Offset(0, 5),
+                  if (!compact) ...[
+                    Row(
+                      children: [
+                        Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [c.surface2, c.surfaceChrome],
                             ),
-                          ],
-                        ),
-                        child: Icon(
-                          LucideIcons.terminal,
-                          color: c.accentPrimary,
-                          size: compact ? 24 : 22,
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              s.t('app.name'),
-                              style: Theme.of(context).textTheme.titleLarge
-                                  ?.copyWith(fontSize: compact ? 23 : 22),
-                            ),
-                            Text(
-                              s.t('welcome.subtitle'),
-                              style: TextStyle(
-                                color: c.textMuted,
-                                fontSize: 12.5,
+                            border: Border.all(color: c.accentPrimaryRing),
+                            boxShadow: [
+                              BoxShadow(
+                                color: c.accentPrimary.withValues(alpha: 0.14),
+                                blurRadius: 12,
+                                offset: const Offset(0, 5),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
+                          child: Icon(
+                            LucideIcons.terminal,
+                            color: c.accentPrimary,
+                            size: 22,
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  SizedBox(height: compact ? 16 : 20),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                s.t('app.name'),
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.titleLarge?.copyWith(fontSize: 22),
+                              ),
+                              Text(
+                                s.t('welcome.subtitle'),
+                                style: TextStyle(
+                                  color: c.textMuted,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 20),
+                  ],
                   // Quick Connect Bar
                   Container(
-                    padding: EdgeInsets.all(compact ? 12 : 14),
+                    padding: compact
+                        ? const EdgeInsets.fromLTRB(12, 4, 12, 14)
+                        : const EdgeInsets.all(14),
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
-                        colors: [c.surface1, c.surfaceChrome],
+                        colors: compact
+                            ? [
+                                c.surface2,
+                                Color.alphaBlend(
+                                  c.accentSecondarySoft,
+                                  c.surfaceChrome,
+                                ),
+                              ]
+                            : [c.surface1, c.surfaceChrome],
                       ),
                       borderRadius: BorderRadius.circular(compact ? 16 : 6),
                       border: Border.all(
-                        color: compact ? c.borderControl : c.border,
+                        color: compact ? c.accentPrimaryRing : c.border,
                       ),
                       boxShadow: compact
                           ? [
@@ -161,12 +184,66 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (compact)
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Expanded(
+                                flex: 6,
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    4,
+                                    10,
+                                    0,
+                                    14,
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '>_ SSH',
+                                        style: TextStyle(
+                                          color: c.accentSecondary,
+                                          fontFamily: 'JetBrains Mono',
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 13,
+                                        ),
+                                      ),
+                                      Text(
+                                        s.t('mobile.quick'),
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.titleLarge,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              Flexible(
+                                flex: 5,
+                                child: SwordCat(
+                                  label: s.t('mobile.pet'),
+                                  typing: _quickCtrl.text.isNotEmpty,
+                                  invalid: _quickError != null,
+                                ),
+                              ),
+                            ],
+                          ),
                         Row(
                           children: [
                             Expanded(
                               child: OrbitFocusRing(
                                 child: TextField(
                                   controller: _quickCtrl,
+                                  autocorrect: false,
+                                  enableSuggestions: false,
+                                  keyboardType: compact
+                                      ? TextInputType.emailAddress
+                                      : null,
+                                  textInputAction: compact
+                                      ? TextInputAction.go
+                                      : null,
                                   onChanged: (_) {
                                     if (_quickError != null) {
                                       setState(() => _quickError = null);
@@ -190,17 +267,33 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                     hintText: compact
                                         ? 'user@host[:port]'
                                         : s.t('welcome.quickConnectHint'),
-                                    prefixIcon: Icon(
-                                      LucideIcons.zap,
-                                      size: 15,
-                                      color: c.accentPrimary,
-                                    ),
+                                    prefixIcon: compact
+                                        ? null
+                                        : Icon(
+                                            LucideIcons.zap,
+                                            size: 15,
+                                            color: c.accentPrimary,
+                                          ),
                                     prefixIconConstraints: const BoxConstraints(
                                       minWidth: 36,
                                       minHeight: 36,
                                     ),
                                     suffixIcon: _quickCtrl.text.isEmpty
                                         ? null
+                                        : compact
+                                        ? IconButton(
+                                            tooltip: s.t('mobile.clear'),
+                                            icon: const Icon(
+                                              LucideIcons.x,
+                                              size: 18,
+                                            ),
+                                            onPressed: () {
+                                              _quickCtrl.clear();
+                                              setState(
+                                                () => _quickError = null,
+                                              );
+                                            },
+                                          )
                                         : Center(
                                             widthFactor: 1.0,
                                             child: OrbitClearButton(
@@ -212,29 +305,55 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                                               },
                                             ),
                                           ),
-                                    suffixIconConstraints: const BoxConstraints(
-                                      minWidth: 32,
-                                      minHeight: 36,
-                                    ),
+                                    constraints: compact
+                                        ? const BoxConstraints(minHeight: 50)
+                                        : null,
+                                    suffixIconConstraints: compact
+                                        ? const BoxConstraints.tightFor(
+                                            width: 48,
+                                            height: 48,
+                                          )
+                                        : const BoxConstraints(
+                                            minWidth: 32,
+                                            minHeight: 36,
+                                          ),
                                   ),
                                 ),
                               ),
                             ),
                             const SizedBox(width: 8),
-                            ElevatedButton.icon(
-                              onPressed: _submitQuickConnect,
-                              icon: const Icon(
-                                LucideIcons.arrowRight,
-                                size: 15,
-                              ),
-                              label: Text(s.t('welcome.connect')),
-                              style: ElevatedButton.styleFrom(
-                                minimumSize: Size(0, compact ? 42 : 36),
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: compact ? 12 : 16,
+                            if (compact)
+                              IconButton.filled(
+                                tooltip: s.t('welcome.connect'),
+                                onPressed: _submitQuickConnect,
+                                style: IconButton.styleFrom(
+                                  backgroundColor: c.accentPrimary,
+                                  foregroundColor: c.textOnAccent,
+                                  minimumSize: const Size.square(50),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                                icon: const Icon(
+                                  LucideIcons.arrowRight,
+                                  size: 24,
+                                ),
+                              )
+                            else
+                              ElevatedButton.icon(
+                                onPressed: _submitQuickConnect,
+                                icon: const Icon(
+                                  LucideIcons.arrowRight,
+                                  size: 15,
+                                ),
+                                label: Text(s.t('welcome.connect')),
+                                style: ElevatedButton.styleFrom(
+                                  minimumSize: const Size(0, 36),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                  ),
                                 ),
                               ),
-                            ),
                           ],
                         ),
                         AnimatedSize(
@@ -275,34 +394,45 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                   if (widget.controller.localShells.isNotEmpty ||
                       widget.controller.localShellsLoading) ...[
                     SizedBox(height: compact ? 12 : 16),
-                    LocalShellEnvironmentsCard(controller: widget.controller),
+                    LocalShellEnvironmentsCard(
+                      controller: widget.controller,
+                      compact: compact,
+                    ),
                   ],
                   SizedBox(height: compact ? 16 : 20),
                   if (compact) ...[
-                    _HostCardSection(
-                      title: s.t('welcome.recents'),
-                      icon: LucideIcons.clock,
-                      hosts: recents,
-                      emptyText: s.t('welcome.noRecents'),
-                      controller: widget.controller,
-                      compact: true,
-                    ),
-                    const SizedBox(height: 14),
-                    _HostCardSection(
-                      title: s.t('welcome.favorites'),
-                      icon: LucideIcons.star,
-                      hosts: favorites,
-                      emptyText: '标记主机为收藏后会固定显示在此处',
-                      controller: widget.controller,
-                      compact: true,
-                      trailing: OrbitToolbarButton(
-                        icon: LucideIcons.plus,
-                        label: s.t('hosts.new'),
-                        active: true,
-                        height: 27,
-                        onTap: widget.onNewHost,
+                    if (favorites.isNotEmpty)
+                      _HostCardSection(
+                        title: s.t('welcome.favorites'),
+                        icon: LucideIcons.star,
+                        hosts: favorites,
+                        controller: widget.controller,
+                        compact: true,
                       ),
-                    ),
+                    if (favorites.isNotEmpty && recents.isNotEmpty)
+                      const SizedBox(height: 14),
+                    if (recents.isNotEmpty)
+                      _HostCardSection(
+                        title: s.t('welcome.recents'),
+                        icon: LucideIcons.clock,
+                        hosts: recents,
+                        controller: widget.controller,
+                        compact: true,
+                      )
+                    else if (favorites.isEmpty)
+                      _HostCardSection(
+                        title: s.t('mobile.saved'),
+                        icon: LucideIcons.server,
+                        hosts: widget.controller.hosts.take(6).toList(),
+                        emptyText: s.t('mobile.empty'),
+                        controller: widget.controller,
+                        compact: true,
+                        trailing: IconButton(
+                          tooltip: s.t('hosts.new'),
+                          icon: Icon(LucideIcons.plus, color: c.accentPrimary),
+                          onPressed: widget.onNewHost,
+                        ),
+                      ),
                   ] else
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -352,7 +482,7 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                     child: Row(
                       children: [
                         Icon(
-                          isMobilePlatform
+                          compact || isMobilePlatform
                               ? LucideIcons.smartphone
                               : LucideIcons.keyboard,
                           size: 14,
@@ -361,8 +491,8 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            isMobilePlatform
-                                ? '触控提示：终端内上下滑动浏览历史 · 长按终端复制/粘贴 · 底部快捷条支持 ESC / TAB / CTRL / 方向键'
+                            compact || isMobilePlatform
+                                ? s.t('mobile.hint')
                                 : s.t('welcome.shortcuts'),
                             style: TextStyle(color: c.textMuted, fontSize: 12),
                           ),
@@ -385,7 +515,7 @@ class _HostCardSection extends StatelessWidget {
     required this.title,
     required this.icon,
     required this.hosts,
-    required this.emptyText,
+    this.emptyText = '',
     required this.controller,
     this.compact = false,
     this.trailing,
@@ -446,25 +576,29 @@ class _HostCardSection extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                title,
-                style: TextStyle(
-                  color: c.textPrimary,
-                  fontSize: compact ? 14 : 13.5,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    color: c.textPrimary,
+                    fontSize: compact ? 14 : 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              const Spacer(),
               ?trailing,
             ],
           ),
           const SizedBox(height: 12),
           if (hosts.isEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 18),
+              padding: EdgeInsets.symmetric(vertical: compact ? 4 : 18),
               child: Text(
                 emptyText,
-                style: TextStyle(color: c.textMuted, fontSize: 12),
+                style: TextStyle(
+                  color: compact ? c.textSecondary : c.textMuted,
+                  fontSize: compact ? 14 : 12,
+                ),
               ),
             )
           else
@@ -481,6 +615,7 @@ class _HostCardSection extends StatelessWidget {
                     offset: const Offset(0, 6),
                     child: _WelcomeHostRow(
                       host: host,
+                      sftpLabel: controller.strings.t('hosts.openSftp'),
                       onConnect: () => controller.openHostTab(host),
                       onOpenSftp: () => controller.openSftpHostTab(host),
                       compact: compact,
@@ -499,12 +634,14 @@ class _WelcomeHostRow extends StatelessWidget {
     required this.host,
     required this.onConnect,
     required this.onOpenSftp,
+    required this.sftpLabel,
     this.compact = false,
   });
 
   final HostModel host;
   final VoidCallback onConnect;
   final VoidCallback onOpenSftp;
+  final String sftpLabel;
   final bool compact;
 
   @override
@@ -554,27 +691,42 @@ class _WelcomeHostRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: c.textPrimary,
-                        fontSize: 12.5,
+                        fontSize: compact ? 14 : 12.5,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
                     Text(
-                      formatUserHostPort(host.username, host.address, host.port),
+                      formatUserHostPort(
+                        host.username,
+                        host.address,
+                        host.port,
+                      ),
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: c.textMuted,
-                        fontSize: 11,
+                        color: compact ? c.textSecondary : c.textMuted,
+                        fontSize: compact ? 12 : 11,
                         fontFamily: 'JetBrains Mono',
                       ),
                     ),
                   ],
                 ),
               ),
-              OrbitIconAction(
-                icon: LucideIcons.folderOpen,
-                tooltip: '打开 SFTP',
-                onTap: onOpenSftp,
-              ),
+              if (compact)
+                IconButton(
+                  icon: Icon(
+                    LucideIcons.folderOpen,
+                    size: 20,
+                    color: c.accentSecondary,
+                  ),
+                  tooltip: sftpLabel,
+                  onPressed: onOpenSftp,
+                )
+              else
+                OrbitIconAction(
+                  icon: LucideIcons.folderOpen,
+                  tooltip: sftpLabel,
+                  onTap: onOpenSftp,
+                ),
             ],
           ),
         );
