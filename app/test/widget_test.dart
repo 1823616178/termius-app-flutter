@@ -1978,6 +1978,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Wide compact hosts keep SSH config import accessible by touch', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(700, 430));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('主机'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入 SSH Config'));
+    await tester.pumpAndSettle();
+    expect(find.text('导入 ~/.ssh/config'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Phone host filters share drawer state and deletion requires confirmation', (tester) async {
     _mockSupportDirectory();
     await tester.binding.setSurfaceSize(const Size(320, 680));

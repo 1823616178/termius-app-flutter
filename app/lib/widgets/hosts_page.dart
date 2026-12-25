@@ -119,18 +119,7 @@ class HostsPage extends StatelessWidget {
                   ),
                   const SizedBox(width: 10),
                   if (!compact) ...[
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        showDialog<void>(
-                          context: context,
-                          builder: (_) => SshConfigImportDialog(
-                            controller: controller,
-                          ),
-                        );
-                      },
-                      icon: const Icon(LucideIcons.fileCode2, size: 14),
-                      label: const Text('导入 SSH Config'),
-                    ),
+                    _ImportConfigButton(controller: controller),
                     const SizedBox(width: 8),
                   ],
                   ElevatedButton.icon(
@@ -297,6 +286,24 @@ class HostsPage extends StatelessWidget {
   }
 }
 
+class _ImportConfigButton extends StatelessWidget {
+  const _ImportConfigButton({required this.controller});
+
+  final WorkbenchController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return OutlinedButton.icon(
+      onPressed: () => showDialog<void>(
+        context: context,
+        builder: (_) => SshConfigImportDialog(controller: controller),
+      ),
+      icon: const Icon(LucideIcons.fileCode2, size: 14),
+      label: Text(controller.strings.t('hosts.importConfig')),
+    );
+  }
+}
+
 class _MobileHostFilters extends StatefulWidget {
   const _MobileHostFilters({required this.controller});
 
@@ -335,24 +342,34 @@ class _MobileHostFiltersState extends State<_MobileHostFilters> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        TextField(
-          controller: _search,
-          onChanged: controller.setHostSearch,
-          textInputAction: TextInputAction.search,
-          decoration: InputDecoration(
-            fillColor: c.surface1,
-            hintText: s.t('sidebar.search'),
-            hintMaxLines: 1,
-            constraints: const BoxConstraints(minHeight: 48),
-            prefixIcon: const Icon(LucideIcons.search, size: 19),
-            suffixIcon: controller.hostSearch.isEmpty
-                ? null
-                : IconButton(
-                    tooltip: s.t('mobile.clear'),
-                    icon: const Icon(LucideIcons.x, size: 18),
-                    onPressed: () => controller.setHostSearch(''),
-                  ),
-          ),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _search,
+                onChanged: controller.setHostSearch,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  fillColor: c.surface1,
+                  hintText: s.t('sidebar.search'),
+                  hintMaxLines: 1,
+                  constraints: const BoxConstraints(minHeight: 48),
+                  prefixIcon: const Icon(LucideIcons.search, size: 19),
+                  suffixIcon: controller.hostSearch.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: s.t('mobile.clear'),
+                          icon: const Icon(LucideIcons.x, size: 18),
+                          onPressed: () => controller.setHostSearch(''),
+                        ),
+                ),
+              ),
+            ),
+            if (MediaQuery.sizeOf(context).width >= 640) ...[
+              const SizedBox(width: 12),
+              _ImportConfigButton(controller: controller),
+            ],
+          ],
         ),
         if (groups.isNotEmpty || controller.selectedGroup.isNotEmpty)
           SingleChildScrollView(
