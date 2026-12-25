@@ -4,9 +4,11 @@ import 'dart:math' as math;
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../models/monitor_models.dart';
+import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
 import '../theme/flutter_material.dart';
 import '../theme/orbit_theme.dart';
+import 'monitor_alert_dialog.dart';
 import 'orbit_ui.dart';
 
 class MonitorDrawer extends StatefulWidget {
@@ -185,6 +187,15 @@ class _MonitorDrawerState extends State<MonitorDrawer> {
                     ],
                   ),
                 ),
+                OrbitIconAction(
+                  icon: ctrl.activeMonitorAlerts.isEmpty
+                      ? LucideIcons.bellRing
+                      : LucideIcons.bellDot,
+                  tooltip: ctrl.strings.t('monitorAlert.manage'),
+                  active: ctrl.activeMonitorAlerts.isNotEmpty,
+                  danger: ctrl.activeMonitorAlerts.isNotEmpty,
+                  onTap: () => unawaited(showMonitorAlertDialog(context, ctrl)),
+                ),
                 if (ready)
                   OrbitIconAction(
                     icon: ctrl.monitorAutoRefresh
@@ -259,6 +270,10 @@ class _MonitorDrawerState extends State<MonitorDrawer> {
               ),
             ),
 
+          // Active threshold breaches across every connected host.
+          if (ctrl.activeMonitorAlerts.isNotEmpty)
+            _buildAlertBanner(context, ctrl),
+
           Expanded(
             child: !ready
                 ? _MonitorPlaceholder(
@@ -303,6 +318,73 @@ class _MonitorDrawerState extends State<MonitorDrawer> {
                                 _ => _buildOverviewTab(context, snap, history),
                               },
           ),
+        ],
+      ),
+    );
+  }
+
+  /// Compact banner listing breached rules so a background host is visible
+  /// even while the drawer shows a different session.
+  Widget _buildAlertBanner(BuildContext context, WorkbenchController ctrl) {
+    final c = context.orbit;
+    final s = ctrl.strings;
+    final alerts = ctrl.activeMonitorAlerts;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: c.error.withValues(alpha: 0.10),
+        border: Border(bottom: BorderSide(color: c.error.withValues(alpha: 0.35))),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(LucideIcons.alertTriangle, size: 13, color: c.error),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '${s.t('monitorAlert.bannerTitle')} · ${alerts.length}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: c.error,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              OrbitIconAction(
+                icon: LucideIcons.settings2,
+                tooltip: s.t('monitorAlert.manage'),
+                onTap: () => unawaited(showMonitorAlertDialog(context, ctrl)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          for (final a in alerts.take(4))
+            Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: Text(
+                '${a.hostName} · ${monitorAlertMetricLabel(ctrl, a.rule.metric)}'
+                '${a.detail.isEmpty ? '' : ' (${a.detail})'} '
+                '${s.t('monitorAlert.currentValue')} '
+                '${monitorAlertValueText(ctrl, a.rule.metric, a.value)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: c.textSecondary,
+                  fontSize: 10.5,
+                  fontFamily: 'JetBrains Mono',
+                ),
+              ),
+            ),
+          if (alerts.length > 4)
+            Text(
+              '+${alerts.length - 4}',
+              style: TextStyle(color: c.textMuted, fontSize: 10.5),
+            ),
         ],
       ),
     );
@@ -956,7 +1038,7 @@ class _MonitorDrawerState extends State<MonitorDrawer> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '${item.address}:${item.port}',
+                      formatHostPort(item.address, item.port),
                       style: TextStyle(
                         color: c.textPrimary,
                         fontSize: 12,

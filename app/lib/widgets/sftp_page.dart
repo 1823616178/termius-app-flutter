@@ -1023,7 +1023,7 @@ class _SftpPageState extends State<SftpPage> {
                       badge: 'MUX',
                       badgeColor: c.accentSecondary,
                       title: pane.title,
-                      endpoint: '${pane.username}@${pane.address}:${pane.port}',
+                      endpoint: formatUserHostPort(pane.username, pane.address, pane.port),
                       connectLabel: s.t('filesPage.attachBtn'),
                       onConnect: () {
                         onConnected?.call();
@@ -1066,7 +1066,7 @@ class _SftpPageState extends State<SftpPage> {
                           badge: 'SFTP',
                           badgeColor: c.accentPrimary,
                           title: host.name,
-                          endpoint: '${host.username}@${host.address}:${host.port}',
+                          endpoint: formatUserHostPort(host.username, host.address, host.port),
                           favorite: host.favorite,
                           hasSecrets: host.hasPassword || host.auth == 'agent',
                           connectLabel: s.t('filesPage.connectBtn'),
@@ -3394,9 +3394,15 @@ class _QuickSftpConnectDialogState extends State<_QuickSftpConnectDialog> {
   }
 
   Future<void> _submit({required bool saveHost}) async {
-    final host = _hostCtrl.text.trim();
+    final parsedHost = parseHostPort(
+      _hostCtrl.text,
+      defaultPort: int.tryParse(_portCtrl.text.trim()) ?? 22,
+    );
+    final host = parsedHost.address;
     final user = _userCtrl.text.trim();
-    final port = int.tryParse(_portCtrl.text.trim()) ?? 22;
+    final port = parsedHost.hadExplicitPort && (_portCtrl.text.trim().isEmpty || _portCtrl.text.trim() == '22')
+        ? parsedHost.port
+        : (int.tryParse(_portCtrl.text.trim()) ?? 22);
     if (host.isEmpty || user.isEmpty) {
       setState(() => _error = '请填写主机地址与用户名');
       return;
@@ -3471,12 +3477,19 @@ class _QuickSftpConnectDialogState extends State<_QuickSftpConnectDialog> {
 
   String _buildUriPreview() {
     final user = _userCtrl.text.trim().isEmpty ? 'root' : _userCtrl.text.trim();
-    final host = _hostCtrl.text.trim().isEmpty ? 'host' : _hostCtrl.text.trim();
-    final port = _portCtrl.text.trim().isEmpty ? '22' : _portCtrl.text.trim();
+    final rawHost = _hostCtrl.text.trim();
+    final parsed = rawHost.isEmpty
+        ? (address: 'host', port: int.tryParse(_portCtrl.text.trim()) ?? 22, hadExplicitPort: false)
+        : parseHostPort(rawHost, defaultPort: int.tryParse(_portCtrl.text.trim()) ?? 22);
+    final host = parsed.address.isEmpty ? 'host' : parsed.address;
+    final hostDisplay = host.contains(':') ? '[$host]' : host;
+    final port = parsed.hadExplicitPort && (_portCtrl.text.trim().isEmpty || _portCtrl.text.trim() == '22')
+        ? '${parsed.port}'
+        : (_portCtrl.text.trim().isEmpty ? '22' : _portCtrl.text.trim());
     final path = _pathCtrl.text.trim();
     final portSuffix = port == '22' ? '' : ':$port';
     final pathSuffix = path.isEmpty ? '' : (path.startsWith('/') ? path : '/$path');
-    return 'sftp://$user@$host$portSuffix$pathSuffix';
+    return 'sftp://$user@$hostDisplay$portSuffix$pathSuffix';
   }
 
   @override
@@ -3543,7 +3556,7 @@ class _QuickSftpConnectDialogState extends State<_QuickSftpConnectDialog> {
                   child: OrbitDialogField(
                     label: '主机地址 (IP / 域名)',
                     controller: _hostCtrl,
-                    hint: '192.168.1.10 或 server.example.com',
+                    hint: '192.168.1.10 / 2001:db8::1 / server.example.com',
                     prefixIcon: LucideIcons.globe,
                     required: true,
                     mono: true,

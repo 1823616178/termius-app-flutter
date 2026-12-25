@@ -1,6 +1,9 @@
 import 'dart:typed_data';
 
+import '../state/monitor_alert_engine.dart' show MonitorAlertRule;
 import 'typography_preferences.dart';
+
+export '../state/monitor_alert_engine.dart' show MonitorAlertRule;
 
 class SshKeyMetaModel {
   const SshKeyMetaModel({
@@ -191,8 +194,59 @@ class HostModel {
 
 String _shellQuote(String value) => "'${value.replaceAll("'", r"'\''")}'";
 
+String normalizeSshHost(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']') && trimmed.length >= 2) {
+    return trimmed.substring(1, trimmed.length - 1).trim();
+  }
+  return trimmed;
+}
+
+/// Parses `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `2001:db8::1`
+/// without misinterpreting the final hextet of a bare IPv6 address as a port.
+({String address, int port, bool hadExplicitPort}) parseHostPort(
+  String raw, {
+  int defaultPort = 22,
+}) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return (address: '', port: defaultPort, hadExplicitPort: false);
+  }
+  if (trimmed.startsWith('[')) {
+    final close = trimmed.indexOf(']');
+    if (close > 1) {
+      final addr = trimmed.substring(1, close).trim();
+      if (close + 1 < trimmed.length && trimmed[close + 1] == ':') {
+        final parsedPort = int.tryParse(trimmed.substring(close + 2).trim());
+        if (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535) {
+          return (address: addr, port: parsedPort, hadExplicitPort: true);
+        }
+      }
+      return (address: addr, port: defaultPort, hadExplicitPort: false);
+    }
+  }
+  final firstColon = trimmed.indexOf(':');
+  final lastColon = trimmed.lastIndexOf(':');
+  if (firstColon > 0 && firstColon == lastColon) {
+    final parsedPort = int.tryParse(trimmed.substring(lastColon + 1).trim());
+    if (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535) {
+      return (
+        address: trimmed.substring(0, lastColon).trim(),
+        port: parsedPort,
+        hadExplicitPort: true,
+      );
+    }
+  }
+  return (
+    address: normalizeSshHost(trimmed),
+    port: defaultPort,
+    hadExplicitPort: false,
+  );
+}
+
 String buildHostSshCommand(HostModel host, {String? password}) {
-  final rawTarget = '${host.username}@${host.address}';
+  final normalizedAddr = normalizeSshHost(host.address);
+  final rawTarget = '${host.username}@$normalizedAddr';
   final target = RegExp(r'^[A-Za-z0-9._:@%+-]+$').hasMatch(rawTarget)
       ? rawTarget
       : _shellQuote(rawTarget);
@@ -275,7 +329,7 @@ class TunnelRuleModel {
 
   String openSshCommand({HostModel? host, String? username, String? address, int? port, int? boundPort}) {
     final u = host?.username ?? username ?? 'user';
-    final a = host?.address ?? address ?? '<host>';
+    final a = normalizeSshHost(host?.address ?? address ?? '<host>');
     final p = host?.port ?? port ?? 22;
     final lp = (boundPort != null && boundPort > 0) ? boundPort : listenPort;
     final lh = listenHost.trim().isEmpty ? '127.0.0.1' : listenHost.trim();
@@ -413,12 +467,15 @@ class TunnelStatusModel {
 }
 
 String formatHostPort(String host, int port) {
-  final h = host.trim();
-  if (h.contains(':') && !h.startsWith('[')) {
+  final h = normalizeSshHost(host);
+  if (h.contains(':')) {
     return '[$h]:$port';
   }
   return '$h:$port';
 }
+
+String formatUserHostPort(String username, String host, int port) =>
+    '$username@${formatHostPort(host, port)}';
 
 class KnownHostModel {
   const KnownHostModel({
@@ -516,6 +573,11 @@ class AppPreferencesModel {
     this.tray = const TrayPreferencesModel(),
     this.autoCheckUpdates = true,
     this.skippedUpdateVersion = '',
+    this.monitorAlertsEnabled = true,
+    this.monitorAlertsNotify = false,
+    this.monitorAlertCooldownSecs = 300,
+    this.monitorAlertPollSecs = 15,
+    this.monitorAlertRules = const [],
   });
 
   final String locale;
@@ -545,6 +607,11 @@ class AppPreferencesModel {
   final TrayPreferencesModel tray;
   final bool autoCheckUpdates;
   final String skippedUpdateVersion;
+  final bool monitorAlertsEnabled;
+  final bool monitorAlertsNotify;
+  final int monitorAlertCooldownSecs;
+  final int monitorAlertPollSecs;
+  final List<MonitorAlertRule> monitorAlertRules;
 
   TerminalCopyMode get terminalCopyMode =>
       copyOnSelect ? TerminalCopyMode.selectToCopy : TerminalCopyMode.manual;
@@ -592,7 +659,25 @@ class AppPreferencesModel {
       tray: TrayPreferencesModel.fromJson(j?['tray'] as Map<String, dynamic>?),
       autoCheckUpdates: j?['autoCheckUpdates'] as bool? ?? true,
       skippedUpdateVersion: j?['skippedUpdateVersion'] as String? ?? '',
+      monitorAlertsEnabled: j?['monitorAlertsEnabled'] as bool? ?? true,
+      monitorAlertsNotify: j?['monitorAlertsNotify'] as bool? ?? false,
+      monitorAlertCooldownSecs:
+          ((j?['monitorAlertCooldownSecs'] as num?)?.toInt() ?? 300)
+              .clamp(0, 86400),
+      monitorAlertPollSecs:
+          ((j?['monitorAlertPollSecs'] as num?)?.toInt() ?? 15).clamp(5, 3600),
+      monitorAlertRules: _parseAlertRules(j?['monitorAlertRules']),
     );
+  }
+
+  static List<MonitorAlertRule> _parseAlertRules(Object? raw) {
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => MonitorAlertRule.fromJson(e.cast<String, dynamic>()))
+        .where((r) => r.id.isNotEmpty)
+        .take(200)
+        .toList();
   }
 
   Map<String, dynamic> toJson() => {
@@ -623,6 +708,11 @@ class AppPreferencesModel {
         'tray': tray.toJson(),
         'autoCheckUpdates': autoCheckUpdates,
         'skippedUpdateVersion': skippedUpdateVersion,
+        'monitorAlertsEnabled': monitorAlertsEnabled,
+        'monitorAlertsNotify': monitorAlertsNotify,
+        'monitorAlertCooldownSecs': monitorAlertCooldownSecs,
+        'monitorAlertPollSecs': monitorAlertPollSecs,
+        'monitorAlertRules': monitorAlertRules.map((r) => r.toJson()).toList(),
       };
 
   AppPreferencesModel copyWith({
@@ -654,6 +744,11 @@ class AppPreferencesModel {
     TrayPreferencesModel? tray,
     bool? autoCheckUpdates,
     String? skippedUpdateVersion,
+    bool? monitorAlertsEnabled,
+    bool? monitorAlertsNotify,
+    int? monitorAlertCooldownSecs,
+    int? monitorAlertPollSecs,
+    List<MonitorAlertRule>? monitorAlertRules,
   }) =>
       AppPreferencesModel(
         locale: locale ?? this.locale,
@@ -691,6 +786,14 @@ class AppPreferencesModel {
         tray: tray ?? this.tray,
         autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
         skippedUpdateVersion: skippedUpdateVersion ?? this.skippedUpdateVersion,
+        monitorAlertsEnabled: monitorAlertsEnabled ?? this.monitorAlertsEnabled,
+        monitorAlertsNotify: monitorAlertsNotify ?? this.monitorAlertsNotify,
+        monitorAlertCooldownSecs:
+            (monitorAlertCooldownSecs ?? this.monitorAlertCooldownSecs)
+                .clamp(0, 86400),
+        monitorAlertPollSecs:
+            (monitorAlertPollSecs ?? this.monitorAlertPollSecs).clamp(5, 3600),
+        monitorAlertRules: monitorAlertRules ?? this.monitorAlertRules,
       );
 }
 

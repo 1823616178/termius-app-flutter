@@ -10,7 +10,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::models::KnownHostEntry;
-use crate::validation::normalize_ssh_host;
+use crate::validation::{canonicalize_ssh_host, normalize_ssh_host};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -22,7 +22,7 @@ pub struct OpenSshKnownHostMatch {
 }
 
 pub fn format_host_for_known_hosts(host: &str, port: u16) -> String {
-    let normalized = normalize_ssh_host(host).to_ascii_lowercase();
+    let normalized = canonicalize_ssh_host(host);
     if port == 22 {
         normalized
     } else {
@@ -77,7 +77,13 @@ fn match_hashed_host(pattern: &str, target: &str) -> bool {
 
 pub fn match_openssh_host_pattern(pattern_list: &str, host: &str, port: u16) -> bool {
     let target = format_host_for_known_hosts(host, port);
-    let raw_host = normalize_ssh_host(host).to_ascii_lowercase();
+    let raw_host = canonicalize_ssh_host(host);
+    let raw_uncompressed = normalize_ssh_host(host).to_ascii_lowercase();
+    let target_uncompressed = if port == 22 {
+        raw_uncompressed.clone()
+    } else {
+        format!("[{raw_uncompressed}]:{port}")
+    };
     let mut positive_match = false;
 
     for raw_token in pattern_list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
@@ -90,16 +96,25 @@ pub fn match_openssh_host_pattern(pattern_list: &str, host: &str, port: u16) -> 
         }
         let matched = if pattern.starts_with("|1|") {
             match_hashed_host(pattern, &target)
+                || (target_uncompressed != target && match_hashed_host(pattern, &target_uncompressed))
         } else if pattern.contains('*') || pattern.contains('?') {
             let escaped = regex::escape(&pattern.to_ascii_lowercase())
                 .replace("\\*", ".*")
                 .replace("\\?", ".");
             Regex::new(&format!("^{escaped}$"))
-                .map(|re| re.is_match(&target) || (port == 22 && re.is_match(&raw_host)))
+                .map(|re| {
+                    re.is_match(&target)
+                        || re.is_match(&target_uncompressed)
+                        || (port == 22 && (re.is_match(&raw_host) || re.is_match(&raw_uncompressed)))
+                })
                 .unwrap_or(false)
         } else {
             let lower = pattern.to_ascii_lowercase();
-            lower == target || (port == 22 && lower == raw_host)
+            let canonical_pat = canonicalize_known_host_pattern(&lower);
+            lower == target
+                || canonical_pat == target
+                || lower == target_uncompressed
+                || (port == 22 && (lower == raw_host || canonical_pat == raw_host))
         };
 
         if matched {
@@ -110,6 +125,16 @@ pub fn match_openssh_host_pattern(pattern_list: &str, host: &str, port: u16) -> 
         }
     }
     positive_match
+}
+
+fn canonicalize_known_host_pattern(pattern: &str) -> String {
+    if let Some(rest) = pattern.strip_prefix('[') {
+        if let Some((host_part, port_part)) = rest.rsplit_once("]:") {
+            let canon = canonicalize_ssh_host(host_part);
+            return format!("[{canon}]:{port_part}");
+        }
+    }
+    canonicalize_ssh_host(pattern)
 }
 
 pub fn parse_openssh_known_hosts(content: &str, host: &str, port: u16) -> Vec<OpenSshKnownHostMatch> {
@@ -261,4 +286,54 @@ pub fn remove_openssh_known_host(path: &Path, host_key: &str) -> std::io::Result
         fs::write(path, next)?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn known_hosts_canonicalizes_and_matches_ipv6_forms() {
+        assert_eq!(format_host_for_known_hosts("2001:0db8::0001", 22), "2001:db8::1");
+        assert_eq!(format_host_for_known_hosts("[2001:0db8::1]", 2222), "[2001:db8::1]:2222");
+        assert_eq!(format_host_for_known_hosts("[0:0:0:0:0:0:0:1]", 22), "::1");
+
+        let dir = std::env::temp_dir().join(format!("orbit_kh_ipv6_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        let fake_key = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x04test";
+        append_openssh_known_host(&path, "2001:0db8::0001", 22, "ssh-ed25519", fake_key).unwrap();
+        append_openssh_known_host(&path, "[2001:db8::2]", 2222, "ssh-ed25519", fake_key).unwrap();
+
+        let paths = [path];
+        let hit_default = lookup_openssh_known_host(
+            "[2001:db8::1]",
+            22,
+            None,
+            Some("ssh-ed25519"),
+            &paths,
+        );
+        assert!(hit_default.is_some());
+
+        let hit_expanded = lookup_openssh_known_host(
+            "2001:0db8:0:0:0:0:0:2",
+            2222,
+            None,
+            Some("ssh-ed25519"),
+            &paths,
+        );
+        assert!(hit_expanded.is_some());
+
+        let miss_port = lookup_openssh_known_host(
+            "2001:db8::2",
+            22,
+            None,
+            Some("ssh-ed25519"),
+            &paths,
+        );
+        assert!(miss_port.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

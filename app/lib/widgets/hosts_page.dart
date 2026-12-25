@@ -191,7 +191,7 @@ class HostsPage extends StatelessWidget {
                                         ),
                                         const SizedBox(height: 8),
                                         Text(
-                                          '${h.username}@${h.address}:${h.port}',
+                                          formatUserHostPort(h.username, h.address, h.port),
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             color: c.textSecondary,

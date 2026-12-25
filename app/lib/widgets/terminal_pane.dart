@@ -54,6 +54,24 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   bool _virtualCtrl = false;
   bool _virtualAlt = false;
   bool _touchSelectMode = false;
+  bool _localSelectMode = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.pane.mouseReportActive.addListener(_onMouseReportActiveChanged);
+  }
+
+  void _onMouseReportActiveChanged() {
+    if (!widget.pane.mouseReportActive.value && _localSelectMode && mounted) {
+      setState(() => _localSelectMode = false);
+    }
+  }
+
+  void _toggleLocalSelectMode() {
+    setState(() => _localSelectMode = !_localSelectMode);
+    _restoreTerminalFocus();
+  }
 
   void _consumeVirtualModifiers() {
     if (!_virtualCtrl && !_virtualAlt) return;
@@ -85,6 +103,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
 
   @override
   void dispose() {
+    widget.pane.mouseReportActive.removeListener(_onMouseReportActiveChanged);
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -92,6 +111,13 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   @override
   void didUpdateWidget(covariant TerminalPaneWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.pane != widget.pane) {
+      oldWidget.pane.mouseReportActive.removeListener(
+        _onMouseReportActiveChanged,
+      );
+      widget.pane.mouseReportActive.addListener(_onMouseReportActiveChanged);
+      _localSelectMode = false;
+    }
     if (_searchCtrl.text != widget.pane.searchPattern) {
       _searchCtrl.text = widget.pane.searchPattern;
     }
@@ -252,7 +278,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                     subtitle: Text(
                       p.isLocal
                           ? '本地终端'
-                          : '${p.username}@${p.address}:${p.port}',
+                          : formatUserHostPort(p.username, p.address, p.port),
                       style: TextStyle(
                         color: c.textMuted,
                         fontSize: 11,
@@ -326,6 +352,17 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           icon: LucideIcons.textSelect,
           label: s.t('terminal.selectAll'),
         ),
+        if (!isMobilePlatform &&
+            widget.pane.state == 'running' &&
+            (widget.pane.mouseReportActive.value || _localSelectMode))
+          OrbitPopupMenuItem(
+            value: 'toggleLocalSelect',
+            icon: LucideIcons.mousePointer2,
+            label: _localSelectMode
+                ? s.t('terminal.localSelectDisable')
+                : s.t('terminal.localSelectEnable'),
+            accent: _localSelectMode,
+          ),
         if (!widget.pane.isLocal) ...[
           OrbitPopupMenuItem(
             value: 'sftp',
@@ -364,6 +401,11 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                   true
               ? '停止录制会话'
               : '录制终端会话 (.cast / .txt)',
+        ),
+        OrbitPopupMenuItem(
+          value: 'replay',
+          icon: LucideIcons.film,
+          label: s.t('terminal.replay'),
         ),
         const OrbitPopupMenuDivider(),
         OrbitPopupMenuItem(
@@ -414,6 +456,9 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
       case 'selectAll':
         await widget.controller.selectAllTerminal(widget.pane.sessionId);
         break;
+      case 'toggleLocalSelect':
+        _toggleLocalSelectMode();
+        return;
       case 'clear':
         await widget.controller.clearTerminal(widget.pane.sessionId);
         break;
@@ -437,6 +482,9 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
         break;
       case 'record':
         await _toggleRecording();
+        return;
+      case 'replay':
+        widget.controller.setPage(OrbitPage.replay);
         return;
       case 'reconnect':
         await widget.controller.reconnectPane(widget.pane);
@@ -641,6 +689,76 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         ),
                       ),
                     ),
+                    if (!isMobilePlatform && pane.state == 'running')
+                      ValueListenableBuilder<bool>(
+                        valueListenable: pane.mouseReportActive,
+                        builder: (context, mouseReport, _) {
+                          if (!mouseReport && !_localSelectMode) {
+                            return const SizedBox.shrink();
+                          }
+                          final tip = _localSelectMode
+                              ? s.t('terminal.localSelectOnTip')
+                              : s.t('terminal.localSelectOffTip');
+                          if (compact) {
+                            return _HeaderBtn(
+                              icon: LucideIcons.textSelect,
+                              tooltip: tip,
+                              active: _localSelectMode,
+                              onTap: _toggleLocalSelectMode,
+                            );
+                          }
+                          return Tooltip(
+                            message: tip,
+                            child: InkWell(
+                              onTap: _toggleLocalSelectMode,
+                              borderRadius: BorderRadius.circular(4),
+                              child: Container(
+                                margin: const EdgeInsets.symmetric(horizontal: 2),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _localSelectMode
+                                      ? c.accentPrimarySoft
+                                      : c.surface2.withValues(alpha: 0.7),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                    color: _localSelectMode
+                                        ? c.accentPrimaryRing
+                                        : c.borderSubtle,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      LucideIcons.textSelect,
+                                      size: 11.5,
+                                      color: _localSelectMode
+                                          ? c.accentPrimary
+                                          : c.textSecondary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      s.t('terminal.localSelect'),
+                                      style: TextStyle(
+                                        color: _localSelectMode
+                                            ? c.accentPrimary
+                                            : c.textSecondary,
+                                        fontSize: 10.5,
+                                        fontWeight: _localSelectMode
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
                     if (!pane.isLocal) ...[
                       _HeaderBtn(
                         icon: LucideIcons.folderOpen,
@@ -875,6 +993,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         virtualCtrl: _virtualCtrl,
                         virtualAlt: _virtualAlt,
                         touchSelectMode: showMobileKeyBar && _touchSelectMode,
+                        localSelectMode: !isMobilePlatform && _localSelectMode,
                         onConsumeVirtualModifiers: _consumeVirtualModifiers,
                         onRequestFocus: () => widget.controller.focusPane(
                           widget.tab,
@@ -917,7 +1036,11 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                                   endpoint: pane.isLocal
                                       ? (pane.localProfile?.description ??
                                             pane.address)
-                                      : '${pane.username}@${pane.address}:${pane.port}',
+                                      : formatUserHostPort(
+                                          pane.username,
+                                          pane.address,
+                                          pane.port,
+                                        ),
                                   state: pane.state,
                                   statusMessage: pane.statusMessage,
                                 )

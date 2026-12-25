@@ -396,8 +396,8 @@ class OrbitBridge {
     if (!_initialized) {
       return Future.error(StateError('OrbitBridge has not been initialized'));
     }
-    if (method == 'closeSession') {
-      final sid = payload['sessionId'];
+    if (method == 'closeSession' || method == 'closeCastReplay') {
+      final sid = payload[method == 'closeSession' ? 'sessionId' : 'replayId'];
       if (sid is String) {
         _snapshotRings.remove(sid);
         _nativeSnapshots.remove(sid);

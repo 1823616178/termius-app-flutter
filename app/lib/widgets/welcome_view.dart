@@ -43,29 +43,16 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
     }
     final user = raw.substring(0, atIdx).trim();
     final hostPort = raw.substring(atIdx + 1).trim();
-    String address = hostPort;
-    int port = 22;
-    if (hostPort.startsWith('[')) {
-      final close = hostPort.indexOf(']');
-      if (close > 1) {
-        address = hostPort.substring(1, close);
-        if (close + 1 < hostPort.length && hostPort[close + 1] == ':') {
-          port = int.tryParse(hostPort.substring(close + 2)) ?? 22;
-        }
-      }
-    } else if (hostPort.contains(':')) {
-      final idx = hostPort.lastIndexOf(':');
-      final parsedPort = int.tryParse(hostPort.substring(idx + 1));
-      if (parsedPort != null && parsedPort >= 1 && parsedPort <= 65535) {
-        address = hostPort.substring(0, idx);
-        port = parsedPort;
-      }
+    final parsed = parseHostPort(hostPort);
+    if (parsed.address.isEmpty) {
+      setState(() => _quickError = '请按 user@host[:port] 或 user@[ipv6]:port 格式输入');
+      return;
     }
     setState(() => _quickError = null);
     widget.controller.openQuickConnect(
       username: user,
-      address: address,
-      port: port,
+      address: parsed.address,
+      port: parsed.port,
     );
   }
 
@@ -572,7 +559,7 @@ class _WelcomeHostRow extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      '${host.username}@${host.address}:${host.port}',
+                      formatUserHostPort(host.username, host.address, host.port),
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: c.textMuted,

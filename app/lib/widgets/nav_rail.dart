@@ -71,6 +71,12 @@ class OrbitNavRail extends StatelessWidget {
                     active: controller.page == OrbitPage.clipboard,
                     onTap: () => controller.setPage(OrbitPage.clipboard),
                   ),
+                  _NavItem(
+                    icon: LucideIcons.film,
+                    label: s.t('nav.replay'),
+                    active: controller.page == OrbitPage.replay,
+                    onTap: () => controller.setPage(OrbitPage.replay),
+                  ),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     child: Divider(height: 1, color: c.borderSubtle),

@@ -483,7 +483,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
             title: pane.title,
             subtitle: pane.isLocal
                 ? '本地终端 · ${pane.address}'
-                : '${pane.username}@${pane.address}:${pane.port} · ${pane.state}',
+                : '${formatUserHostPort(pane.username, pane.address, pane.port)} · ${pane.state}',
             icon: pane.isLocal
                 ? LucideIcons.squareTerminal
                 : LucideIcons.terminal,
@@ -536,7 +536,7 @@ class _CommandPaletteDialogState extends State<_CommandPaletteDialog> {
           category: 'SSH 主机',
           title: h.name,
           subtitle:
-              '${h.username}@${h.address}:${h.port}${h.group.isNotEmpty ? ' · ${h.group}' : ''}',
+              '${formatUserHostPort(h.username, h.address, h.port)}${h.group.isNotEmpty ? ' · ${h.group}' : ''}',
           icon: h.favorite ? LucideIcons.star : LucideIcons.server,
           badge: 'SSH',
           onRun: (_) => ctrl.openHostTab(h),

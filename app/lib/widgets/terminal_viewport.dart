@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
@@ -39,6 +40,7 @@ class TerminalViewport extends StatefulWidget {
     this.virtualCtrl = false,
     this.virtualAlt = false,
     this.touchSelectMode = false,
+    this.localSelectMode = false,
     this.onConsumeVirtualModifiers,
   });
 
@@ -51,6 +53,7 @@ class TerminalViewport extends StatefulWidget {
   final bool virtualCtrl;
   final bool virtualAlt;
   final bool touchSelectMode;
+  final bool localSelectMode;
   final VoidCallback? onConsumeVirtualModifiers;
 
   @override
@@ -85,7 +88,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   (int, int)? _pendingResize;
   Size? _lastLayoutSize;
   final _overlayTick = ValueNotifier<int>(0);
-  final _rowPictures = _RowPictures();
+  final _rowPictures = RowPictures();
   final ValueNotifier<int> _paintTick = ValueNotifier<int>(0);
   final ValueNotifier<int> _scrollbackOffset = ValueNotifier<int>(0);
 
@@ -112,6 +115,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   bool _pendingClearSelection = false;
   int _clearSelectionSeq = 0;
   int? _absorbedSelectionPointer;
+  int? _localBypassPointer;
   (int, int)? _pointerDownCell;
   final Map<int, int> _reportedMouseButtons = {};
   final Map<int, (int, int)> _reportedMouseCells = {};
@@ -150,8 +154,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   TerminalGlyphLayout? _glyphLayout;
   TerminalGlyphAtlas? _atlas;
-  _TerminalParagraphs? _paragraphs;
-  final _TerminalPaintBuffers _paintBuffers = _TerminalPaintBuffers();
+  TerminalParagraphs? _paragraphs;
+  final TerminalPaintBuffers _paintBuffers = TerminalPaintBuffers();
 
   double _resolveDevicePixelRatio([BuildContext? ctx]) {
     if (ctx != null) {
@@ -230,6 +234,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _pendingClearSelection = false;
       _clearSelectionSeq++;
       _absorbedSelectionPointer = null;
+      _localBypassPointer = null;
       _lastPointerDownKind = null;
       _wheelAccumY = 0.0;
       _wheelAccumX = 0.0;
@@ -256,6 +261,16 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _clearHoverLinkState();
       _visibleLinks = const [];
       _overlayTick.value++;
+    }
+    if (oldWidget.localSelectMode != widget.localSelectMode) {
+      if (!widget.localSelectMode &&
+          (_snapshot?.mouseReport ?? false) &&
+          !_shiftModifierPressed &&
+          _hoveredLink != null) {
+        _clearHoverLinkState();
+      } else if (widget.localSelectMode && _lastPointerHoverCell != null) {
+        _refreshHoverLink(_lastPointerHoverCell!.$1, _lastPointerHoverCell!.$2);
+      }
     }
     final focusBecameTrue = !oldWidget.focused && widget.focused;
     if ((focusBecameTrue || (paneChanged && widget.focused)) &&
@@ -305,7 +320,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     _atlas?.dispose();
     _paragraphs?.dispose();
     _atlas = useAtlas ? TerminalGlyphAtlas.withLayout(layout) : null;
-    _paragraphs = useAtlas ? null : _TerminalParagraphs(layout);
+    _paragraphs = useAtlas ? null : TerminalParagraphs(layout);
     _glyphLayout = layout;
     _cellWidth = layout.cellWidth;
     _cellHeight = layout.cellHeight;
@@ -337,6 +352,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _pendingClearSelection = false;
       _clearSelectionSeq++;
       _absorbedSelectionPointer = null;
+      _localBypassPointer = null;
     }
     final previousGeneration = _lastGeneration;
     final prevCursorRow = _snapshot?.cursorRow;
@@ -353,6 +369,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (snap != null) {
       _snapshot = snap;
       _lastGeneration = snap.generation;
+      _syncMouseReportNotifier(snap.mouseReport);
       if (!snap.hasSelection) {
         _pendingClearSelection = false;
         if (prevHasSelection) {
@@ -366,7 +383,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
           snap.damageBase != previousGeneration ||
           snap.firstChangedRow != snap.endChangedRow;
       final mouseReportChanged = prevMouseReport != snap.mouseReport;
-      if (mouseReportChanged && snap.mouseReport && !_shiftModifierPressed && _hoveredLink != null) {
+      if (mouseReportChanged && snap.mouseReport && !_bypassRemoteMouse && _hoveredLink != null) {
         _clearHoverLinkState();
       } else if (_hoveredCell != null && _hoveredLink != null &&
           (rowsChanged || mouseReportChanged || hasExplicitHyperlinkAt(snap, _hoveredCell!.$1, _hoveredCell!.$2))) {
@@ -903,14 +920,59 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   Future<void> copySelection() => _handleCopy();
 
-  Future<void> _handleCopy() async {
+  Future<void> _handleCopy({bool clearSelectionAfterCopy = false}) async {
     final text = await widget.controller.extractSelection(widget.pane.sessionId);
-    if (text.isEmpty) return;
-    await widget.controller.copyText(
-      text,
-      source: ClipboardEntrySource.terminal,
-      notice: '已复制 ${text.length} 个字符',
-    );
+    if (text.isNotEmpty) {
+      widget.controller.dismissPendingOsc52(widget.pane);
+      await widget.controller.copyText(
+        text,
+        source: ClipboardEntrySource.terminal,
+        notice: '已复制 ${text.length} 个字符',
+      );
+      if (clearSelectionAfterCopy && mounted) {
+        _clearLocalSelection();
+      }
+      return;
+    }
+    if (clearSelectionAfterCopy) {
+      if (mounted) _clearLocalSelection();
+      return;
+    }
+    await widget.controller.copyPendingOsc52(widget.pane);
+  }
+
+  bool get _bypassRemoteMouse =>
+      widget.localSelectMode || HardwareKeyboard.instance.isShiftPressed;
+
+  void _syncMouseReportNotifier(bool active) {
+    final pane = widget.pane;
+    if (pane.mouseReportActive.value == active) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.transientCallbacks ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      pane.mouseReportActive.value = active;
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.pane == pane) {
+          pane.mouseReportActive.value = active;
+        }
+      });
+    }
+  }
+
+  bool _matchesAsciiShortcutKey(
+    LogicalKeyboardKey key,
+    PhysicalKeyboardKey physicalKey,
+    LogicalKeyboardKey targetLogical,
+    PhysicalKeyboardKey targetPhysical,
+  ) {
+    if (key == targetLogical) return true;
+    final label = key.keyLabel;
+    final isDifferentAsciiLetter = label.length == 1 &&
+        ((label.codeUnitAt(0) >= 65 && label.codeUnitAt(0) <= 90) ||
+            (label.codeUnitAt(0) >= 97 && label.codeUnitAt(0) <= 122));
+    return !isDifferentAsciiLetter && physicalKey == targetPhysical;
   }
 
   bool _isLinkOpenModifierPressed() {
@@ -920,9 +982,10 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   bool _onHardwareModifierKey(KeyEvent event) {
     final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
-    final mouseReport = _snapshot?.mouseReport ?? false;
+    final effectiveMouseReport =
+        (_snapshot?.mouseReport ?? false) && !widget.localSelectMode;
     final shiftChanged = shiftPressed != _shiftModifierPressed;
-    var needsRebuild = shiftChanged && mouseReport;
+    var needsRebuild = shiftChanged && effectiveMouseReport;
     _shiftModifierPressed = shiftPressed;
     final pressed = _isLinkOpenModifierPressed();
     if (pressed != _linkModifierPressed) {
@@ -932,7 +995,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
         needsRebuild = true;
       }
     }
-    if (shiftChanged && mouseReport) {
+    if (shiftChanged && effectiveMouseReport) {
       if (!shiftPressed && _hoveredLink != null) {
         _clearHoverLinkState();
         needsRebuild = true;
@@ -978,7 +1041,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       return;
     }
     final snap = _snapshot;
-    if (snap == null || (snap.mouseReport && !HardwareKeyboard.instance.isShiftPressed)) {
+    if (snap == null || (snap.mouseReport && !_bypassRemoteMouse)) {
       if (_hoveredLink != null || _hoveredCell != null) {
         _clearHoverLinkState();
         if (mounted) setState(() {});
@@ -1063,10 +1126,6 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (_desktopImeResetTimer != null) {
       _scheduleDesktopImeResetIfNeeded();
     }
-    // Let IME finish composing characters before intercepting raw keys.
-    if (_imeComposing || _composingText.isNotEmpty) {
-      return KeyEventResult.ignored;
-    }
 
     final hwCtrl = HardwareKeyboard.instance.isControlPressed;
     final ctrl = hwCtrl || widget.virtualCtrl;
@@ -1074,33 +1133,87 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final alt = HardwareKeyboard.instance.isAltPressed || widget.virtualAlt;
     final meta = HardwareKeyboard.instance.isMetaPressed;
     final key = event.logicalKey;
+    final physicalKey = event.physicalKey;
+    final isKeyDown = event is KeyDownEvent;
+    final isKeyC = _matchesAsciiShortcutKey(
+      key,
+      physicalKey,
+      LogicalKeyboardKey.keyC,
+      PhysicalKeyboardKey.keyC,
+    );
+    final isKeyV = _matchesAsciiShortcutKey(
+      key,
+      physicalKey,
+      LogicalKeyboardKey.keyV,
+      PhysicalKeyboardKey.keyV,
+    );
+    final isKeyF = _matchesAsciiShortcutKey(
+      key,
+      physicalKey,
+      LogicalKeyboardKey.keyF,
+      PhysicalKeyboardKey.keyF,
+    );
+    final isInsert =
+        key == LogicalKeyboardKey.insert || physicalKey == PhysicalKeyboardKey.insert;
 
-    // Terminal shortcuts
-    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyC) {
-      unawaited(_handleCopy());
-      return KeyEventResult.handled;
-    }
-    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyV) {
-      unawaited(_handlePaste());
-      return KeyEventResult.handled;
-    }
-    if (hwCtrl && shift && !alt && !meta && key == LogicalKeyboardKey.keyF) {
-      widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
-      return KeyEventResult.handled;
-    }
-    if (Platform.isMacOS && meta && !hwCtrl && !alt && !shift) {
-      if (key == LogicalKeyboardKey.keyC) {
-        unawaited(_handleCopy());
+    // Terminal clipboard & search shortcuts must still fire when Windows IME
+    // leaves a collapsed composing range (no visible preedit text).
+    if (_composingText.isEmpty) {
+      if (hwCtrl && shift && !alt && !meta && isKeyC) {
+        if (isKeyDown) unawaited(_handleCopy());
         return KeyEventResult.handled;
       }
-      if (key == LogicalKeyboardKey.keyV) {
-        unawaited(_handlePaste());
+      if (hwCtrl && shift && !alt && !meta && isKeyV) {
+        if (isKeyDown) unawaited(_handlePaste());
         return KeyEventResult.handled;
       }
-      if (key == LogicalKeyboardKey.keyF) {
-        widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
+      if (hwCtrl && shift && !alt && !meta && isKeyF) {
+        if (isKeyDown) {
+          widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
+        }
         return KeyEventResult.handled;
       }
+      if (hwCtrl && !shift && !alt && !meta && isInsert) {
+        if (isKeyDown) unawaited(_handleCopy());
+        return KeyEventResult.handled;
+      }
+      if (!hwCtrl && shift && !alt && !meta && isInsert) {
+        if (isKeyDown) unawaited(_handlePaste());
+        return KeyEventResult.handled;
+      }
+      if (!Platform.isMacOS &&
+          hwCtrl &&
+          !shift &&
+          !alt &&
+          !meta &&
+          isKeyC &&
+          _hasActiveLocalSelection) {
+        if (isKeyDown) {
+          unawaited(_handleCopy(clearSelectionAfterCopy: true));
+        }
+        return KeyEventResult.handled;
+      }
+      if (Platform.isMacOS && meta && !hwCtrl && !alt && !shift) {
+        if (isKeyC) {
+          if (isKeyDown) unawaited(_handleCopy());
+          return KeyEventResult.handled;
+        }
+        if (isKeyV) {
+          if (isKeyDown) unawaited(_handlePaste());
+          return KeyEventResult.handled;
+        }
+        if (isKeyF) {
+          if (isKeyDown) {
+            widget.controller.setPaneSearchOpen(widget.pane, !widget.pane.searchOpen);
+          }
+          return KeyEventResult.handled;
+        }
+      }
+    }
+
+    // Let IME finish composing characters before intercepting raw keys.
+    if (_imeComposing || _composingText.isNotEmpty) {
+      return KeyEventResult.ignored;
     }
 
     // Let workbench-level shortcuts bubble to CallbackShortcuts in main.dart
@@ -1332,15 +1445,16 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     return _isDesktopPointer(kind) &&
         widget.pane.state == 'running' &&
         (_snapshot?.mouseReport ?? false) &&
-        !HardwareKeyboard.instance.isShiftPressed;
+        !_bypassRemoteMouse;
   }
 
   bool _blockLocalMouseGesture(PointerDeviceKind? kind) {
-    return _isDesktopPointer(kind) &&
-        (_reportedMouseButtons.isNotEmpty ||
-            _absorbedSelectionPointer != null ||
-            _reportedMouseGesture ||
-            _shouldReportMouse(kind));
+    if (!_isDesktopPointer(kind)) return false;
+    if (_localBypassPointer != null) return false;
+    return _reportedMouseButtons.isNotEmpty ||
+        _absorbedSelectionPointer != null ||
+        _reportedMouseGesture ||
+        _shouldReportMouse(kind);
   }
 
   int? _mouseButtonFromMask(int buttons) {
@@ -1388,6 +1502,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   void _handleTerminalPointerDown(PointerDownEvent event) {
     _lastPointerDownKind = event.kind;
+    _localBypassPointer = null;
     if (_shouldReportMouse(event.kind)) {
       _focusReportedMouse();
       final button = _mouseButtonFromMask(event.buttons);
@@ -1420,6 +1535,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
       _sendMouseEvent(button, cell.$1, cell.$2);
       return;
     }
+    if (_isDesktopPointer(event.kind) &&
+        widget.pane.state == 'running' &&
+        (_snapshot?.mouseReport ?? false)) {
+      _localBypassPointer = event.pointer;
+    }
     if (_reportedMouseButtons.isEmpty && _absorbedSelectionPointer == null) {
       _reportedMouseGesture = false;
     }
@@ -1430,7 +1550,11 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
 
   void _handleTerminalPointerMotion(PointerEvent event) {
     if (!_isDesktopPointer(event.kind)) return;
-    if (_draggingSelection || event.pointer == _absorbedSelectionPointer) return;
+    if (_draggingSelection ||
+        event.pointer == _absorbedSelectionPointer ||
+        event.pointer == _localBypassPointer) {
+      return;
+    }
     final snap = _snapshot;
     if (snap == null) return;
     final button = _reportedMouseButtons[event.pointer];
@@ -1446,6 +1570,14 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 
   void _handleTerminalPointerRelease(PointerEvent event) {
+    if (_localBypassPointer == event.pointer) {
+      final releasedPointer = event.pointer;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_localBypassPointer == releasedPointer) {
+          _localBypassPointer = null;
+        }
+      });
+    }
     if (_absorbedSelectionPointer == event.pointer) {
       _absorbedSelectionPointer = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1505,8 +1637,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     if (dy == 0) return;
     final lines = dy > 0 ? -3 : 3;
     final snap = _snapshot;
-    final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
-    if (snap != null && snap.altScreen && snap.alternateScroll && !shiftPressed) {
+    if (snap != null && snap.altScreen && snap.alternateScroll && !_bypassRemoteMouse) {
       final key = dy < 0 ? 'A' : 'B';
       final sequence = snap.appCursor ? '\x1bO$key' : '\x1b[$key';
       unawaited(
@@ -1686,14 +1817,17 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final viewport = LayoutBuilder(
       builder: (context, constraints) {
         _scheduleResize(constraints.biggest);
-        return Actions(
-          actions: <Type, Action<Intent>>{
-            DoNothingAndStopPropagationTextIntent: DoNothingAction(consumesKey: false),
-          },
-          child: Focus(
-            focusNode: _focusNode,
-            onKeyEvent: _onKeyEvent,
-            child: Listener(
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: Actions(
+                actions: <Type, Action<Intent>>{
+                  DoNothingAndStopPropagationTextIntent: DoNothingAction(consumesKey: false),
+                },
+                child: Focus(
+                  focusNode: _focusNode,
+                  onKeyEvent: _onKeyEvent,
+                  child: Listener(
             onPointerDown: _handleTerminalPointerDown,
             onPointerMove: _handleTerminalPointerMotion,
             onPointerHover: _handleTerminalPointerMotion,
@@ -1956,7 +2090,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                       child: RepaintBoundary(
                         child: CustomPaint(
                           willChange: true,
-                          painter: _TerminalCanvasPainter(
+                          painter: TerminalCanvasPainter(
                             repaint: _paintTick,
                             getSnapshot: () => _snapshot,
                             layout: glyphLayout,
@@ -1991,77 +2125,6 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                             linkColor: linkColor,
                           ),
                         ),
-                      ),
-                    ),
-                    // Floating jump-to-bottom pill when viewing scrollback history.
-                    Positioned(
-                      right: 14,
-                      bottom: 12,
-                      child: ValueListenableBuilder<int>(
-                        valueListenable: _scrollbackOffset,
-                        builder: (context, offset, _) {
-                          if (offset <= 0) return const SizedBox.shrink();
-                          return OrbitPressable(
-                            pressScale: 0.96,
-                            haptic: OrbitHaptic.selection,
-                            onTap: () {
-                              unawaited(
-                                widget.controller.scrollTerminalToBottom(widget.pane.sessionId),
-                              );
-                              if (!isMobilePlatform) focusTerminal();
-                            },
-                            builder: (context, hovered, _) => AnimatedContainer(
-                              duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
-                              curve: OrbitMotion.out,
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
-                              decoration: BoxDecoration(
-                                color: hovered
-                                    ? c.surface2.withValues(alpha: 0.98)
-                                    : c.surface1.withValues(alpha: 0.94),
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(
-                                  color: hovered ? c.accentPrimary : c.accentPrimaryRing,
-                                ),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Colors.black54,
-                                    blurRadius: 12,
-                                    offset: Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    LucideIcons.arrowDownToLine,
-                                    size: 13,
-                                    color: c.accentPrimary,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    widget.controller.strings.t('terminal.scrollToBottom'),
-                                    style: TextStyle(
-                                      color: c.textPrimary,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '↑$offset',
-                                    style: TextStyle(
-                                      color: c.accentPrimaryHover,
-                                      fontSize: 10.5,
-                                      fontFamily: 'JetBrains Mono',
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          );
-                        },
                       ),
                     ),
                     // Desktop hover preview pill for sniffed terminal links.
@@ -2119,7 +2182,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
                                 ),
                                 const SizedBox(width: 8),
                                 Text(
-                                  '${(_snapshot?.mouseReport ?? false) ? 'Shift + ' : ''}${widget.controller.strings.t(
+                                  '${(_snapshot?.mouseReport ?? false) && !widget.localSelectMode ? 'Shift + ' : ''}${widget.controller.strings.t(
                                     Platform.isMacOS
                                         ? 'terminal.linkHintMac'
                                         : 'terminal.linkHintDesktop',
@@ -2188,12 +2251,207 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
             ),
           ),
         ),
+        ),
+            ),
+            // Floating bottom-right action pills (OSC 52 manual-copy prompt + scroll-to-bottom),
+            // placed outside the terminal Listener/GestureDetector so clicks never leak to tmux.
+            Positioned(
+              right: 14,
+              bottom: 12,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  ValueListenableBuilder<String?>(
+                    valueListenable: widget.pane.pendingOsc52Text,
+                    builder: (context, pendingText, _) {
+                      if (pendingText == null || pendingText.isEmpty) {
+                        return const SizedBox.shrink();
+                      }
+                      final s = widget.controller.strings;
+                      final shortcut = Platform.isMacOS ? '⌘C' : 'Ctrl+Shift+C';
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: c.surface1.withValues(alpha: 0.96),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: c.accentPrimaryRing),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black54,
+                                blurRadius: 12,
+                                offset: Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              OrbitPressable(
+                                pressScale: 0.97,
+                                haptic: OrbitHaptic.selection,
+                                onTap: () {
+                                  unawaited(
+                                    widget.controller.copyPendingOsc52(widget.pane),
+                                  );
+                                  if (!isMobilePlatform) focusTerminal();
+                                },
+                                builder: (context, hovered, _) => AnimatedContainer(
+                                  duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                                  curve: OrbitMotion.out,
+                                  padding: const EdgeInsets.only(
+                                    left: 10,
+                                    right: 6,
+                                    top: 5.5,
+                                    bottom: 5.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: hovered
+                                        ? c.surface2.withValues(alpha: 0.98)
+                                        : Colors.transparent,
+                                    borderRadius: const BorderRadius.horizontal(
+                                      left: Radius.circular(999),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        LucideIcons.copy,
+                                        size: 12.5,
+                                        color: c.accentPrimary,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '${s.t('terminal.osc52Ready')} (${pendingText.length})',
+                                        style: TextStyle(
+                                          color: c.textPrimary,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        shortcut,
+                                        style: TextStyle(
+                                          color: c.accentPrimaryHover,
+                                          fontSize: 10.5,
+                                          fontFamily: 'JetBrains Mono',
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              Tooltip(
+                                message: s.t('terminal.osc52Dismiss'),
+                                child: InkWell(
+                                  onTap: () {
+                                    widget.controller.dismissPendingOsc52(widget.pane);
+                                    if (!isMobilePlatform) focusTerminal();
+                                  },
+                                  borderRadius: const BorderRadius.horizontal(
+                                    right: Radius.circular(999),
+                                  ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(
+                                      left: 4,
+                                      right: 8,
+                                      top: 5.5,
+                                      bottom: 5.5,
+                                    ),
+                                    child: Icon(
+                                      LucideIcons.x,
+                                      size: 12,
+                                      color: c.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  ValueListenableBuilder<int>(
+                    valueListenable: _scrollbackOffset,
+                    builder: (context, offset, _) {
+                      if (offset <= 0) return const SizedBox.shrink();
+                      return OrbitPressable(
+                        pressScale: 0.96,
+                        haptic: OrbitHaptic.selection,
+                        onTap: () {
+                          unawaited(
+                            widget.controller.scrollTerminalToBottom(widget.pane.sessionId),
+                          );
+                          if (!isMobilePlatform) focusTerminal();
+                        },
+                        builder: (context, hovered, _) => AnimatedContainer(
+                          duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
+                          curve: OrbitMotion.out,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
+                          decoration: BoxDecoration(
+                            color: hovered
+                                ? c.surface2.withValues(alpha: 0.98)
+                                : c.surface1.withValues(alpha: 0.94),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: hovered ? c.accentPrimary : c.accentPrimaryRing,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black54,
+                                blurRadius: 12,
+                                offset: Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                LucideIcons.arrowDownToLine,
+                                size: 13,
+                                color: c.accentPrimary,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                widget.controller.strings.t('terminal.scrollToBottom'),
+                                style: TextStyle(
+                                  color: c.textPrimary,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                '↑$offset',
+                                style: TextStyle(
+                                  color: c.accentPrimaryHover,
+                                  fontSize: 10.5,
+                                  fontFamily: 'JetBrains Mono',
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
         );
       },
     );
     return SelectionContainer.disabled(
       child: MouseRegion(
-        cursor: (_snapshot?.mouseReport ?? false) && !_shiftModifierPressed
+        cursor: (_snapshot?.mouseReport ?? false) && !_bypassRemoteMouse
             ? SystemMouseCursors.basic
             : showClickableCursor
                 ? SystemMouseCursors.click
@@ -2217,8 +2475,8 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
   }
 }
 
-final class _QuadBatch {
-  _QuadBatch(int initialQuads) {
+final class QuadBatch {
+  QuadBatch(int initialQuads) {
     _growTo(initialQuads);
   }
 
@@ -2310,8 +2568,8 @@ final class _QuadBatch {
   }
 }
 
-final class _SpritePageBatch {
-  _SpritePageBatch(int initialCap) {
+final class SpritePageBatch {
+  SpritePageBatch(int initialCap) {
     _growTo(initialCap);
   }
 
@@ -2370,16 +2628,16 @@ final class _SpritePageBatch {
   }
 }
 
-final class _TerminalPaintBuffers {
-  final _QuadBatch bgQuads = _QuadBatch(256);
-  final _QuadBatch decoQuads = _QuadBatch(128);
-  late final List<_SpritePageBatch> tintedPages = List<_SpritePageBatch>.generate(
+final class TerminalPaintBuffers {
+  final QuadBatch bgQuads = QuadBatch(256);
+  final QuadBatch decoQuads = QuadBatch(128);
+  late final List<SpritePageBatch> tintedPages = List<SpritePageBatch>.generate(
     TerminalGlyphAtlas.maxPages,
-    (i) => _SpritePageBatch(i == 0 ? 4096 : 1024),
+    (i) => SpritePageBatch(i == 0 ? 4096 : 1024),
     growable: false,
   );
-  late final List<_SpritePageBatch?> colorPages =
-      List<_SpritePageBatch?>.filled(TerminalGlyphAtlas.maxPages, null, growable: false);
+  late final List<SpritePageBatch?> colorPages =
+      List<SpritePageBatch?>.filled(TerminalGlyphAtlas.maxPages, null, growable: false);
   // Glyphs in TerminalGlyphAtlas are baked at exact physical-pixel size and placed on
   // physical-pixel-snapped coordinates, so FilterQuality.none fetches 1:1 texels crisply
   // with 4x lower texture bandwidth and zero bilinear blur.
@@ -2394,8 +2652,8 @@ final class _TerminalPaintBuffers {
 }
 
 /// Bounded cache for individual glyphs and operator runs in the direct drawing path.
-final class _TerminalParagraphs {
-  _TerminalParagraphs(this.layout);
+final class TerminalParagraphs {
+  TerminalParagraphs(this.layout);
 
   static const _capacity = 2048;
   final TerminalGlyphLayout layout;
@@ -2426,7 +2684,7 @@ final class _TerminalParagraphs {
 }
 
 // Keep recorded text for eight-row bands while the terminal sends sparse updates.
-class _RowPictures {
+class RowPictures {
   static const bandHeight = ViewportSnapshot.rowsPerDamageByte;
   final pictures = <ui.Picture>[];
   int generation = 0;
@@ -2445,8 +2703,8 @@ class _RowPictures {
   }
 }
 
-class _TerminalCanvasPainter extends CustomPainter {
-  _TerminalCanvasPainter({
+class TerminalCanvasPainter extends CustomPainter {
+  TerminalCanvasPainter({
     required Listenable repaint,
     required this.getSnapshot,
     required this.layout,
@@ -2462,11 +2720,11 @@ class _TerminalCanvasPainter extends CustomPainter {
   final ViewportSnapshot? Function() getSnapshot;
   final TerminalGlyphLayout layout;
   final TerminalGlyphAtlas? atlas;
-  final _TerminalParagraphs? paragraphs;
-  final _TerminalPaintBuffers batches;
+  final TerminalParagraphs? paragraphs;
+  final TerminalPaintBuffers batches;
   final double cellWidth;
   final double cellHeight;
-  final _RowPictures rowPictures;
+  final RowPictures rowPictures;
   final Color defaultBg;
 
   static final Uint8List _operatorLut = () {
@@ -2502,8 +2760,8 @@ class _TerminalCanvasPainter extends CustomPainter {
         (rowPictures.generation == snap.damageBase || rowPictures.generation == snap.generation);
     if (!reuse) rowPictures.clear();
     for (var band = 0; band < bandCount; band++) {
-      final first = band * _RowPictures.bandHeight;
-      final end = (first + _RowPictures.bandHeight).clamp(0, snap.rows);
+      final first = band * RowPictures.bandHeight;
+      final end = (first + RowPictures.bandHeight).clamp(0, snap.rows);
       if (!reuse || (rowPictures.generation != snap.generation && snap.bandChanged(band))) {
         final recorder = ui.PictureRecorder();
         _paintRows(Canvas(recorder), snap, first, end);
@@ -2663,7 +2921,7 @@ class _TerminalCanvasPainter extends CustomPainter {
           } else {
             final sp = atlas.resolveCodepoint(cp, flags, beforeRecycle: flushGlyphs);
             if (sp.isColor) {
-              final batch = colorPages![sp.pageIndex] ??= _SpritePageBatch(64);
+              final batch = colorPages![sp.pageIndex] ??= SpritePageBatch(64);
               batch.add(scale, snappedX, snappedY, sp, 0xFFFFFFFF);
               anyColorSprite = true;
             } else {
@@ -2694,7 +2952,7 @@ class _TerminalCanvasPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _TerminalCanvasPainter oldDelegate) =>
+  bool shouldRepaint(covariant TerminalCanvasPainter oldDelegate) =>
       oldDelegate.atlas != atlas ||
       oldDelegate.paragraphs != paragraphs ||
       oldDelegate.defaultBg != defaultBg;
@@ -2723,7 +2981,7 @@ class _TerminalOverlayPainter extends CustomPainter {
   final List<TerminalLinkMatch> Function() getVisibleLinks;
   final bool Function() isLinkModifierActive;
   final TerminalGlyphAtlas? atlas;
-  final _TerminalParagraphs? paragraphs;
+  final TerminalParagraphs? paragraphs;
   final double cellWidth;
   final double cellHeight;
   final double dpr;
@@ -2738,8 +2996,8 @@ class _TerminalOverlayPainter extends CustomPainter {
     if (snap == null) return;
     final rows = snap.rows;
     final cols = snap.cols;
-    const padX = _TerminalCanvasPainter._padX;
-    const padY = _TerminalCanvasPainter._padY;
+    const padX = TerminalCanvasPainter._padX;
+    const padY = TerminalCanvasPainter._padY;
 
     // Pass 2.5: Subtle underlines for visible links on mobile + active hover link highlight on desktop.
     final visibleLinks = getVisibleLinks();

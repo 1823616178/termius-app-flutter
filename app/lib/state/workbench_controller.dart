@@ -18,6 +18,7 @@ import '../theme/orbit_font_bundle.dart';
 import '../utils/app_update_service.dart';
 import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
+import 'monitor_alert_engine.dart';
 
 enum OrbitPage {
   workspace,
@@ -26,6 +27,7 @@ enum OrbitPage {
   tunnels,
   handbook,
   clipboard,
+  replay,
   identities,
   sync,
   settings,
@@ -92,7 +94,8 @@ class SftpTabState {
   bool get canGoBack => backStack.isNotEmpty;
   bool get canGoForward => forwardStack.isNotEmpty;
 
-  String get bookmarkGroupKey => host?.id ?? '$username@$address:$port';
+  String get bookmarkGroupKey =>
+      host?.id ?? formatUserHostPort(username, address, port);
 
   List<SftpEntryModel>? _cachedVisible;
   List<SftpEntryModel>? _cachedEntriesRef;
@@ -187,6 +190,21 @@ class TerminalPaneState {
   /// Per-pane repaint ticker updated directly on Rust `FrameDirty` without
   /// rebuilding the rest of the Flutter widget tree.
   final ValueNotifier<int> frameTick = ValueNotifier<int>(0);
+
+  /// Latest OSC 52 clipboard payload buffered in [TerminalCopyMode.manual] so
+  /// tmux selections can be copied explicitly without silently overwriting the
+  /// system clipboard.
+  final ValueNotifier<String?> pendingOsc52Text = ValueNotifier<String?>(null);
+
+  /// Whether the remote terminal (e.g. tmux / vim / htop) currently captures
+  /// mouse events via VT mouse reporting.
+  final ValueNotifier<bool> mouseReportActive = ValueNotifier<bool>(false);
+
+  void dispose() {
+    frameTick.dispose();
+    pendingOsc52Text.dispose();
+    mouseReportActive.dispose();
+  }
 }
 
 class WorkspaceTabState {
@@ -381,6 +399,33 @@ class WorkbenchController extends ChangeNotifier {
   bool isMonitorLoading(String sessionId) =>
       _monitorLoadingSessions.contains(sessionId);
   String? monitorErrorFor(String sessionId) => _monitorErrors[sessionId];
+
+  /// Threshold alerting layered on top of the existing monitor probe. Alerts
+  /// are evaluated in Dart right after a snapshot merge, so no extra Rust
+  /// polling task or SSH round trip is introduced for the focused session.
+  final MonitorAlertEngine _alertEngine = MonitorAlertEngine();
+  Timer? _monitorAlertTimer;
+  final List<MonitorAlertEvent> _alertHistory = [];
+  final Set<String> _alertPollingSessions = {};
+
+  /// Fired when a rule breaches or recovers; the shell uses it for tray hints.
+  void Function(MonitorAlertEvent event)? onMonitorAlert;
+
+  List<MonitorActiveAlert> get activeMonitorAlerts => _alertEngine.activeAlerts;
+  List<MonitorAlertEvent> get monitorAlertHistory =>
+      List.unmodifiable(_alertHistory);
+  List<MonitorActiveAlert> monitorAlertsForHost(String hostId) =>
+      _alertEngine.activeForHost(hostId);
+  List<MonitorActiveAlert> monitorAlertsForSession(String sessionId) {
+    final hostId = _findPaneBySessionId(sessionId)?.hostId;
+    if (hostId == null || hostId.isEmpty) return const [];
+    return _alertEngine.activeForHost(hostId);
+  }
+
+  bool get monitorAlertsActive =>
+      preferences.monitorAlertsEnabled &&
+      preferences.monitorAlertRules.any((r) => r.enabled);
+
   bool localShellsLoading = false;
   String hostPlatform = Platform.operatingSystem;
   AppPreferencesModel preferences = const AppPreferencesModel();
@@ -437,7 +482,9 @@ class WorkbenchController extends ChangeNotifier {
     final tab = _drawerTab;
     if (tab != null) return tab.subtitle;
     final pane = _waitingDrawerPane;
-    return pane == null ? '' : '${pane.username}@${pane.address}:${pane.port}';
+    return pane == null
+        ? ''
+        : formatUserHostPort(pane.username, pane.address, pane.port);
   }
 
   String get sftpDrawerState {
@@ -896,6 +943,24 @@ class WorkbenchController extends ChangeNotifier {
     }
   }
 
+  Future<bool> copyPendingOsc52(TerminalPaneState pane) async {
+    final text = pane.pendingOsc52Text.value;
+    if (text == null || text.isEmpty) return false;
+    pane.pendingOsc52Text.value = null;
+    await copyText(
+      text,
+      source: ClipboardEntrySource.terminal,
+      notice: '已复制 ${text.length} 个字符',
+    );
+    return true;
+  }
+
+  void dismissPendingOsc52(TerminalPaneState pane) {
+    if (pane.pendingOsc52Text.value != null) {
+      pane.pendingOsc52Text.value = null;
+    }
+  }
+
   Future<void> copyHostSshCommand(HostModel host) async {
     String? password;
     if (host.auth == 'password' && host.hasPassword) {
@@ -1264,27 +1329,33 @@ class WorkbenchController extends ChangeNotifier {
       case 'terminalClipboard':
         final sid = event['sessionId'] as String?;
         final text = event['text'] as String?;
-        if (sid != null &&
-            text != null &&
-            text.isNotEmpty &&
-            _findPaneBySessionId(sid) != null &&
-            preferences.terminalCopyMode == TerminalCopyMode.selectToCopy) {
-          final writer = clipboardWriter;
-          if (writer != null) {
-            unawaited(
-              writer(text)
-                  .then((_) {
-                    if (!_disposed) {
-                      _lastSeenSystemClipboardText = text;
-                      recordClipboardText(
-                        text,
-                        source: ClipboardEntrySource.terminal,
-                      );
-                      showNotice('已复制 ${text.length} 个字符');
-                    }
-                  })
-                  .catchError((_) {}),
-            );
+        final pane = sid == null ? null : _findPaneBySessionId(sid);
+        if (pane != null && text != null && text.isNotEmpty) {
+          if (preferences.terminalCopyMode == TerminalCopyMode.selectToCopy) {
+            pane.pendingOsc52Text.value = null;
+            final writer = clipboardWriter;
+            if (writer != null) {
+              unawaited(
+                writer(text)
+                    .then((_) {
+                      if (!_disposed) {
+                        _lastSeenSystemClipboardText = text;
+                        recordClipboardText(
+                          text,
+                          source: ClipboardEntrySource.terminal,
+                        );
+                        showNotice('已复制 ${text.length} 个字符');
+                      }
+                    })
+                    .catchError((_) {}),
+              );
+            }
+          } else {
+            // In manual copy mode, never overwrite the system clipboard
+            // automatically; buffer the tmux/OSC 52 selection so the user can
+            // explicitly copy it with Ctrl+Shift+C, Ctrl+Insert, right-click,
+            // or the floating copy pill.
+            pane.pendingOsc52Text.value = text;
           }
         }
         break;
@@ -1326,7 +1397,7 @@ class WorkbenchController extends ChangeNotifier {
                 title: pane.title,
                 subtitle: msg.isNotEmpty
                     ? msg
-                    : '${pane.username}@${pane.address}:${pane.port}',
+                    : formatUserHostPort(pane.username, pane.address, pane.port),
                 hostId: pane.hostId,
                 address: pane.address,
                 port: pane.port,
@@ -1476,7 +1547,7 @@ class WorkbenchController extends ChangeNotifier {
                 title: '隧道 · ${rule.name}',
                 subtitle: (status.message?.isNotEmpty ?? false)
                     ? status.message!
-                    : '${host.username}@${host.address}:${host.port}',
+                    : formatUserHostPort(host.username, host.address, host.port),
                 hostId: host.id,
                 address: host.address,
                 port: host.port,
@@ -1644,6 +1715,19 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> updatePreferences(AppPreferencesModel next) {
     final previous = preferences;
     preferences = next;
+    _alertEngine.cooldown = Duration(seconds: next.monitorAlertCooldownSecs);
+    _alertEngine.pruneRules(next.monitorAlertRules);
+    if (!next.monitorAlertsEnabled) _alertEngine.reset();
+    syncMonitorAlertTimer();
+    if (next.terminalCopyMode == TerminalCopyMode.selectToCopy) {
+      for (final tab in tabs) {
+        for (final p in tab.panes) {
+          if (p.pendingOsc52Text.value != null) {
+            p.pendingOsc52Text.value = null;
+          }
+        }
+      }
+    }
     if (!identical(previous.panelTypography, next.panelTypography) ||
         !identical(previous.terminalTypography, next.terminalTypography)) {
       unawaited(
@@ -1830,7 +1914,7 @@ class WorkbenchController extends ChangeNotifier {
         passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: host.name,
-        subtitle: '${host.username}@${host.address}:${host.port}',
+        subtitle: formatUserHostPort(host.username, host.address, host.port),
         hostId: host.id,
         address: host.address,
         port: host.port,
@@ -1886,11 +1970,12 @@ class WorkbenchController extends ChangeNotifier {
     String? password,
     TerminalAdapterProfileModel? adapter,
   }) async {
+    final normalizedAddress = normalizeSshHost(address);
     final pane = TerminalPaneState(
       paneId: _nextId('pane'),
       sessionId: _nextId('ssh'),
-      title: '$username@$address',
-      address: address,
+      title: '$username@$normalizedAddress',
+      address: normalizedAddress,
       port: port,
       username: username,
       adapterProfile: adapter,
@@ -2076,6 +2161,8 @@ class WorkbenchController extends ChangeNotifier {
     pane._inputTail = Future.value();
     pane._pendingInputBytes = 0;
     pane.state = 'connecting';
+    pane.pendingOsc52Text.value = null;
+    pane.mouseReportActive.value = false;
     if (pane == focusedPane) unawaited(_followDrawerPane(pane));
     pane.statusMessage = '正在启动 ${pane.title}...';
     notifyListeners();
@@ -2132,8 +2219,10 @@ class WorkbenchController extends ChangeNotifier {
     pane._inputTail = Future.value();
     pane._pendingInputBytes = 0;
     pane.state = 'connecting';
+    pane.pendingOsc52Text.value = null;
+    pane.mouseReportActive.value = false;
     if (pane == focusedPane) unawaited(_followDrawerPane(pane));
-    pane.statusMessage = '正在连接 ${pane.address}:${pane.port}...';
+    pane.statusMessage = '正在连接 ${formatHostPort(pane.address, pane.port)}...';
     notifyListeners();
     try {
       await bridge.invoke('openSshSession', {
@@ -2443,7 +2532,7 @@ class WorkbenchController extends ChangeNotifier {
     _drainingDragSelections.remove(sid);
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
     _panesBySession.remove(pane.sessionId);
-    pane.frameTick.dispose();
+    pane.dispose();
     _removeTrust(sid);
     final drawerCleared = _endTerminalSftp(sid);
     if (tab.panes.isEmpty) {
@@ -2457,9 +2546,21 @@ class WorkbenchController extends ChangeNotifier {
     if (focusedPane != previousFocus || drawerCleared) {
       unawaited(_followDrawerPane(focusedPane));
     }
+    _forgetMonitorAlertsFor(pane.hostId);
     _syncVisibilities();
     notifyListeners();
     await bridge.invoke('closeSession', {'sessionId': sid}).catchError((_) {});
+  }
+
+  /// Clears cached alert state once the host has no live session left, so a
+  /// disconnected server cannot keep a stale breach highlighted.
+  void _forgetMonitorAlertsFor(String? hostId) {
+    if (hostId == null || hostId.isEmpty) return;
+    final stillConnected = allRunningPanes.any(
+      (p) => !p.isLocal && p.hostId == hostId,
+    );
+    if (stillConnected) return;
+    _alertEngine.forgetHost(hostId);
   }
 
   Future<void> closeTab(String tabId) async {
@@ -2479,12 +2580,15 @@ class WorkbenchController extends ChangeNotifier {
       _pendingDragSelections.remove(p.sessionId);
       _drainingDragSelections.remove(p.sessionId);
       _panesBySession.remove(p.sessionId);
-      p.frameTick.dispose();
+      p.dispose();
       _removeTrust(p.sessionId);
       drawerCleared = _endTerminalSftp(p.sessionId) || drawerCleared;
     }
     if (focusedPane != previousFocus || drawerCleared) {
       unawaited(_followDrawerPane(focusedPane));
+    }
+    for (final p in tab.panes) {
+      _forgetMonitorAlertsFor(p.hostId);
     }
     _syncVisibilities();
     notifyListeners();
@@ -3003,7 +3107,7 @@ class WorkbenchController extends ChangeNotifier {
         passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: 'SFTP · ${host.name}',
-        subtitle: '${host.username}@${host.address}:${host.port}',
+        subtitle: formatUserHostPort(host.username, host.address, host.port),
         hostId: host.id,
         address: host.address,
         port: host.port,
@@ -3312,7 +3416,7 @@ class WorkbenchController extends ChangeNotifier {
         passwordOverride == null) {
       pendingPassword = PasswordPromptRequest(
         title: 'SFTP · ${host.name}',
-        subtitle: '${host.username}@${host.address}:${host.port}',
+        subtitle: formatUserHostPort(host.username, host.address, host.port),
         hostId: host.id,
         address: host.address,
         port: host.port,
@@ -3336,7 +3440,7 @@ class WorkbenchController extends ChangeNotifier {
     final tab = SftpTabState(
       tabId: _nextId('ftab'),
       title: host.name,
-      subtitle: '${host.username}@${host.address}:${host.port}',
+      subtitle: formatUserHostPort(host.username, host.address, host.port),
       sourceKind: 'host',
       sshSessionId: _nextId('sftp-page-ssh'),
       host: host,
@@ -3360,16 +3464,17 @@ class WorkbenchController extends ChangeNotifier {
     page = OrbitPage.sftp;
     _syncVisibilities();
 
+    final normalizedAddress = normalizeSshHost(address);
     final cleanTitle = (name != null && name.trim().isNotEmpty)
         ? name.trim()
-        : '$username@$address';
+        : '$username@$normalizedAddress';
     final tab = SftpTabState(
       tabId: _nextId('ftab'),
       title: cleanTitle,
-      subtitle: '$username@$address:$port',
+      subtitle: formatUserHostPort(username, normalizedAddress, port),
       sourceKind: 'quick',
       sshSessionId: _nextId('sftp-page-ssh'),
-      address: address,
+      address: normalizedAddress,
       port: port,
       username: username,
       initialPath: initialPath,
@@ -3411,7 +3516,7 @@ class WorkbenchController extends ChangeNotifier {
       title: title,
       subtitle: pane == null
           ? title
-          : '${pane.username}@${pane.address}:${pane.port}',
+          : formatUserHostPort(pane.username, pane.address, pane.port),
       sourceKind: 'terminal',
       sshSessionId: sshSessionId,
       host: host,
@@ -3431,7 +3536,7 @@ class WorkbenchController extends ChangeNotifier {
     ++tab.listSeq;
     final attemptSshId = tab.sshSessionId;
     tab.state = 'connecting';
-    tab.statusMessage = '正在连接 ${tab.address}:${tab.port}...';
+    tab.statusMessage = '正在连接 ${formatHostPort(tab.address, tab.port)}...';
     tab.loading = true;
     tab.error = null;
     tab.sftpSessionId = null;
@@ -3907,7 +4012,8 @@ class WorkbenchController extends ChangeNotifier {
     if (sid != null) {
       final pane = _findPaneBySessionId(sid);
       if (pane != null) {
-        return pane.hostId ?? '${pane.username}@${pane.address}:${pane.port}';
+        return pane.hostId ??
+            formatUserHostPort(pane.username, pane.address, pane.port);
       }
     }
     return sftpTargetTitle.isNotEmpty ? sftpTargetTitle : 'global';
@@ -5535,6 +5641,7 @@ class WorkbenchController extends ChangeNotifier {
       _monitorHistoryBySession
           .putIfAbsent(sessionId, MonitorHistoryBuffer.new)
           .push(merged.overview);
+      _evaluateMonitorAlerts(sessionId, merged);
       return merged;
     } catch (e) {
       if (!_disposed) {
@@ -5548,6 +5655,128 @@ class WorkbenchController extends ChangeNotifier {
       _monitorLoadingSessions.remove(sessionId);
       if (!_disposed) notifyListeners();
     }
+  }
+
+  /// Evaluates every enabled rule against a freshly merged snapshot and
+  /// surfaces only state transitions, so a continuous breach notifies once
+  /// per cooldown window instead of on every sample.
+  void _evaluateMonitorAlerts(
+    String sessionId,
+    ServerMonitorSnapshotModel snapshot,
+  ) {
+    if (!preferences.monitorAlertsEnabled) return;
+    final rules = preferences.monitorAlertRules;
+    if (rules.isEmpty) return;
+    final pane = _findPaneBySessionId(sessionId);
+    if (pane == null || pane.isLocal) return;
+    final hostId = pane.hostId ?? '';
+    if (hostId.isEmpty) return;
+
+    final events = _alertEngine.evaluate(
+      hostId: hostId,
+      hostName: pane.title,
+      sessionId: sessionId,
+      snapshot: snapshot,
+      rules: rules,
+    );
+    if (events.isEmpty) return;
+
+    for (final event in events) {
+      _alertHistory.insert(0, event);
+      final metric = MonitorAlertMetric.byId(event.rule.metric);
+      final unit = metric?.unit ?? '';
+      final value = event.value.toStringAsFixed(unit == '%' ? 1 : 2);
+      final where = event.detail.isEmpty ? '' : '（${event.detail}）';
+      showNotice(
+        event.resolved
+            ? '${event.hostName}：${event.rule.displayName} 已恢复正常（当前 $value$unit）'
+            : '${event.hostName}：${event.rule.displayName} 触发告警$where，当前 $value$unit',
+      );
+      onMonitorAlert?.call(event);
+    }
+    if (_alertHistory.length > 100) {
+      _alertHistory.removeRange(100, _alertHistory.length);
+    }
+    notifyListeners();
+  }
+
+  /// Low-frequency polling for hosts that are connected but not focused, so
+  /// background servers still raise alerts. The focused pane keeps using the
+  /// faster drawer/mini-bar timer and is skipped here to avoid double probing.
+  void syncMonitorAlertTimer() {
+    _monitorAlertTimer?.cancel();
+    _monitorAlertTimer = null;
+    if (_disposed || !windowVisible || !monitorAlertsActive) return;
+    final interval = Duration(seconds: preferences.monitorAlertPollSecs);
+    _monitorAlertTimer = Timer.periodic(interval, (_) => _pollMonitorAlerts());
+  }
+
+  Future<void> _pollMonitorAlerts() async {
+    if (_disposed || !windowVisible || !monitorAlertsActive) return;
+    final focusedId = focusedPane?.sessionId;
+    final seen = <String>{};
+    for (final pane in allRunningPanes) {
+      if (pane.isLocal) continue;
+      final hostId = pane.hostId ?? '';
+      if (hostId.isEmpty || !seen.add(hostId)) continue;
+      if (pane.sessionId == focusedId) continue;
+      if (_alertPollingSessions.contains(pane.sessionId)) continue;
+      if (!preferences.monitorAlertRules.any(
+        (r) => r.enabled && r.appliesTo(hostId),
+      )) {
+        continue;
+      }
+      _alertPollingSessions.add(pane.sessionId);
+      try {
+        await refreshServerMonitor(
+          pane.sessionId,
+          sections: _alertSectionsFor(hostId),
+        );
+      } finally {
+        _alertPollingSessions.remove(pane.sessionId);
+      }
+    }
+  }
+
+  /// Requests only the probe sections the host's rules actually need.
+  List<String> _alertSectionsFor(String hostId) {
+    final metrics = preferences.monitorAlertRules
+        .where((r) => r.enabled && r.appliesTo(hostId))
+        .map((r) => r.metric)
+        .toSet();
+    final sections = <String>{'summary'};
+    if (metrics.contains('diskPercent') || metrics.contains('inodePercent')) {
+      sections.add('disks');
+    }
+    if (metrics.contains('failedServices') ||
+        metrics.contains('stoppedContainers')) {
+      sections.add('services');
+    }
+    if (metrics.contains('gpuPercent')) sections.add('gpu');
+    return sections.toList();
+  }
+
+  Future<void> saveMonitorAlertRule(MonitorAlertRule rule) async {
+    final rules = [...preferences.monitorAlertRules];
+    final idx = rules.indexWhere((r) => r.id == rule.id);
+    if (idx >= 0) {
+      rules[idx] = rule;
+    } else {
+      rules.add(rule);
+    }
+    await updatePreferences(preferences.copyWith(monitorAlertRules: rules));
+    _alertEngine.pruneRules(rules);
+    syncMonitorAlertTimer();
+    notifyListeners();
+  }
+
+  Future<void> deleteMonitorAlertRule(String ruleId) async {
+    final rules =
+        preferences.monitorAlertRules.where((r) => r.id != ruleId).toList();
+    await updatePreferences(preferences.copyWith(monitorAlertRules: rules));
+    _alertEngine.pruneRules(rules);
+    syncMonitorAlertTimer();
+    notifyListeners();
   }
 
   Future<void> killRemoteProcess(
@@ -5652,12 +5881,14 @@ class WorkbenchController extends ChangeNotifier {
     TerminalPaneState pane,
     ListeningPortModel port,
   ) async {
+    final normalizedAddr = normalizeSshHost(port.address);
     final destHost =
-        (port.address == '0.0.0.0' ||
-            port.address == '::' ||
-            port.address == '*')
+        (normalizedAddr.isEmpty ||
+            normalizedAddr == '0.0.0.0' ||
+            normalizedAddr == '::' ||
+            normalizedAddr == '*')
         ? '127.0.0.1'
-        : port.address;
+        : normalizedAddr;
     final label = port.process.isNotEmpty
         ? '${port.process}:${port.port}'
         : 'Port ${port.port}';
@@ -6116,7 +6347,7 @@ class WorkbenchController extends ChangeNotifier {
           passwordOverride == null) {
         pendingPassword = PasswordPromptRequest(
           title: '隧道 · ${rule.name}',
-          subtitle: '${host.username}@${host.address}:${host.port}',
+          subtitle: formatUserHostPort(host.username, host.address, host.port),
           hostId: host.id,
           address: host.address,
           port: host.port,
@@ -6244,6 +6475,7 @@ class WorkbenchController extends ChangeNotifier {
     _updateCancelToken = null;
     _noticeTimer?.cancel();
     _monitorTimer?.cancel();
+    _monitorAlertTimer?.cancel();
     _cwdFollowTimer?.cancel();
     _clipboardSaveTimer?.cancel();
     _clipboardSyncTimer?.cancel();
@@ -6268,7 +6500,7 @@ class WorkbenchController extends ChangeNotifier {
     for (final tab in tabs) {
       for (final p in tab.panes) {
         _panesBySession.remove(p.sessionId);
-        p.frameTick.dispose();
+        p.dispose();
       }
     }
     bridge.dispose();

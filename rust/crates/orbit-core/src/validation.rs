@@ -15,9 +15,38 @@ pub enum ValidationError {
 pub fn normalize_ssh_host(address: &str) -> String {
     let trimmed = address.trim();
     if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-        trimmed[1..trimmed.len() - 1].to_string()
+        trimmed[1..trimmed.len() - 1].trim().to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Formats `host` and `port` as `host:port`, bracketing bare IPv6 literals as `[host]:port`.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let normalized = normalize_ssh_host(host);
+    if normalized.contains(':') {
+        format!("[{normalized}]:{port}")
+    } else {
+        format!("{normalized}:{port}")
+    }
+}
+
+/// Canonicalizes bare IPv6 addresses (preserving optional `%zone` suffix) while
+/// lowercasing hostnames so known_hosts and endpoint comparisons treat
+/// `2001:0db8::1` and `2001:db8::1` identically.
+pub fn canonicalize_ssh_host(address: &str) -> String {
+    let normalized = normalize_ssh_host(address);
+    let (ip_part, zone_part) = match normalized.split_once('%') {
+        Some((ip, zone)) => (ip, Some(zone)),
+        None => (normalized.as_str(), None),
+    };
+    if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+        match zone_part {
+            Some(zone) if !zone.is_empty() => format!("{v6}%{zone}"),
+            _ => v6.to_string(),
+        }
+    } else {
+        normalized.to_ascii_lowercase()
     }
 }
 
@@ -35,6 +64,33 @@ pub fn clamp_keepalive_preferences(prefs: &mut AppPreferences) {
     prefs.ssh_keepalive_max_duration_minutes = prefs
         .ssh_keepalive_max_duration_minutes
         .min(MAX_KEEPALIVE_DURATION_MINUTES);
+}
+
+pub const MAX_MONITOR_ALERT_COOLDOWN_SECS: u32 = 86_400;
+pub const MIN_MONITOR_ALERT_POLL_SECS: u32 = 5;
+pub const MAX_MONITOR_ALERT_POLL_SECS: u32 = 3_600;
+pub const MAX_MONITOR_ALERT_RULES: usize = 200;
+
+/// Bounds user-supplied alert settings so a malformed sync payload or an old
+/// database row can never spin the polling timer or grow the rule list unbounded.
+pub fn clamp_monitor_alert_preferences(prefs: &mut AppPreferences) {
+    prefs.monitor_alert_cooldown_secs = prefs
+        .monitor_alert_cooldown_secs
+        .min(MAX_MONITOR_ALERT_COOLDOWN_SECS);
+    prefs.monitor_alert_poll_secs = prefs
+        .monitor_alert_poll_secs
+        .clamp(MIN_MONITOR_ALERT_POLL_SECS, MAX_MONITOR_ALERT_POLL_SECS);
+    if prefs.monitor_alert_rules.len() > MAX_MONITOR_ALERT_RULES {
+        prefs.monitor_alert_rules.truncate(MAX_MONITOR_ALERT_RULES);
+    }
+    for rule in &mut prefs.monitor_alert_rules {
+        if !rule.threshold.is_finite() {
+            rule.threshold = 0.0;
+        }
+        if rule.op != "gte" && rule.op != "lte" {
+            rule.op = "gte".to_string();
+        }
+    }
 }
 
 pub fn resolve_effective_keepalive_secs(
@@ -69,6 +125,7 @@ pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
             "地址只需填写主机名或 IP，用户名请填在下方字段".into(),
         ));
     }
+    validate_bracketed_host_syntax(address, "主机地址")?;
     if input.port == 0 {
         return Err(ValidationError::Invalid("请输入 1–65535 的有效端口".into()));
     }
@@ -116,6 +173,27 @@ pub fn validate_host_input(input: &HostInput) -> Result<(), ValidationError> {
     Ok(())
 }
 
+fn validate_bracketed_host_syntax(trimmed: &str, label: &str) -> Result<(), ValidationError> {
+    let has_open = trimmed.contains('[');
+    let has_close = trimmed.contains(']');
+    if has_open || has_close {
+        if !(trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2) {
+            return Err(ValidationError::Invalid(format!(
+                "{label}中的 IPv6 方括号格式无效（应为 [2001:db8::1] 或不带方括号的 2001:db8::1）"
+            )));
+        }
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        let ip_part = inner.split_once('%').map_or(inner, |(ip, _)| ip);
+        if inner.contains('[')
+            || inner.contains(']')
+            || ip_part.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            return Err(ValidationError::Invalid(format!("{label}中的 IPv6 地址格式无效")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_endpoint_host(raw: &str, label: &str) -> Result<(), ValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 253 {
@@ -131,6 +209,7 @@ fn validate_endpoint_host(raw: &str, label: &str) -> Result<(), ValidationError>
             "{label}不能包含空格、@、路径或控制字符"
         )));
     }
+    validate_bracketed_host_syntax(trimmed, label)?;
     Ok(())
 }
 
@@ -377,4 +456,81 @@ pub fn format_unix_permissions(mode: u32, kind: SftpEntryKind) -> String {
         (false, false) => '-',
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AuthKind, HostInput, TunnelRuleInput, TunnelType};
+
+    fn sample_host(address: &str) -> HostInput {
+        HostInput {
+            id: None,
+            name: "ipv6-box".into(),
+            address: address.into(),
+            port: 22,
+            username: "root".into(),
+            auth: AuthKind::Password,
+            password: None,
+            private_key_id: None,
+            jump_host_id: None,
+            proxy_type: "none".into(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            proxy_password: None,
+            save_proxy_password: false,
+            clear_proxy_password: false,
+            keepalive: 30,
+            group_id: None,
+            group: String::new(),
+            notes: String::new(),
+            favorite: false,
+            save_password: false,
+            clear_password: false,
+        }
+    }
+
+    #[test]
+    fn ipv6_host_normalization_formatting_and_canonicalization() {
+        assert_eq!(normalize_ssh_host(" [2001:db8::1] "), "2001:db8::1");
+        assert_eq!(normalize_ssh_host("fe80::1%eth0"), "fe80::1%eth0");
+        assert_eq!(format_host_port("2001:db8::1", 2222), "[2001:db8::1]:2222");
+        assert_eq!(format_host_port("[::1]", 22), "[::1]:22");
+        assert_eq!(format_host_port("10.0.0.1", 22), "10.0.0.1:22");
+        assert_eq!(canonicalize_ssh_host("2001:0DB8:0000::0001"), "2001:db8::1");
+        assert_eq!(canonicalize_ssh_host("[0:0:0:0:0:0:0:1]"), "::1");
+        assert_eq!(canonicalize_ssh_host("[FE80:0::1%Eth0]"), "fe80::1%Eth0");
+        assert_eq!(canonicalize_ssh_host("Example.COM"), "example.com");
+    }
+
+    #[test]
+    fn validates_ipv6_hosts_and_rejects_malformed_brackets() {
+        assert!(validate_host_input(&sample_host("2001:db8::1")).is_ok());
+        assert!(validate_host_input(&sample_host("[2001:db8::1]")).is_ok());
+        assert!(validate_host_input(&sample_host("fe80::1%eth0")).is_ok());
+        assert!(validate_host_input(&sample_host("[fe80::1%12]")).is_ok());
+
+        assert!(validate_host_input(&sample_host("[2001:db8::1")).is_err());
+        assert!(validate_host_input(&sample_host("2001:db8::1]")).is_err());
+        assert!(validate_host_input(&sample_host("[example.com]")).is_err());
+        assert!(validate_host_input(&sample_host("[]")).is_err());
+
+        let tunnel = TunnelRuleInput {
+            id: None,
+            host_id: "h1".into(),
+            group_id: None,
+            name: "v6-fwd".into(),
+            tunnel_type: TunnelType::Local,
+            listen_host: "[::1]".into(),
+            listen_port: 15432,
+            dest_host: "2001:db8::5".into(),
+            dest_port: 5432,
+            dest_server_id: String::new(),
+            auto_reconnect: false,
+            enabled: false,
+            notes: String::new(),
+        };
+        assert!(validate_tunnel_input(&tunnel, true).is_ok());
+    }
 }

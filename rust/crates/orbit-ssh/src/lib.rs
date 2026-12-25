@@ -19,7 +19,7 @@ use orbit_core::models::{
     SessionStateEvent, MAX_INPUT_BYTES_PER_SEC,
 };
 use orbit_core::validation::{
-    normalize_ssh_host, resolve_effective_keepalive_secs, MAX_KEEPALIVE_COUNT,
+    format_host_port, normalize_ssh_host, resolve_effective_keepalive_secs, MAX_KEEPALIVE_COUNT,
     MAX_KEEPALIVE_DURATION_MINUTES, MAX_KEEPALIVE_SECS,
 };
 use orbit_core::terminal::remote_adapter_command;
@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub use crate::proxy::{
-    connect_via_proxy, generate_ed25519_keypair, inspect_private_key_pem, GeneratedSshKey,
-    InspectedSshKey, ProxyConfig,
+    connect_tcp_dual_stack, connect_via_proxy, generate_ed25519_keypair, inspect_private_key_pem,
+    GeneratedSshKey, InspectedSshKey, ProxyConfig,
 };
 pub use crate::tunnel::{RemoteForwardRouter, RemoteForwardTarget, TunnelManager, TunnelSpec};
 
@@ -1163,7 +1163,10 @@ pub async fn probe_ssh_node(
                 .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?;
             client::connect_stream(cfg, tcp, handler).await
         } else {
-            client::connect(cfg, (address.as_str(), port), handler).await
+            let tcp = connect_tcp_dual_stack(&address, port)
+                .await
+                .map_err(russh::Error::IO)?;
+            client::connect_stream(cfg, tcp, handler).await
         }
     };
     let mut handle = tokio::select! {
@@ -1202,11 +1205,12 @@ pub async fn probe_ssh_node(
                             });
                         }
                         _ => {
+                            let endpoint = format_host_port(&address, port);
                             return Ok(NodeProbeOutcome {
                                 tcp_reachable: false,
                                 node_ok: false,
                                 node_latency_ms: latency_ms,
-                                node_message: format!("无法连接节点 {address}:{port}: {e}"),
+                                node_message: format!("无法连接节点 {endpoint}: {e}"),
                                 host_key_status: "unknown".into(),
                                 trust_challenge: None,
                                 session: None,
@@ -1218,12 +1222,13 @@ pub async fn probe_ssh_node(
                     if params.cancel.is_cancelled() {
                         return Err(SshError::Cancelled);
                     }
+                    let endpoint = format_host_port(&address, port);
                     return Ok(NodeProbeOutcome {
                         tcp_reachable: false,
                         node_ok: false,
                         node_latency_ms: latency_ms,
                         node_message: format!(
-                            "连接节点 {address}:{port} 超时（{} 秒），请检查主机地址、端口或防火墙策略",
+                            "连接节点 {endpoint} 超时（{} 秒），请检查主机地址、端口或防火墙策略",
                             PROBE_HANDSHAKE_BUDGET.as_secs()
                         ),
                         host_key_status: "unknown".into(),
@@ -1488,8 +1493,9 @@ fn connect_ssh_session_with_hops(
             &session_id,
             SessionState::Connecting,
             Some(format!(
-                "正在连接跳板机 {} ({}:{})...",
-                jump_host.name, jump_host.address, jump_host.port
+                "正在连接跳板机 {} ({})...",
+                jump_host.name,
+                format_host_port(&jump_host.address, jump_host.port)
             )),
             None,
             None,
@@ -1521,19 +1527,21 @@ fn connect_ssh_session_with_hops(
         .await
         .map_err(|e| SshError::Connect(format!("跳板机 {} 连接失败: {e}", jump_host.name)))?;
 
+        let target_endpoint = format_host_port(&address, port);
         emit_state(
             &events,
             &session_id,
             SessionState::Connecting,
             Some(format!(
-                "正在经由跳板机 {} 转发至 {address}:{port}...",
+                "正在经由跳板机 {} 转发至 {target_endpoint}...",
                 jump_host.name
             )),
             None,
             None,
         );
+        let originator_ip = if address.contains(':') { "::1" } else { "127.0.0.1" };
         let stream = match jump_sess
-            .open_direct_tcpip(&address, port, "127.0.0.1", 0)
+            .open_direct_tcpip(&address, port, originator_ip, 0)
             .await
         {
             Ok(s) => s,
@@ -1578,15 +1586,15 @@ fn connect_ssh_session_with_hops(
     };
 
     if jump_stream.is_none() {
+        let target_endpoint = format_host_port(&address, port);
         let connect_msg = if let Some(p) = &proxy_cfg {
             format!(
-                "正在通过 {} 代理 {}:{} 连接 {address}:{port}...",
+                "正在通过 {} 代理 {} 连接 {target_endpoint}...",
                 p.kind.to_uppercase(),
-                p.host,
-                p.port
+                format_host_port(&p.host, p.port)
             )
         } else {
-            format!("正在连接 {address}:{port}...")
+            format!("正在连接 {target_endpoint}...")
         };
         emit_state(
             &events,
@@ -1638,7 +1646,10 @@ fn connect_ssh_session_with_hops(
                 .map_err(|e| russh::Error::IO(std::io::Error::other(e.to_string())))?;
             client::connect_stream(cfg_arc, tcp, handler).await
         } else {
-            client::connect(cfg_arc, (address.as_str(), port), handler).await
+            let tcp = connect_tcp_dual_stack(&address, port)
+                .await
+                .map_err(russh::Error::IO)?;
+            client::connect_stream(cfg_arc, tcp, handler).await
         }
     };
     let mut handle = tokio::select! {
@@ -2897,6 +2908,206 @@ mod tests {
         assert_eq!(out2.stdout, "echo:uname -a");
 
         parent.close().await;
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ssh_session_connects_over_ipv6_loopback_with_canonical_known_hosts() {
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::keys::PrivateKey;
+        use russh::server::{self, Auth, Session};
+        use russh::ChannelId;
+
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        // Verify host firewall / TUN driver allows IPv6 loopback connects (e.g. singbox-tun on Windows returns WSAEACCES).
+        match tokio::net::TcpStream::connect(std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port,
+        ))
+        .await
+        {
+            Ok(probe_stream) => {
+                let _ = listener.accept().await;
+                drop(probe_stream);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                eprintln!("Skipping live [::1] SSH E2E check due to host firewall/TUN policy: {e}");
+                return;
+            }
+            Err(e) => panic!("unexpected IPv6 loopback probe error: {e}"),
+        }
+
+        struct Ipv6TestServer;
+
+        impl server::Handler for Ipv6TestServer {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                password: &str,
+            ) -> Result<Auth, Self::Error> {
+                if password == "v6secret" {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn pty_request(
+                &mut self,
+                channel: ChannelId,
+                _term: &str,
+                _col_width: u32,
+                _row_height: u32,
+                _pix_width: u32,
+                _pix_height: u32,
+                _modes: &[(russh::Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                Ok(())
+            }
+
+            async fn shell_request(
+                &mut self,
+                channel: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                let reply = format!("ipv6:{}", String::from_utf8_lossy(data));
+                session.data(channel, reply.into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            }
+        }
+
+        let keypair = Ed25519Keypair::from_seed(&[22u8; 32]);
+        let server_key = PrivateKey::from(keypair);
+        let pub_bytes = server_key.public_key().public_key_bytes();
+        let fingerprint = fingerprint_from_key_bytes(&pub_bytes).unwrap();
+
+        let mut cfg = server::Config::default();
+        cfg.inactivity_timeout = None;
+        cfg.keys.push(server_key);
+        let cfg = Arc::new(cfg);
+
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let cfg = Arc::clone(&cfg);
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(cfg, sock, Ipv6TestServer).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("orbit_ssh_ipv6_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(OrbitDb::open(&dir.join("orbit.sqlite"), Arc::new(TestVault)).unwrap());
+        // Trust canonical `[::1]:port`, then connect using bracketed uncompressed form.
+        db.upsert_db_known_host(
+            &format_host_for_known_hosts("::1", port),
+            "ssh-ed25519",
+            &fingerprint,
+        )
+        .unwrap();
+        let diagnostics = Arc::new(DiagnosticLog::new(&dir));
+        let trust = Arc::new(TrustBroker::new());
+        let events: EventSink = Arc::new(|_| {});
+
+        let session = connect_ssh_session(
+            ConnectParams {
+                session_id: Some("ipv6-ssh".into()),
+                host: Host {
+                    id: "h-v6".into(),
+                    name: "ipv6-box".into(),
+                    address: "[0:0:0:0:0:0:0:1]".into(),
+                    port,
+                    username: "v6user".into(),
+                    auth: AuthKind::Password,
+                    private_key_id: None,
+                    jump_host_id: None,
+                    proxy_type: "none".into(),
+                    proxy_host: String::new(),
+                    proxy_port: 0,
+                    proxy_username: String::new(),
+                    has_proxy_password: false,
+                    keepalive: 0,
+                    group_id: None,
+                    group: String::new(),
+                    notes: String::new(),
+                    favorite: false,
+                    has_password: false,
+                    last_used_at: None,
+                    updated_at: String::new(),
+                },
+                password: Some("v6secret".into()),
+                mode: "shell".into(),
+                terminal_adapter: None,
+                terminal_session: None,
+                startup_command: None,
+                cols: 80,
+                rows: 24,
+                appearance: orbit_vt::themes::TerminalAppearance::from_theme("orbit-vivid"),
+                frame_rate: 60,
+                keepalive: SshKeepalivePolicy {
+                    interval_ms: 0,
+                    max_count: 0,
+                    max_duration_ms: 0,
+                    anti_idle_nul: false,
+                },
+                cancel: None,
+            },
+            db,
+            trust,
+            events,
+            diagnostics,
+        )
+        .await
+        .unwrap();
+
+        let out = session
+            .exec_command("hostname", Duration::from_secs(5), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "ipv6:hostname");
+        assert_eq!(out.exit_code, Some(0));
+
+        session.close().await;
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

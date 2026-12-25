@@ -444,6 +444,52 @@ pub struct AppPreferences {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: String,
+    #[serde(default = "default_true")]
+    pub monitor_alerts_enabled: bool,
+    #[serde(default)]
+    pub monitor_alerts_notify: bool,
+    #[serde(default = "default_monitor_alert_cooldown_secs")]
+    pub monitor_alert_cooldown_secs: u32,
+    #[serde(default = "default_monitor_alert_poll_secs")]
+    pub monitor_alert_poll_secs: u32,
+    #[serde(default)]
+    pub monitor_alert_rules: Vec<MonitorAlertRule>,
+}
+
+/// One user-defined threshold rule evaluated against a server monitor snapshot.
+/// An empty `host_id` means the rule applies to every connected host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MonitorAlertRule {
+    pub id: String,
+    pub host_id: String,
+    pub metric: String,
+    pub op: String,
+    pub threshold: f64,
+    pub enabled: bool,
+    pub label: String,
+}
+
+impl Default for MonitorAlertRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            host_id: String::new(),
+            metric: "cpuPercent".to_string(),
+            op: "gte".to_string(),
+            threshold: 90.0,
+            enabled: true,
+            label: String::new(),
+        }
+    }
+}
+
+fn default_monitor_alert_cooldown_secs() -> u32 {
+    300
+}
+
+fn default_monitor_alert_poll_secs() -> u32 {
+    15
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -525,6 +571,11 @@ impl Default for AppPreferences {
             tray: TrayPreferences::default(),
             auto_check_updates: true,
             skipped_update_version: String::new(),
+            monitor_alerts_enabled: true,
+            monitor_alerts_notify: false,
+            monitor_alert_cooldown_secs: default_monitor_alert_cooldown_secs(),
+            monitor_alert_poll_secs: default_monitor_alert_poll_secs(),
+            monitor_alert_rules: Vec::new(),
         }
     }
 }

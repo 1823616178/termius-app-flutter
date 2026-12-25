@@ -933,7 +933,7 @@ class _TunnelRuleCard extends StatelessWidget {
                   Flexible(
                     child: Text(
                       host != null
-                          ? '${host!.name} (${host!.username}@${host!.address}:${host!.port})'
+                          ? '${host!.name} (${formatUserHostPort(host!.username, host!.address, host!.port)})'
                           : s.t('tunnels.missingHost'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,

@@ -69,7 +69,7 @@ class HostTrustDialog extends StatelessWidget {
                   children: [
                     _InfoLine(
                       label: '目标主机',
-                      value: '${challenge.address}:${challenge.port}',
+                      value: formatHostPort(challenge.address, challenge.port),
                     ),
                     _InfoLine(label: '密钥算法', value: challenge.algorithm),
                     _InfoLine(
@@ -822,12 +822,19 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     final tester = widget.onTestConnectivity;
     if (tester == null) return;
 
-    final addr = _address.text.trim();
-    if (addr.isEmpty) {
+    final rawAddr = _address.text.trim();
+    if (rawAddr.isEmpty) {
       setState(() => _error = '请输入主机地址（IP 或域名）');
       return;
     }
-    final port = int.tryParse(_port.text.trim());
+    final parsedAddr = parseHostPort(
+      rawAddr,
+      defaultPort: int.tryParse(_port.text.trim()) ?? 22,
+    );
+    final addr = parsedAddr.address;
+    final port = parsedAddr.hadExplicitPort && (_port.text.trim().isEmpty || _port.text.trim() == '22')
+        ? parsedAddr.port
+        : int.tryParse(_port.text.trim());
     if (port == null || port < 1 || port > 65535) {
       setState(() => _error = '端口需为 1–65535 之间的整数');
       return;
@@ -863,7 +870,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         'privateKeyId': _selectedKeyId,
       if (_proxyType != 'none') ...{
         'proxyType': _proxyType,
-        'proxyHost': _proxyHost.text.trim(),
+        'proxyHost': normalizeSshHost(_proxyHost.text),
         'proxyPort': int.tryParse(_proxyPort.text.trim()) ?? 0,
         if (_proxyUser.text.trim().isNotEmpty) 'proxyUsername': _proxyUser.text.trim(),
         if (_proxyPass.text.isNotEmpty) 'proxyPassword': _proxyPass.text,
@@ -1018,18 +1025,31 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
 
   String _buildCommandPreview() {
     final user = _username.text.trim().isEmpty ? 'root' : _username.text.trim();
-    final addr = _address.text.trim().isEmpty ? 'host' : _address.text.trim();
-    final port = int.tryParse(_port.text.trim()) ?? 22;
+    final rawAddr = _address.text.trim();
+    final parsed = rawAddr.isEmpty
+        ? (address: 'host', port: int.tryParse(_port.text.trim()) ?? 22, hadExplicitPort: false)
+        : parseHostPort(rawAddr, defaultPort: int.tryParse(_port.text.trim()) ?? 22);
+    final addr = parsed.address.isEmpty ? 'host' : parsed.address;
+    final port = parsed.hadExplicitPort && (_port.text.trim().isEmpty || _port.text.trim() == '22')
+        ? parsed.port
+        : (int.tryParse(_port.text.trim()) ?? 22);
     return port == 22 ? 'ssh $user@$addr' : 'ssh -p $port $user@$addr';
   }
 
   Future<void> _submit() async {
-    final addr = _address.text.trim();
-    if (addr.isEmpty) {
+    final rawAddr = _address.text.trim();
+    if (rawAddr.isEmpty) {
       setState(() => _error = '请输入主机地址（IP 或域名）');
       return;
     }
-    final port = int.tryParse(_port.text.trim());
+    final parsedAddr = parseHostPort(
+      rawAddr,
+      defaultPort: int.tryParse(_port.text.trim()) ?? 22,
+    );
+    final addr = parsedAddr.address;
+    final port = parsedAddr.hadExplicitPort && (_port.text.trim().isEmpty || _port.text.trim() == '22')
+        ? parsedAddr.port
+        : int.tryParse(_port.text.trim());
     if (port == null || port < 1 || port > 65535) {
       setState(() => _error = '端口需为 1–65535 之间的整数');
       return;
@@ -1078,7 +1098,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         if (_jumpHostId != null && _jumpHostId!.isNotEmpty)
           'jumpHostId': _jumpHostId,
         'proxyType': _proxyType,
-        'proxyHost': _proxyType == 'none' ? '' : _proxyHost.text.trim(),
+        'proxyHost': _proxyType == 'none' ? '' : normalizeSshHost(_proxyHost.text),
         'proxyPort': _proxyType == 'none'
             ? 0
             : (int.tryParse(_proxyPort.text.trim()) ?? 0),
@@ -1400,7 +1420,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                                 _address,
                                                 required: true,
                                                 mono: true,
-                                                hint: '10.0.1.12',
+                                                hint: '10.0.1.12 / 2001:db8::1',
                                                 prefixIcon: LucideIcons.globe,
                                                 autofocus: !isEdit,
                                               ),
@@ -1439,7 +1459,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                                 _address,
                                                 required: true,
                                                 mono: true,
-                                                hint: '10.0.1.12 或 server.example.com',
+                                                hint: '10.0.1.12 / 2001:db8::1 / server.example.com',
                                                 prefixIcon: LucideIcons.globe,
                                                 autofocus: !isEdit,
                                               ),
@@ -1794,7 +1814,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                                               DropdownMenuItem<String?>(
                                                 value: h.id,
                                                 child: Text(
-                                                  '${h.name} (${h.username}@${h.address}:${h.port})',
+                                                  '${h.name} (${formatUserHostPort(h.username, h.address, h.port)})',
                                                   overflow: TextOverflow.ellipsis,
                                                 ),
                                               ),

@@ -301,7 +301,7 @@ class _SshConfigImportDialogState extends State<SshConfigImportDialog> {
                                                   ],
                                                 ),
                                                 Text(
-                                                  '${item.username}@${item.address}:${item.port}'
+                                                  '${formatUserHostPort(item.username, item.address, item.port)}'
                                                   '${item.identityFile != null ? ' · Key${item.identityFileExists ? '✓' : '?'}' : ''}',
                                                   maxLines: 1,
                                                   overflow: TextOverflow.ellipsis,

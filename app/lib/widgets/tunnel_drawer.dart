@@ -28,7 +28,7 @@ class TunnelDrawer extends StatelessWidget {
       hosts: controller.hosts,
       initialHostId: isSavedHost ? pane.hostId : null,
       sessionTitle: pane.title,
-      sessionEndpoint: '${pane.username}@${pane.address}:${pane.port}',
+      sessionEndpoint: formatUserHostPort(pane.username, pane.address, pane.port),
       sessionOnly: !isSavedHost,
       defaultStartImmediately: true,
     );
@@ -156,7 +156,7 @@ class TunnelDrawer extends StatelessWidget {
                       ),
                       if (pane != null && !pane.isLocal)
                         Text(
-                          '${pane.title} · ${pane.username}@${pane.address}:${pane.port}',
+                          '${pane.title} · ${formatUserHostPort(pane.username, pane.address, pane.port)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(

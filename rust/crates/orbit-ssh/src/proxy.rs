@@ -1,17 +1,173 @@
 //! Async SOCKS5 (RFC 1928 / RFC 1929) and HTTP CONNECT proxy tunnel clients,
 //! plus OpenSSH private key inspection & Ed25519 generation helpers.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use orbit_core::known_hosts::fingerprint_from_key_bytes;
+use orbit_core::validation::{format_host_port, normalize_ssh_host};
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{decode_secret_key, PrivateKey, PublicKeyBase64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{lookup_host, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::SshError;
+
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+
+/// Interleaves IPv6 and IPv4 socket addresses per RFC 8305 (Happy Eyeballs v2),
+/// preserving the OS-preferred first family while alternating families so a
+/// blackholed IPv6 or IPv4 route never stalls dual-stack connections.
+pub fn interleave_socket_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    for addr in addrs {
+        if addr.is_ipv6() {
+            if !v6.contains(&addr) {
+                v6.push(addr);
+            }
+        } else if !v4.contains(&addr) {
+            v4.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let mut i6 = v6.into_iter();
+    let mut i4 = v4.into_iter();
+    loop {
+        let progressed = if first_is_v6 {
+            let a = i6.next().inspect(|addr| out.push(*addr)).is_some();
+            let b = i4.next().inspect(|addr| out.push(*addr)).is_some();
+            a || b
+        } else {
+            let a = i4.next().inspect(|addr| out.push(*addr)).is_some();
+            let b = i6.next().inspect(|addr| out.push(*addr)).is_some();
+            a || b
+        };
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+/// Resolves and connects a TCP stream supporting bare IPv6 (`2001:db8::1`),
+/// bracketed IPv6 (`[2001:db8::1]`), link-local IPv6 with zone ID (`fe80::1%eth0`),
+/// IPv4, and dual-stack hostnames using RFC 8305 Happy Eyeballs concurrency.
+pub async fn connect_tcp_dual_stack(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let normalized = normalize_ssh_host(host);
+    if normalized.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "主机地址不能为空",
+        ));
+    }
+
+    // Fast path for bare IPv4 / IPv6 literals (no DNS lookup needed).
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        let stream = TcpStream::connect(SocketAddr::new(ip, port)).await?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let resolved: Vec<SocketAddr> = lookup_host((normalized.as_str(), port))
+        .await?
+        .collect();
+    if resolved.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("无法解析主机地址: {}", format_host_port(&normalized, port)),
+        ));
+    }
+
+    connect_socket_addrs(resolved).await
+}
+
+/// Connects to the first reachable socket address using RFC 8305 Happy Eyeballs
+/// interleaving and concurrent stagger across address families.
+pub async fn connect_socket_addrs(resolved: Vec<SocketAddr>) -> std::io::Result<TcpStream> {
+    let candidates = interleave_socket_addrs(resolved);
+    if candidates.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "没有可用的目标地址",
+        ));
+    }
+    if candidates.len() == 1 {
+        let stream = TcpStream::connect(candidates[0]).await?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let mut join_set: JoinSet<std::io::Result<TcpStream>> = JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err: Option<std::io::Error> = None;
+
+    let spawn_next = |set: &mut JoinSet<std::io::Result<TcpStream>>, idx: &mut usize| {
+        if *idx < candidates.len() {
+            let addr = candidates[*idx];
+            *idx += 1;
+            set.spawn(async move { TcpStream::connect(addr).await });
+            true
+        } else {
+            false
+        }
+    };
+
+    spawn_next(&mut join_set, &mut next_idx);
+
+    while !join_set.is_empty() {
+        if next_idx < candidates.len() {
+            tokio::select! {
+                biased;
+                res = join_set.join_next() => {
+                    match res {
+                        Some(Ok(Ok(stream))) => {
+                            join_set.abort_all();
+                            let _ = stream.set_nodelay(true);
+                            return Ok(stream);
+                        }
+                        Some(Ok(Err(err))) => {
+                            last_err = Some(err);
+                            // Fast failure (e.g. ECONNREFUSED / ENETUNREACH / WSAEACCES): immediately start next candidate.
+                            spawn_next(&mut join_set, &mut next_idx);
+                        }
+                        Some(Err(join_err)) => {
+                            last_err = Some(std::io::Error::other(join_err.to_string()));
+                            spawn_next(&mut join_set, &mut next_idx);
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER) => {
+                    spawn_next(&mut join_set, &mut next_idx);
+                }
+            }
+        } else {
+            match join_set.join_next().await {
+                Some(Ok(Ok(stream))) => {
+                    join_set.abort_all();
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Some(Ok(Err(err))) => {
+                    last_err = Some(err);
+                }
+                Some(Err(join_err)) => {
+                    last_err = Some(std::io::Error::other(join_err.to_string()));
+                }
+                None => break,
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "无法连接到任何解析出的目标地址")
+    }))
+}
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -29,12 +185,14 @@ pub async fn connect_via_proxy(
     target_port: u16,
 ) -> Result<TcpStream, SshError> {
     let kind = proxy.kind.trim().to_ascii_lowercase();
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+    let proxy_host = normalize_ssh_host(&proxy.host);
+    let target_host = normalize_ssh_host(target_host);
+    let mut stream = connect_tcp_dual_stack(&proxy_host, proxy.port)
         .await
         .map_err(|e| {
             SshError::Connect(format!(
-                "无法连接到代理服务器 {}:{} ({e})",
-                proxy.host, proxy.port
+                "无法连接到代理服务器 {} ({e})",
+                format_host_port(&proxy_host, proxy.port)
             ))
         })?;
     let _ = stream.set_nodelay(true);
@@ -43,7 +201,7 @@ pub async fn connect_via_proxy(
         "socks5" => {
             socks5_handshake(
                 &mut stream,
-                target_host,
+                &target_host,
                 target_port,
                 proxy.username.as_deref(),
                 proxy.password.as_deref(),
@@ -54,7 +212,7 @@ pub async fn connect_via_proxy(
         "http" => {
             http_connect_handshake(
                 &mut stream,
-                target_host,
+                &target_host,
                 target_port,
                 proxy.username.as_deref(),
                 proxy.password.as_deref(),
@@ -217,11 +375,7 @@ async fn http_connect_handshake(
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<(), SshError> {
-    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
-        format!("[{target_host}]:{target_port}")
-    } else {
-        format!("{target_host}:{target_port}")
-    };
+    let authority = format_host_port(target_host, target_port);
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(u) = username.filter(|s| !s.is_empty()) {
         let creds = format!("{u}:{}", password.unwrap_or(""));
@@ -434,5 +588,149 @@ mod tests {
         s2.read_exact(&mut out2).await.unwrap();
         assert_eq!(&out2, b"WORLD");
         s5_srv.await.unwrap();
+    }
+
+    #[test]
+    fn interleave_socket_addrs_alternates_address_families_rfc8305() {
+        let v6_a: SocketAddr = "[2001:db8::1]:22".parse().unwrap();
+        let v6_b: SocketAddr = "[2001:db8::2]:22".parse().unwrap();
+        let v4_a: SocketAddr = "192.0.2.1:22".parse().unwrap();
+        let v4_b: SocketAddr = "192.0.2.2:22".parse().unwrap();
+
+        assert_eq!(
+            interleave_socket_addrs(vec![v6_a, v6_b, v4_a, v4_b]),
+            vec![v6_a, v4_a, v6_b, v4_b]
+        );
+        assert_eq!(
+            interleave_socket_addrs(vec![v4_a, v4_b, v6_a]),
+            vec![v4_a, v6_a, v4_b]
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_falls_back_from_failing_ipv6_to_reachable_ipv4() {
+        let v4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = v4_listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = v4_listener.accept().await.unwrap();
+            sock.write_all(b"HEV2").await.unwrap();
+        });
+
+        // Closed/unreachable IPv6 loopback port listed first, reachable IPv4 second.
+        let closed_v6: SocketAddr = "[::1]:1".parse().unwrap();
+        let mut s = connect_socket_addrs(vec![closed_v6, v4_addr]).await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"HEV2");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_stack_tcp_and_proxies_support_ipv6_hosts_and_targets() {
+        // 1. HTTP CONNECT proxy to IPv6 target brackets authority properly (always runs).
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_srv = tokio::spawn(async move {
+            let (mut sock, _) = http_listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("CONNECT [2001:db8::5]:2222 HTTP/1.1"));
+            assert!(req.contains("Host: [2001:db8::5]:2222\r\n"));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            sock.write_all(b"H6").await.unwrap();
+        });
+        let mut hs = connect_via_proxy(
+            &ProxyConfig {
+                kind: "http".into(),
+                host: "127.0.0.1".into(),
+                port: http_port,
+                username: None,
+                password: None,
+            },
+            "[2001:db8::5]",
+            2222,
+        )
+        .await
+        .unwrap();
+        let mut hb = [0u8; 2];
+        hs.read_exact(&mut hb).await.unwrap();
+        assert_eq!(&hb, b"H6");
+        http_srv.await.unwrap();
+
+        // 2. SOCKS5 proxy to IPv6 target uses ATYP=0x04 (16-byte IPv6, always runs).
+        let s5_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s5_port = s5_listener.local_addr().unwrap().port();
+        let s5_srv = tokio::spawn(async move {
+            let (mut sock, _) = s5_listener.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            sock.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00]);
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 22]; // 4 header + 16 IPv6 + 2 port
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x04]);
+            let target_ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+            assert_eq!(&req[4..20], &target_ip.octets());
+            assert_eq!(&req[20..22], &22u16.to_be_bytes());
+            let mut reply = vec![0x05, 0x00, 0x00, 0x04];
+            reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            reply.extend_from_slice(&22u16.to_be_bytes());
+            sock.write_all(&reply).await.unwrap();
+            sock.write_all(b"S6").await.unwrap();
+        });
+        let mut s5 = connect_via_proxy(
+            &ProxyConfig {
+                kind: "socks5".into(),
+                host: "127.0.0.1".into(),
+                port: s5_port,
+                username: None,
+                password: None,
+            },
+            "[2001:db8::9]",
+            22,
+        )
+        .await
+        .unwrap();
+        let mut sb = [0u8; 2];
+        s5.read_exact(&mut sb).await.unwrap();
+        assert_eq!(&sb, b"S6");
+        s5_srv.await.unwrap();
+
+        // 3. Real IPv6 loopback connect (bare `::1` and bracketed `[::1]`) when host permits IPv6 loopback.
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let probe = connect_tcp_dual_stack("::1", port).await;
+        match probe {
+            Ok(mut first) => {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                peer.write_all(b"V6OK").await.unwrap();
+                let mut buf = [0u8; 4];
+                first.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"V6OK");
+
+                let echo = tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    sock.write_all(b"BRKT").await.unwrap();
+                });
+                let mut second = connect_tcp_dual_stack("[::1]", port).await.unwrap();
+                second.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"BRKT");
+                echo.await.unwrap();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                eprintln!("Skipping live [::1] loopback check due to host firewall/TUN policy: {e}");
+            }
+            Err(e) => panic!("unexpected IPv6 loopback error: {e}"),
+        }
     }
 }

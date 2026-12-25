@@ -512,7 +512,7 @@ class _HostRow extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      '${host.username}@${host.address}:${host.port}',
+                      formatUserHostPort(host.username, host.address, host.port),
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: c.textMuted, fontSize: 11),
                     ),

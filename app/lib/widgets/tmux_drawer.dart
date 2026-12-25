@@ -65,7 +65,7 @@ class _TmuxDrawerState extends State<TmuxDrawer> {
               title: widget.controller.strings.t('tmux.newSession'),
               subtitle: pane.isLocal
                   ? pane.title
-                  : '${pane.username}@${pane.address}:${pane.port}',
+                  : formatUserHostPort(pane.username, pane.address, pane.port),
               maxWidth: 420,
               onClose: () => Navigator.of(ctx).pop(false),
               body: Column(

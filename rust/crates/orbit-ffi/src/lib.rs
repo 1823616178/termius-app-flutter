@@ -23,7 +23,8 @@ use orbit_core::ssh_config::{
     default_openssh_config_path, load_openssh_config_file, SshConfigCandidate,
 };
 use orbit_core::validation::{
-    clamp_keepalive_preferences, normalize_ssh_host, validate_tunnel_input, MAX_KEEPALIVE_SECS,
+    clamp_keepalive_preferences, clamp_monitor_alert_preferences, normalize_ssh_host,
+    validate_tunnel_input, MAX_KEEPALIVE_SECS,
 };
 #[cfg(not(windows))]
 use orbit_core::vault::KeyedAesGcmVault;
@@ -46,8 +47,8 @@ use orbit_sync::{
     SyncVaultUnlockInput,
 };
 use orbit_vt::{
-    themes::TerminalAppearance, HeadlessTerminal, RecordingFormat, SearchQuery,
-    SnapshotEncodeResult,
+    parse_cast, themes::TerminalAppearance, CastRecording, HeadlessTerminal, RecordingFormat,
+    SearchQuery, SnapshotEncodeResult,
 };
 use orbit_core::monitor::{
     build_docker_action_command, build_docker_logs_exec_command, build_docker_shell_exec_command,
@@ -382,6 +383,33 @@ struct CoreRuntime {
     state: Arc<CoreState>,
 }
 
+/// One open `.cast` recording replayed through a private headless terminal.
+/// `applied` counts events already fed to the VT, so seeking backwards is the
+/// only case that needs a full re-run from a blank terminal.
+struct ReplaySession {
+    vt: Arc<HeadlessTerminal>,
+    recording: Arc<CastRecording>,
+    appearance: TerminalAppearance,
+    position: f64,
+    applied: usize,
+}
+
+impl ReplaySession {
+    fn blank_terminal(&self) -> Arc<HeadlessTerminal> {
+        Arc::new(HeadlessTerminal::new(
+            self.recording.cols,
+            self.recording.rows,
+            self.appearance,
+            None,
+        ))
+    }
+}
+
+/// Bounds concurrent replays so an unattended UI cannot pin arbitrary memory.
+const MAX_OPEN_REPLAYS: usize = 8;
+/// Refuse absurdly large recordings instead of stalling the UI thread.
+const MAX_CAST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 struct CoreState {
     db: Arc<OrbitDb>,
     diagnostics: Arc<DiagnosticLog>,
@@ -393,6 +421,7 @@ struct CoreState {
     local_shells: Mutex<Option<Vec<LocalShellProfile>>>,
     probe_cancels: Mutex<HashMap<String, CancellationToken>>,
     monitor_deltas: Mutex<HashMap<String, MonitorDeltaState>>,
+    replays: Mutex<HashMap<String, ReplaySession>>,
     preferences_lock: Mutex<()>,
     sftp_sessions: Arc<SftpLeaseRegistry>,
     tunnels: Arc<TunnelManager>,
@@ -582,6 +611,7 @@ pub unsafe extern "C" fn orbit_init(
         local_shells: Mutex::new(None),
         probe_cancels: Mutex::new(HashMap::new()),
         monitor_deltas: Mutex::new(HashMap::new()),
+        replays: Mutex::new(HashMap::new()),
         preferences_lock: Mutex::new(()),
         sftp_sessions: Arc::new(SftpLeaseRegistry::new()),
         tunnels,
@@ -758,9 +788,26 @@ unsafe fn viewport_snapshot(
         } else {
             core.sessions.slots.lock()
         };
-        let Some(SessionSlot::Connected(session)) = slots.get(sid) else { return -1 };
-        let Some(vt) = session.vt().cloned() else { return -1 };
-        vt
+        match slots.get(sid) {
+            Some(SessionSlot::Connected(session)) => match session.vt().cloned() {
+                Some(vt) => vt,
+                None => return -1,
+            },
+            // Replays live outside the session registry but share this ABI, so the
+            // Dart painter and its ping-pong buffers work unchanged for both.
+            _ => {
+                let replays = if nonblocking {
+                    let Some(guard) = core.replays.try_lock() else { return -2 };
+                    guard
+                } else {
+                    core.replays.lock()
+                };
+                match replay_vt(&replays, sid) {
+                    Some(vt) => vt,
+                    None => return -1,
+                }
+            }
+        }
     };
     let out = std::slice::from_raw_parts_mut(out_buf, out_cap as usize);
     let encoded = if let Some(base) = previous {
@@ -803,6 +850,7 @@ pub extern "C" fn orbit_shutdown() {
         for (_, token) in state.probe_cancels.lock().drain() {
             token.cancel();
         }
+        state.replays.lock().clear();
         let sessions = state.sessions.drain_all();
         let sftps = state.sftp_sessions.drain_all();
         let tunnels = Arc::clone(&state.tunnels);
@@ -1158,6 +1206,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
         "savePreferences" => {
             let mut prefs: AppPreferences = serde_json::from_value(payload)?;
             clamp_keepalive_preferences(&mut prefs);
+            clamp_monitor_alert_preferences(&mut prefs);
             let _guard = core.preferences_lock.lock();
             core.db.save_preferences(&prefs)?;
             core.tunnels.apply_keepalive_preferences(&prefs);
@@ -1340,10 +1389,11 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 };
                 (h, pwd)
             } else {
-                let address = req
-                    .address
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| anyhow!("缺少主机地址"))?;
+                let address = normalize_ssh_host(
+                    &req.address
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| anyhow!("缺少主机地址"))?,
+                );
                 let username = req
                     .username
                     .filter(|s| !s.trim().is_empty())
@@ -1665,7 +1715,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             }
 
             let req: Req = serde_json::from_value(payload)?;
-            let address = req.address.trim().to_string();
+            let address = normalize_ssh_host(&req.address);
             if address.is_empty() {
                 return Err(anyhow!("请输入主机地址（IP 或域名）"));
             }
@@ -1707,7 +1757,7 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                     .unwrap_or("none")
                     .trim()
                     .to_ascii_lowercase();
-                let ph = req.proxy_host.as_deref().unwrap_or("").trim().to_string();
+                let ph = normalize_ssh_host(req.proxy_host.as_deref().unwrap_or(""));
                 let pp = req.proxy_port.unwrap_or(0);
                 if (pt == "socks5" || pt == "http") && !ph.is_empty() && pp > 0 {
                     let pw = match req.proxy_password.filter(|p| !p.is_empty()) {
@@ -2971,6 +3021,93 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
                 "keyWarnings": key_warnings,
             }))
         }
+        "openCastReplay" => {
+            let path = PathBuf::from(req_str(&payload, "path")?);
+            let prefs = core.db.load_preferences()?;
+            let appearance = payload
+                .get("themeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(TerminalAppearance::from_theme)
+                .unwrap_or_else(|| terminal_appearance(&prefs));
+            // Reading and parsing a multi-megabyte cast must not stall the runtime.
+            let recording = tokio::task::spawn_blocking(move || -> Result<CastRecording> {
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| anyhow!("无法读取录制文件: {e}"))?;
+                if !meta.is_file() {
+                    return Err(anyhow!("所选路径不是录制文件"));
+                }
+                if meta.len() > MAX_CAST_FILE_BYTES {
+                    return Err(anyhow!("录制文件超过 64 MiB，无法在应用内回放"));
+                }
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow!("录制文件读取失败: {e}"))?;
+                parse_cast(&text).map_err(|e| anyhow!(e))
+            })
+            .await??;
+
+            let mut replays = core.replays.lock();
+            if replays.len() >= MAX_OPEN_REPLAYS {
+                return Err(anyhow!("同时打开的回放不能超过 {MAX_OPEN_REPLAYS} 个，请先关闭其他回放"));
+            }
+            let recording = Arc::new(recording);
+            let replay_id = format!("replay-{}", Uuid::new_v4());
+            let mut replay = ReplaySession {
+                vt: Arc::new(HeadlessTerminal::new(
+                    recording.cols,
+                    recording.rows,
+                    appearance,
+                    None,
+                )),
+                recording: Arc::clone(&recording),
+                appearance,
+                position: 0.0,
+                applied: 0,
+            };
+            let generation = apply_replay_position(&mut replay, 0.0);
+            let response = json!({
+                "ok": true,
+                "replayId": replay_id,
+                "cols": recording.cols,
+                "rows": recording.rows,
+                "title": recording.title,
+                "timestamp": recording.timestamp,
+                "duration": recording.duration,
+                "eventCount": recording.events.len(),
+                "totalBytes": recording.total_bytes(),
+                "skippedLines": recording.skipped_lines,
+                "positionSec": replay.position,
+                "generation": generation,
+                "nextEventAt": replay.recording.next_event_at(replay.position),
+            });
+            replays.insert(replay_id, replay);
+            Ok(response)
+        }
+        "seekCastReplay" => {
+            let id = req_str(&payload, "replayId")?;
+            let position = payload
+                .get("positionSec")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let mut replays = core.replays.lock();
+            let replay = replays
+                .get_mut(&id)
+                .ok_or_else(|| anyhow!("回放会话不存在或已关闭"))?;
+            let generation = apply_replay_position(replay, position);
+            Ok(json!({
+                "ok": true,
+                "positionSec": replay.position,
+                "appliedEvents": replay.applied,
+                "generation": generation,
+                "nextEventAt": replay.recording.next_event_at(replay.position),
+            }))
+        }
+        "closeCastReplay" => {
+            let id = req_str(&payload, "replayId")?;
+            let closed = core.replays.lock().remove(&id).is_some();
+            Ok(json!({ "ok": true, "closed": closed }))
+        }
         other => Err(anyhow!("未知接口方法: {other}")),
     }
 }
@@ -3144,6 +3281,52 @@ fn get_session(core: &CoreState, id: &str) -> Result<LiveTerminalSession> {
     core.sessions
         .get_connected(id)
         .ok_or_else(|| anyhow!("终端会话不存在或已关闭"))
+}
+
+fn replay_vt(replays: &HashMap<String, ReplaySession>, id: &str) -> Option<Arc<HeadlessTerminal>> {
+    replays.get(id).map(|replay| Arc::clone(&replay.vt))
+}
+
+fn get_replay_vt(core: &CoreState, id: &str) -> Result<Arc<HeadlessTerminal>> {
+    core.replays
+        .lock()
+        .get(id)
+        .map(|replay| Arc::clone(&replay.vt))
+        .ok_or_else(|| anyhow!("回放会话不存在或已关闭"))
+}
+
+/// Moves a replay to `target` seconds. Forward motion only feeds the events in
+/// between; moving backwards rebuilds a blank terminal, because `.cast` holds an
+/// incremental byte stream where every frame depends on all earlier output.
+fn apply_replay_position(replay: &mut ReplaySession, target: f64) -> u64 {
+    let target = if target.is_finite() {
+        target.clamp(0.0, replay.recording.duration)
+    } else {
+        0.0
+    };
+    let wanted = replay.recording.event_index_at(target);
+    let mut vt = Arc::clone(&replay.vt);
+    let mut from = replay.applied;
+    if wanted < from {
+        vt = replay.blank_terminal();
+        from = 0;
+    }
+    let mut fed = 0usize;
+    for event in &replay.recording.events[from..wanted] {
+        vt.advance_stream(&event.bytes);
+        fed += event.bytes.len();
+    }
+    // Feeding nothing still has to hand back a fresh frame, otherwise the first
+    // paint of an already-positioned replay would report "unchanged" forever.
+    let generation = if fed == 0 && Arc::ptr_eq(&vt, &replay.vt) {
+        vt.scroll_to_bottom()
+    } else {
+        vt.generation()
+    };
+    replay.vt = vt;
+    replay.applied = wanted;
+    replay.position = target;
+    generation
 }
 
 fn get_sftp(core: &CoreState, id: &str) -> Result<Arc<LiveSftpSession>> {

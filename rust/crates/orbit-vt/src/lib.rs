@@ -1,4 +1,5 @@
 pub mod recorder;
+pub mod replay;
 mod search;
 pub mod stream;
 pub mod themes;
@@ -8,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use recorder::{RecordingFormat, RecordingStatus, SessionRecorder};
+pub use replay::{parse_cast, CastEvent, CastRecording};
 pub type CwdChangeCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};

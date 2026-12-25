@@ -161,7 +161,9 @@ pub fn parse_openssh_config_str(
             if !seen_aliases.insert(pat.clone()) {
                 continue;
             }
-            let address = b.hostname.clone().unwrap_or_else(|| pat.clone());
+            let address = crate::validation::normalize_ssh_host(
+                b.hostname.as_deref().unwrap_or(pat.as_str()),
+            );
             let port = b.port.or(default_port).unwrap_or(22);
             let username = b
                 .user
@@ -280,5 +282,24 @@ Host *.internal
         assert_eq!(res[1].username, "postgres");
         assert_eq!(res[1].proxy_jump.as_deref(), Some("bastion"));
         assert!(!res[1].already_exists);
+    }
+
+    #[test]
+    fn parses_openssh_config_ipv6_hostnames() {
+        let cfg = r#"
+Host v6-bracketed
+    HostName [2001:db8::10]
+    Port 2200
+    User admin
+
+Host v6-bare
+    HostName 2001:db8::20
+"#;
+        let res = parse_openssh_config_str(cfg, &HashSet::new());
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].address, "2001:db8::10");
+        assert_eq!(res[0].port, 2200);
+        assert_eq!(res[1].address, "2001:db8::20");
+        assert_eq!(res[1].port, 22);
     }
 }

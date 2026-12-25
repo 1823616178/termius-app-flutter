@@ -9,6 +9,7 @@ use orbit_core::diagnostics::DiagnosticLog;
 use orbit_core::models::{
     CoreEvent, Host, TunnelRule, TunnelRuntimeState, TunnelStatusEvent, TunnelType,
 };
+use orbit_core::validation::{format_host_port, normalize_ssh_host};
 use parking_lot::Mutex;
 use russh::client::{self, ChannelOpenHandle};
 use russh::{Channel, ChannelOpenFailure, ChannelStream};
@@ -20,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    connect_ssh_session, ConnectParams, EventSink, LiveSshSession, SshError, SshKeepalivePolicy,
-    TrustBroker,
+    connect_ssh_session, connect_tcp_dual_stack, ConnectParams, EventSink, LiveSshSession,
+    SshError, SshKeepalivePolicy, TrustBroker,
 };
 
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
@@ -169,7 +170,8 @@ impl RemoteForwardRouter {
             return;
         }
         while tasks.try_join_next().is_some() {}
-        let dest = (target.dest_host.clone(), target.dest_port);
+        let dest_host = normalize_ssh_host(&target.dest_host);
+        let dest_port = target.dest_port;
         let cancel = target.cancel.clone();
         let stats = target.stats.clone();
         tasks.spawn(async move {
@@ -177,7 +179,10 @@ impl RemoteForwardRouter {
             let connect_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                res = tokio::time::timeout(REMOTE_DEST_CONNECT_TIMEOUT, TcpStream::connect(dest)) => res,
+                res = tokio::time::timeout(
+                    REMOTE_DEST_CONNECT_TIMEOUT,
+                    connect_tcp_dual_stack(&dest_host, dest_port),
+                ) => res,
             };
             let Ok(Ok(tcp)) = connect_res else {
                 let _ = channel.close().await;
@@ -1168,13 +1173,15 @@ async fn bind_tunnel_on_session(
     diagnostics: &DiagnosticLog,
 ) -> Result<BoundTunnel, SshError> {
     let spec = &entry.spec;
+    let listen_host = normalize_ssh_host(&spec.listen_host);
+    let dest_host = normalize_ssh_host(&spec.dest_host);
     let (bound, port) = if spec.tunnel_type == TunnelType::Remote {
         let target = Arc::new(RemoteForwardTarget {
             tunnel_id: spec.id.clone(),
-            bind_address: spec.listen_host.clone(),
+            bind_address: listen_host.clone(),
             requested_port: spec.listen_port,
             bound_port: AtomicU16::new(spec.listen_port),
-            dest_host: spec.dest_host.clone(),
+            dest_host,
             dest_port: spec.dest_port,
             cancel: entry.cancel.child_token(),
             stats: entry.stats.clone(),
@@ -1183,7 +1190,7 @@ async fn bind_tunnel_on_session(
         // A remote request may already be on the wire. Wait for its reply so
         // cancellation can unbind the actual port, including a server-assigned one.
         let effective_port = session
-            .request_remote_forward(&spec.listen_host, spec.listen_port, target.clone())
+            .request_remote_forward(&listen_host, spec.listen_port, target.clone())
             .await?;
         (
             BoundTunnel::Remote {
@@ -1196,12 +1203,12 @@ async fn bind_tunnel_on_session(
         let listener = tokio::select! {
             biased;
             _ = entry.cancel.cancelled() => return Err(SshError::Cancelled),
-            result = TcpListener::bind((spec.listen_host.as_str(), spec.listen_port)) => result,
+            result = TcpListener::bind((listen_host.as_str(), spec.listen_port)) => result,
         }
         .map_err(|e| {
             SshError::Channel(format!(
-                "本地端口 {}:{} 监听失败: {e}",
-                spec.listen_host, spec.listen_port
+                "本地端口 {} 监听失败: {e}",
+                format_host_port(&listen_host, spec.listen_port)
             ))
         })?;
         let port = listener
@@ -1214,11 +1221,10 @@ async fn bind_tunnel_on_session(
     diagnostics.write(
         "tunnel",
         &format!(
-            "[{}] bound {} {}:{}",
+            "[{}] bound {} {}",
             spec.id,
             spec.tunnel_type.as_str(),
-            spec.listen_host,
-            port
+            format_host_port(&listen_host, port)
         ),
     );
     Ok(bound)
@@ -1310,7 +1316,7 @@ async fn forward_client(
             _ => return,
         }
     } else {
-        (spec.dest_host.clone(), spec.dest_port)
+        (normalize_ssh_host(&spec.dest_host), spec.dest_port)
     };
     let stream = match session
         .open_direct_tcpip(&host, port, &peer.ip().to_string(), peer.port())

@@ -197,13 +197,11 @@ class _TunnelEditorDialogState extends State<TunnelEditorDialog> {
       return rule.openSshCommand(host: host);
     }
     final endpoint = widget.sessionEndpoint ?? 'user@host';
-    final parts = endpoint.split('@');
-    final u = parts.length == 2 ? parts.first : 'user';
-    final hostPort = parts.length == 2 ? parts.last : endpoint;
-    final colonIdx = hostPort.lastIndexOf(':');
-    final addr = colonIdx > 0 ? hostPort.substring(0, colonIdx) : hostPort;
-    final port = colonIdx > 0 ? (int.tryParse(hostPort.substring(colonIdx + 1)) ?? 22) : 22;
-    return rule.openSshCommand(username: u, address: addr, port: port);
+    final atIdx = endpoint.lastIndexOf('@');
+    final u = atIdx > 0 ? endpoint.substring(0, atIdx) : 'user';
+    final hostPort = atIdx > 0 ? endpoint.substring(atIdx + 1) : endpoint;
+    final parsed = parseHostPort(hostPort);
+    return rule.openSshCommand(username: u, address: parsed.address, port: parsed.port);
   }
 
   void _submit({required bool startImmediately}) {
@@ -465,7 +463,7 @@ class _TunnelEditorDialogState extends State<TunnelEditorDialog> {
                         DropdownMenuItem<String>(
                           value: h.id,
                           child: Text(
-                            '${h.name}  (${h.username}@${h.address}:${h.port})',
+                            '${h.name}  (${formatUserHostPort(h.username, h.address, h.port)})',
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),

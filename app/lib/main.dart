@@ -12,12 +12,14 @@ import 'theme/flutter_material.dart';
 import 'bridge/orbit_bridge.dart';
 import 'models/clipboard_entry.dart';
 import 'models/orbit_models.dart';
+import 'state/monitor_alert_engine.dart';
 import 'state/workbench_controller.dart';
 import 'theme/orbit_font_bundle.dart';
 import 'theme/orbit_theme.dart';
 import 'utils/app_update_service.dart';
 import 'utils/display_corner_insets.dart';
 import 'utils/platform_file_io.dart';
+import 'widgets/cast_replay_page.dart';
 import 'widgets/clipboard_history_page.dart';
 import 'widgets/command_handbook_page.dart';
 import 'widgets/command_palette.dart';
@@ -119,6 +121,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   bool _windowMaximized = false;
   bool _windowFullScreen = false;
   (int, int, int)? _trayMenuCounts;
+  String _trayTooltip = '剑来';
+  Timer? _trayAlertResetTimer;
+  int _trayMenuAlertCount = 0;
   String? _panelSelection;
   DisplayCornerInsets _displayCornerInsets = DisplayCornerInsets.zero;
 
@@ -145,6 +150,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     widget.controller.activeTunnelCountListenable.addListener(
       _onTransferCountChanged,
     );
+    widget.controller.onMonitorAlert = _onMonitorAlert;
     unawaited(_initApp());
   }
 
@@ -230,7 +236,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         Platform.isMacOS ? iconPath : File(iconPath).absolute.path,
       );
       if (Platform.isWindows || Platform.isMacOS) {
-        await trayManager.setToolTip('剑来');
+        await trayManager.setToolTip(_trayTooltip);
       }
       await _writeTrayMenu(_activityCounts);
       if (!mounted || _quitting) {
@@ -256,7 +262,9 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     try {
       while (mounted && !_quitting) {
         final counts = _activityCounts;
-        if (counts == _trayMenuCounts) break;
+        if (counts == _trayMenuCounts && _alertCount == _trayMenuAlertCount) {
+          break;
+        }
         await _writeTrayMenu(counts);
       }
     } catch (_) {
@@ -275,7 +283,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
           MenuItem.separator(),
           MenuItem(
             key: 'status',
-            label: '活动会话: $sessions · 隧道: $tunnels · SFTP: $transfers',
+            label: '活动会话: $sessions · 隧道: $tunnels · SFTP: $transfers'
+                '${_alertCount == 0 ? '' : ' · 告警: $_alertCount'}',
             disabled: true,
           ),
           MenuItem.separator(),
@@ -290,6 +299,43 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       ),
     );
     _trayMenuCounts = counts;
+    _trayMenuAlertCount = _alertCount;
+  }
+
+  int get _alertCount => widget.controller.activeMonitorAlerts.length;
+
+  /// Surfaces a breach through the tray tooltip so a minimized window still
+  /// reports it. No extra native dependency: `tray_manager` already ships
+  /// `setToolTip`, and the in-app notice bar carries the full text.
+  void _onMonitorAlert(MonitorAlertEvent event) {
+    if (!mounted || _quitting) return;
+    unawaited(_refreshTrayMenu());
+    if (!widget.controller.preferences.monitorAlertsNotify) return;
+    if (!_trayReady || (!Platform.isWindows && !Platform.isMacOS)) return;
+    final metric = MonitorAlertMetric.byId(event.rule.metric);
+    final unit = metric?.unit ?? '';
+    final value = event.value.toStringAsFixed(unit == '%' ? 1 : 2);
+    final label = event.rule.label.trim().isNotEmpty
+        ? event.rule.label.trim()
+        : event.rule.displayName;
+    _trayAlertResetTimer?.cancel();
+    _trayTooltip = event.resolved
+        ? '剑来 · ${event.hostName} $label 已恢复（$value$unit）'
+        : '剑来 · 告警 ${event.hostName} $label（$value$unit）';
+    unawaited(_applyTrayTooltip());
+    _trayAlertResetTimer = Timer(const Duration(seconds: 20), () {
+      _trayTooltip = _alertCount == 0 ? '剑来' : '剑来 · 告警 $_alertCount 项';
+      unawaited(_applyTrayTooltip());
+    });
+  }
+
+  Future<void> _applyTrayTooltip() async {
+    if (!_trayReady || _quitting) return;
+    try {
+      await trayManager.setToolTip(_trayTooltip);
+    } catch (_) {
+      // Tooltip support varies per platform; alerts stay visible in-app.
+    }
   }
 
   Future<void> _destroyTray() async {
@@ -327,6 +373,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
     widget.controller.activeTunnelCountListenable.removeListener(
       _onTransferCountChanged,
     );
+    _trayAlertResetTimer?.cancel();
+    widget.controller.onMonitorAlert = null;
     widget.controller.dispose();
     super.dispose();
   }
@@ -686,6 +734,10 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       OrbitPage.clipboard => ClipboardHistoryPage(
         key: const ValueKey(OrbitPage.clipboard),
         controller: ctrl,
+      ),
+      OrbitPage.replay => KeyedSubtree(
+        key: const ValueKey(OrbitPage.replay),
+        child: CastReplayPage(controller: ctrl),
       ),
       OrbitPage.identities => KeyedSubtree(
         key: const ValueKey(OrbitPage.identities),
@@ -1637,6 +1689,7 @@ class _MobileTopBar extends StatelessWidget {
       OrbitPage.tunnels => s.t('nav.tunnels'),
       OrbitPage.handbook => s.t('nav.handbook'),
       OrbitPage.clipboard => s.t('nav.clipboard'),
+      OrbitPage.replay => s.t('nav.replay'),
       OrbitPage.identities => s.t('nav.identities'),
       OrbitPage.sync => s.t('nav.sync'),
       OrbitPage.settings => s.t('nav.settings'),
