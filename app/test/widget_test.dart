@@ -30,6 +30,7 @@ import 'package:graphite_orbit/widgets/sftp_local_pane.dart';
 import 'package:graphite_orbit/widgets/sftp_page.dart';
 import 'package:graphite_orbit/widgets/split_workspace.dart';
 import 'package:graphite_orbit/widgets/ssh_connecting_3d.dart';
+import 'package:graphite_orbit/widgets/sword_cat.dart';
 import 'package:graphite_orbit/widgets/sync_page.dart';
 import 'package:graphite_orbit/widgets/terminal_pane.dart';
 import 'package:graphite_orbit/widgets/terminal_viewport.dart';
@@ -1943,6 +1944,142 @@ void main() {
     await tester.pump();
 
     expect(scrollable.position.pixels, greaterThan(0));
+  });
+
+  testWidgets('Desktop sword cat reacts to hover, tap and reduced motion', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    addTearDown(controller.dispose);
+    Future<void> showCat({bool reduced = false}) => tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: MediaQuery(
+          data: MediaQueryData(disableAnimations: reduced),
+          child: Scaffold(
+            body: WorkspaceWelcomeView(controller: controller, onNewHost: () {}),
+          ),
+        ),
+      ),
+    );
+    await showCat();
+    final cat = find.byType(SwordCat);
+    expect(tester.getSize(cat), const Size(176, 110));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(cat) + const Offset(30, -10));
+    await tester.pump();
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pumpAndSettle();
+    await tester.tap(cat);
+    await tester.pump();
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 1500));
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await showCat(reduced: true);
+    await tester.pumpAndSettle();
+    await tester.tap(cat, warnIfMissed: false);
+    await tester.pump(const Duration(seconds: 4));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+  });
+
+  testWidgets('Phone quick connect supports large text, validation and the keyboard', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    await controller.updatePreferences(controller.preferences.copyWith(locale: 'en-US'));
+    await tester.pumpAndSettle();
+    expect(find.text('Quick connect'), findsOneWidget);
+    await tester.tap(find.byType(SwordCat));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextField);
+    await tester.enterText(field, 'invalid');
+    tester.view.viewInsets = FakeViewPadding(bottom: 240 * tester.view.devicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(find.byType(MobileBottomNav), findsNothing);
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await tester.pumpAndSettle();
+    expect(find.text(controller.strings.t('mobile.invalid')), findsOneWidget);
+    await tester.tap(find.byTooltip('Clear input'));
+    await tester.pumpAndSettle();
+    expect(find.text(controller.strings.t('mobile.invalid')), findsNothing);
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(find.byType(MobileBottomNav), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Wide compact hosts keep SSH config import accessible by touch', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(700, 430));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('主机'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入 SSH Config'));
+    await tester.pumpAndSettle();
+    expect(find.text('导入 ~/.ssh/config'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('Phone host filters share drawer state and deletion requires confirmation', (tester) async {
+    _mockSupportDirectory();
+    await tester.binding.setSurfaceSize(const Size(320, 680));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _FakeOrbitBridge();
+    final controller = WorkbenchController(bridge);
+    await tester.pumpWidget(GraphiteOrbitApp(controller: controller));
+    await tester.pumpAndSettle();
+    controller.hosts = [
+      for (final group in ['Dev', 'Production' * 10])
+        HostModel.fromJson({
+          'id': group,
+          'name': 'Server $group',
+          'address': '2001:db8::1',
+          'port': 22,
+          'username': 'deploy',
+          'group': group,
+        }),
+    ];
+    await tester.tap(find.text('主机'));
+    await tester.pumpAndSettle();
+    expect(find.text('SSH'), findsNWidgets(2));
+    await tester.tap(find.text('Dev'));
+    await tester.pumpAndSettle();
+    expect(controller.selectedGroup, 'Dev');
+    expect(find.text('SSH'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'missing');
+    await tester.pumpAndSettle();
+    expect(controller.hostSearch, 'missing');
+    await tester.tap(find.text('清除筛选'));
+    await tester.pumpAndSettle();
+    expect(controller.selectedGroup, isEmpty);
+    expect(controller.hostSearch, isEmpty);
+    controller.setHostSearch('Dev');
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).controller!.text, 'Dev');
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除主机？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(bridge.calls.where((call) => call.$1 == 'deleteHost'), isEmpty);
+    await tester.tap(find.text('SFTP').first);
+    await tester.pumpAndSettle();
+    expect(controller.pendingPassword?.sftpPageTab, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Compact mobile layout renders all pages and terminal extra keys without overflow', (tester) async {

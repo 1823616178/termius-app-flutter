@@ -772,6 +772,12 @@ class WorkbenchController extends ChangeNotifier {
     for (final tab in tabs) ...tab.panes,
   ];
 
+  List<String> get hostGroupNames => <String>{
+    for (final group in groups) group.name,
+    for (final host in hosts)
+      if (host.group.isNotEmpty) host.group,
+  }.toList()..sort();
+
   List<HostModel> get filteredHosts {
     final q = hostSearch.trim().toLowerCase();
     return hosts.where((h) {

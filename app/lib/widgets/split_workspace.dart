@@ -311,6 +311,7 @@ class _SplitWorkspaceViewState extends State<SplitWorkspaceView> {
             switchInCurve: OrbitMotion.out,
             child: WorkspaceWelcomeView(
               key: const ValueKey('workspace-welcome'),
+              compactShell: widget.compactShell,
               controller: controller,
               onNewHost: widget.onNewHost,
             ),

@@ -708,6 +708,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
         key: const ValueKey(OrbitPage.hosts),
         child: HostsPage(
           controller: ctrl,
+          compactShell: horizontal,
           onNewHost: () => _openHostEditor(shellCtx),
           onEditHost: (h) => _openHostEditor(shellCtx, host: h),
         ),
@@ -947,11 +948,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   Widget _buildCompactShell(BuildContext shellCtx, OrbitColorTokens c) {
     final ctrl = widget.controller;
     final media = MediaQuery.of(shellCtx);
-    final keyboardVisible = media.viewInsets.bottom > 120;
-    final hideBottomNav =
-        keyboardVisible &&
-        ctrl.page == OrbitPage.workspace &&
-        ctrl.activeTab != null;
+    final hideBottomNav = media.viewInsets.bottom > 0;
 
     return PopScope(
       canPop: false,
@@ -1708,52 +1705,28 @@ class _MobileTopBar extends StatelessWidget {
       required VoidCallback onPressed,
       Color? color,
     }) {
-      return SizedBox(
-        width: 40,
-        height: 40,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: c.surface2.withValues(alpha: 0.72),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: c.borderSubtle),
-          ),
-          child: IconButton(
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            iconSize: 19,
-            splashRadius: 20,
-            tooltip: tooltip,
-            color: color ?? c.textSecondary,
-            icon: Icon(icon),
-            onPressed: onPressed,
-          ),
-        ),
+      return IconButton(
+        constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+        iconSize: 22,
+        tooltip: tooltip,
+        color: color ?? c.textSecondary,
+        icon: Icon(icon),
+        onPressed: onPressed,
       );
     }
 
     return Container(
-      height: 44,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
+      height: 52,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [c.surfaceChrome, c.surface1.withValues(alpha: 0.96)],
-        ),
+        color: c.surfaceChrome,
         border: Border(bottom: BorderSide(color: c.borderSubtle)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.18),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
       ),
       child: Row(
         children: [
           actionButton(
             icon: LucideIcons.menu,
-            tooltip: '主机列表',
+            tooltip: controller.strings.t('mobile.drawer'),
             onPressed: onOpenDrawer,
           ),
           const SizedBox(width: 8),
@@ -1775,33 +1748,20 @@ class _MobileTopBar extends StatelessWidget {
                 child: Row(
                   key: ValueKey(controller.page),
                   children: [
-                    Container(
-                      width: 9,
-                      height: 9,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: c.accentPrimary,
-                        boxShadow: [
-                          BoxShadow(
-                            color: c.accentPrimary.withValues(alpha: 0.42),
-                            blurRadius: 9,
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 9),
                     Flexible(
                       child: Text(
                         _pageTitle(controller),
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: c.textPrimary,
-                          fontSize: 14.5,
+                          fontSize: 17,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),
-                    if (controller.activeSessionCount > 0) ...[
+                    if (controller.activeSessionCount > 0 &&
+                        MediaQuery.sizeOf(context).width >= 360) ...[
                       const SizedBox(width: 8),
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -1831,10 +1791,9 @@ class _MobileTopBar extends StatelessWidget {
             ),
           const SizedBox(width: 4),
           LocalShellQuickButton(controller: controller, compact: true),
-          const SizedBox(width: 6),
           actionButton(
             icon: LucideIcons.plus,
-            tooltip: '新建主机',
+            tooltip: controller.strings.t('hosts.new'),
             color: c.accentPrimary,
             onPressed: onNewHost,
           ),
@@ -1867,55 +1826,38 @@ class MobileBottomNav extends StatelessWidget {
       isMobileOverride: isMobileOverride,
       isAndroidOverride: isAndroidOverride,
     );
+    final s = controller.strings;
     final items = <(OrbitPage, IconData, String)>[
-      (OrbitPage.workspace, LucideIcons.terminal, '终端'),
-      (OrbitPage.hosts, LucideIcons.server, '主机'),
+      (OrbitPage.workspace, LucideIcons.cat, s.t('mobile.terminal')),
+      (OrbitPage.hosts, LucideIcons.server, s.t('mobile.hosts')),
       (OrbitPage.sftp, LucideIcons.folderOpen, 'SFTP'),
-      (OrbitPage.identities, LucideIcons.keyRound, '密钥'),
-      (OrbitPage.sync, LucideIcons.cloud, '同步'),
-      (OrbitPage.settings, LucideIcons.settings, '设置'),
+      (OrbitPage.identities, LucideIcons.keyRound, s.t('mobile.keys')),
+      (OrbitPage.sync, LucideIcons.cloud, s.t('mobile.sync')),
+      (OrbitPage.settings, LucideIcons.settings, s.t('nav.settings')),
     ];
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        10 + safePadding.left,
-        2,
-        10 + safePadding.right,
-        safePadding.bottom + 2,
+    return Container(
+      padding: safePadding,
+      decoration: BoxDecoration(
+        color: c.surfaceChrome,
+        border: Border(top: BorderSide(color: c.border)),
       ),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [c.surfaceChrome, c.surface1],
-          ),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: c.border),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.28),
-              blurRadius: 18,
-              offset: const Offset(0, 7),
-            ),
-          ],
-        ),
-        child: SizedBox(
-          height: 50,
-          child: Row(
-            children: [
-              for (final (target, icon, label) in items)
-                Expanded(
-                  child: _MobileNavItem(
-                    controller: controller,
-                    target: target,
-                    icon: icon,
-                    label: label,
-                  ),
+      child: Row(
+        children: [
+          for (final (target, icon, label) in items)
+            Expanded(
+              child: Semantics(
+                selected: controller.page == target,
+                button: true,
+                child: _MobileNavItem(
+                  controller: controller,
+                  target: target,
+                  icon: icon,
+                  label: label,
                 ),
-            ],
-          ),
-        ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1952,19 +1894,21 @@ class _MobileNavItem extends StatelessWidget {
         return AnimatedContainer(
           duration: fast,
           curve: OrbitMotion.out,
-          margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 3),
+          margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
+          padding: const EdgeInsets.symmetric(vertical: 5),
           decoration: BoxDecoration(
             color: active
                 ? c.accentPrimarySoft
                 : (hovered || press > 0.1
                       ? c.surface2.withValues(alpha: 0.72)
                       : Colors.transparent),
-            borderRadius: BorderRadius.circular(15),
+            borderRadius: BorderRadius.circular(13),
             border: Border.all(
               color: active ? c.accentPrimaryRing : Colors.transparent,
             ),
           ),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               AnimatedScale(
@@ -1973,19 +1917,21 @@ class _MobileNavItem extends StatelessWidget {
                 curve: Curves.easeOutCubic,
                 child: Icon(
                   icon,
-                  size: 18,
+                  size: 21,
                   color: active ? c.accentPrimaryHover : c.textSecondary,
                 ),
               ),
               const SizedBox(height: 3),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: active ? c.accentPrimaryHover : c.textMuted,
-                  fontSize: 10.5,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: active ? c.accentPrimaryHover : c.textSecondary,
+                    fontSize: 11.5,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  ),
                 ),
               ),
             ],

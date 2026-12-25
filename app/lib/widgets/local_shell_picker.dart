@@ -147,32 +147,14 @@ class LocalShellQuickButton extends StatelessWidget {
     final def = controller.defaultLocalShell;
 
     if (compact) {
-      return SizedBox(
-        width: 40,
-        height: 40,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: c.accentSecondarySoft.withValues(alpha: 0.72),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: c.accentSecondary.withValues(alpha: 0.32),
-            ),
-          ),
-          child: IconButton(
-            key: const ValueKey('mobile-local-shell-btn'),
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            icon: controller.localShellsLoading
-                ? OrbitMini3dIndicator(size: 15, color: c.accentSecondary)
-                : Icon(
-                    LucideIcons.terminal,
-                    size: 17,
-                    color: c.accentSecondary,
-                  ),
-            tooltip: s.t('local.chooseEnv'),
-            onPressed: () => unawaited(_openMenu(context)),
-          ),
-        ),
+      return IconButton(
+        key: const ValueKey('mobile-local-shell-btn'),
+        constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+        icon: controller.localShellsLoading
+            ? OrbitMini3dIndicator(size: 18, color: c.accentSecondary)
+            : Icon(LucideIcons.squareTerminal, size: 21, color: c.accentSecondary),
+        tooltip: s.t('local.chooseEnv'),
+        onPressed: () => unawaited(_openMenu(context)),
       );
     }
 
@@ -269,9 +251,14 @@ class LocalShellQuickButton extends StatelessWidget {
 /// Welcome view card showcasing all auto-sniffed local terminal environments
 /// with one-click launch and on-demand environment rescanning.
 class LocalShellEnvironmentsCard extends StatelessWidget {
-  const LocalShellEnvironmentsCard({super.key, required this.controller});
+  const LocalShellEnvironmentsCard({
+    super.key,
+    required this.controller,
+    this.compact = false,
+  });
 
   final WorkbenchController controller;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -280,12 +267,12 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
     final shells = controller.localShells;
     final loading = controller.localShellsLoading;
     final osName = platformDisplayName(controller.hostPlatform);
-    final mobile = isMobilePlatform;
+    final mobile = compact || isMobilePlatform;
 
     return Container(
       key: const ValueKey('welcome-local-shells-card'),
       width: double.infinity,
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.fromLTRB(14, compact ? 4 : 14, 14, 14),
       decoration: BoxDecoration(
         gradient: mobile
             ? LinearGradient(
@@ -329,61 +316,87 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Flexible(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      s.t('local.title'),
-                      style: TextStyle(
-                        color: c.textPrimary,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                      ),
+              if (compact)
+                Expanded(
+                  child: Text(
+                    s.t('local.title'),
+                    style: TextStyle(
+                      color: c.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
                     ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1.5,
+                  ),
+                )
+              else
+                Flexible(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        s.t('local.title'),
+                        style: TextStyle(
+                          color: c.textPrimary,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
                         ),
-                        decoration: BoxDecoration(
-                          color: c.surface2,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: c.borderSubtle),
-                        ),
-                        child: Text(
-                          shells.isNotEmpty
-                              ? '$osName · ${shells.length}'
-                              : osName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: c.textMuted,
-                            fontSize: 10.5,
-                            fontFamily: 'JetBrains Mono',
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: c.surface2,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: c.borderSubtle),
+                          ),
+                          child: Text(
+                            shells.isNotEmpty
+                                ? '$osName · ${shells.length}'
+                                : osName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: c.textMuted,
+                              fontSize: 10.5,
+                              fontFamily: 'JetBrains Mono',
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
               const SizedBox(width: 8),
-              OrbitToolbarButton(
-                key: const ValueKey('welcome-local-rescan-btn'),
-                icon: LucideIcons.refreshCw,
-                label: loading ? s.t('local.scanning') : s.t('local.rescan'),
-                height: 27,
-                enabled: !loading,
-                onTap: () => unawaited(
-                  controller.refreshLocalShells(showNoticeOnComplete: true),
+              if (compact)
+                IconButton(
+                  key: const ValueKey('welcome-local-rescan-btn'),
+                  tooltip: loading
+                      ? s.t('local.scanning')
+                      : s.t('local.rescan'),
+                  icon: const Icon(LucideIcons.refreshCw, size: 18),
+                  onPressed: loading
+                      ? null
+                      : () => controller.refreshLocalShells(
+                          showNoticeOnComplete: true,
+                        ),
+                )
+              else
+                OrbitToolbarButton(
+                  key: const ValueKey('welcome-local-rescan-btn'),
+                  icon: LucideIcons.refreshCw,
+                  label: loading ? s.t('local.scanning') : s.t('local.rescan'),
+                  height: 27,
+                  enabled: !loading,
+                  onTap: () => unawaited(
+                    controller.refreshLocalShells(showNoticeOnComplete: true),
+                  ),
                 ),
-              ),
             ],
           ),
-          const SizedBox(height: 11),
+          SizedBox(height: compact ? 4 : 11),
           if (loading && shells.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
@@ -402,6 +415,7 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
                 for (final shell in shells)
                   _LocalShellChipCard(
                     shell: shell,
+                    compact: compact,
                     defaultLabel: s.t('local.defaultTag'),
                     onTap: () => unawaited(controller.openLocalShellTab(shell)),
                   ),
@@ -416,11 +430,13 @@ class LocalShellEnvironmentsCard extends StatelessWidget {
 class _LocalShellChipCard extends StatelessWidget {
   const _LocalShellChipCard({
     required this.shell,
+    required this.compact,
     required this.defaultLabel,
     required this.onTap,
   });
 
   final LocalShellProfileModel shell;
+  final bool compact;
   final String defaultLabel;
   final VoidCallback onTap;
 
@@ -443,10 +459,13 @@ class _LocalShellChipCard extends StatelessWidget {
           return AnimatedContainer(
             duration: OrbitMotion.durationOf(context, OrbitMotion.fast),
             curve: OrbitMotion.out,
+            constraints: compact ? const BoxConstraints(minHeight: 48) : null,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
             decoration: BoxDecoration(
               color: lit ? accent.withValues(alpha: 0.13) : c.surface2,
-              borderRadius: BorderRadius.circular(isMobilePlatform ? 10 : 5),
+              borderRadius: BorderRadius.circular(
+                compact || isMobilePlatform ? 10 : 5,
+              ),
               border: Border.all(
                 color: lit
                     ? accent.withValues(alpha: 0.55)
@@ -462,36 +481,40 @@ class _LocalShellChipCard extends StatelessWidget {
                   color: lit ? accent : accent.withValues(alpha: 0.85),
                 ),
                 const SizedBox(width: 7),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4.5,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                  child: Text(
-                    shell.badge,
-                    style: TextStyle(
-                      color: accent,
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w700,
-                      fontFamily: 'JetBrains Mono',
+                if (!compact) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4.5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(
+                      shell.badge,
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'JetBrains Mono',
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 7),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 168),
-                  child: Text(
-                    shell.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: c.textPrimary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
+                  const SizedBox(width: 7),
+                ],
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 168),
+                    child: Text(
+                      shell.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: c.textPrimary,
+                        fontSize: compact ? 14 : 12,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ),
