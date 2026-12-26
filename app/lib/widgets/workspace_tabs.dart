@@ -10,6 +10,7 @@ import '../state/workbench_controller.dart';
 import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'orbit_ui.dart';
+import 'saved_workspaces.dart';
 import 'ssh_connecting_3d.dart';
 import 'workspace_drag.dart';
 
@@ -493,11 +494,16 @@ class _WorkspaceTabStripState extends State<WorkspaceTabStrip>
                       ),
                     ),
                   Expanded(
-                    child: _blankArea(
-                      context,
-                      highlighted: spot != null && spot.tab == null,
-                      detachable: detachReady,
-                    ),
+                    child: widget.compact && data == null && tabs.isNotEmpty
+                        ? Align(
+                            alignment: Alignment.centerRight,
+                            child: WorkspaceButton(controller: controller, compact: true),
+                          )
+                        : _blankArea(
+                            context,
+                            highlighted: spot != null && spot.tab == null,
+                            detachable: detachReady,
+                          ),
                   ),
                 ],
               );

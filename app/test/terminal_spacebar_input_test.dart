@@ -107,6 +107,7 @@ Future<void> _pumpMouseViewport(
   WidgetTester tester,
   ({WorkbenchController ctrl, TerminalPaneState pane, _InputTestBridge bridge}) env, {
   GestureTapDownCallback? onSecondaryTapDown,
+  bool forwardTmuxClicks = false,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -121,6 +122,7 @@ Future<void> _pumpMouseViewport(
             focused: true,
             onRequestFocus: () {},
             onSecondaryTapDown: onSecondaryTapDown,
+            forwardTmuxClicks: forwardTmuxClicks,
           ),
         ),
       ),
@@ -1011,6 +1013,99 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(env.ctrl.strings.t('terminal.scrollToBottom')), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('tmux text clicks and drags stay local, status and wheel reach the remote', (tester) async {
+    final env = await _createSession(
+      modeFlags: ViewportSnapshot.modeAltScreen | ViewportSnapshot.modeMouseReport |
+          ViewportSnapshot.modeMouseSgr | ViewportSnapshot.modeMouseDrag,
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    final snap = env.bridge.snapshot!;
+    final data = ByteData.sublistView(snap.bytes);
+    const status = '[demo] 0:bash*';
+    for (var i = 0; i < status.length; i++) {
+      final cell = (snap.rows - 1) * snap.cols + i;
+      data.setUint32(ViewportSnapshot.headerBytes + cell * ViewportSnapshot.cellBytes,
+          status.codeUnitAt(i), Endian.little);
+    }
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    await tester.tapAt(origin, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    final drag = await tester.startGesture(origin + const Offset(0, 36), kind: PointerDeviceKind.mouse);
+    await drag.moveBy(const Offset(80, 0));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(env.bridge.sentByteInputs, isEmpty);
+    expect(env.bridge.methods, contains('setTerminalSelection'));
+
+    await tester.sendEventToBinding(PointerScrollEvent(
+      position: origin, scrollDelta: const Offset(0, -20),
+    ));
+    await tester.pump();
+    await tester.tapAt(origin + const Offset(0, 240), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(env.bridge.sentByteInputs.map(ascii.decode),
+        ['\x1b[<64;1;1M', '\x1b[<0;1;10M', '\x1b[<0;1;10m']);
+  });
+
+  testWidgets('tmux mouse override forwards full drags and Shift still selects locally', (tester) async {
+    final env = await _createSession(modeFlags: ViewportSnapshot.modeAltScreen |
+        ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr | ViewportSnapshot.modeMouseDrag);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    env.pane.tmuxDestination = const TmuxDestination('demo', null);
+    await _pumpMouseViewport(tester, env, forwardTmuxClicks: true);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.addPointer(location: origin));
+    Future<void> drag() async {
+      await tester.sendEventToBinding(mouse.down(origin));
+      await tester.sendEventToBinding(mouse.move(origin + const Offset(80, 0)));
+      await tester.sendEventToBinding(mouse.up());
+      await tester.pumpAndSettle();
+    }
+    await drag();
+    expect(env.bridge.sentByteInputs.map(ascii.decode), [
+      '\x1b[<0;1;1M', startsWith('\x1b[<32;'), endsWith('m'),
+    ]);
+    env.bridge.sentByteInputs.clear();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await drag();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(env.bridge.sentByteInputs, isEmpty);
+    expect(env.bridge.methods, contains('setTerminalSelection'));
+  });
+
+  testWidgets('explicit tmux attachment with no status line releases mouse routing on detach', (tester) async {
+    const reporting = ViewportSnapshot.modeMouseReport | ViewportSnapshot.modeMouseSgr;
+    final env = await _createSession(modeFlags: reporting | ViewportSnapshot.modeAltScreen);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      env.ctrl.dispose();
+    });
+    env.pane.tmuxDestination = const TmuxDestination('demo', null);
+    await _pumpMouseViewport(tester, env);
+    final origin = tester.getTopLeft(find.byType(TerminalViewport)) + const Offset(8, 6);
+    await tester.tapAt(origin, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(env.bridge.sentByteInputs, isEmpty);
+    env.bridge.snapshot = _emptySnapshot(generation: 2);
+    env.pane.frameTick.value++;
+    await tester.pumpAndSettle();
+    expect(env.pane.tmuxAttached, isFalse);
+    env.bridge.snapshot = _emptySnapshot(generation: 3, modeFlags: reporting | ViewportSnapshot.modeAltScreen);
+    env.pane.frameTick.value++;
+    await tester.pumpAndSettle();
+    await tester.tapAt(origin, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(env.bridge.sentByteInputs.map(ascii.decode), ['\x1b[<0;1;1M', '\x1b[<0;1;1m']);
   });
 
   testWidgets('tmux SGR wheel and modifiers are sent to SSH instead of local scrollback', (tester) async {

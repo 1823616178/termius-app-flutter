@@ -7,6 +7,7 @@ import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
+import 'saved_workspaces.dart';
 import 'workspace_drag.dart';
 import 'workspace_tabs.dart';
 
@@ -77,6 +78,7 @@ class OrbitTitleBar extends StatelessWidget {
           else
             brand,
           Expanded(child: WorkspaceTabStrip(controller: controller, drag: drag)),
+          WorkspaceButton(controller: controller),
           if (onOpenCommandPalette != null)
             Padding(
               padding: const EdgeInsets.only(right: 2),

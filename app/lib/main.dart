@@ -32,6 +32,7 @@ import 'widgets/nav_rail.dart';
 import 'widgets/orbit_ui.dart';
 import 'widgets/settings_page.dart';
 import 'widgets/sftp_page.dart';
+import 'widgets/saved_workspaces.dart';
 import 'widgets/split_workspace.dart';
 import 'widgets/ssh_connecting_3d.dart';
 import 'widgets/sync_page.dart';
@@ -868,7 +869,7 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
               onCancel: ctrl.dismissPasswordPrompt,
               onSubmit: ctrl.submitPasswordPrompt,
             ),
-            key: ValueKey('pwd-${ctrl.pendingPassword!.title}'),
+            key: ObjectKey(ctrl.pendingPassword),
           ),
         ),
       Positioned(
@@ -1790,6 +1791,8 @@ class _MobileTopBar extends StatelessWidget {
               ),
             ),
           const SizedBox(width: 4),
+          if (controller.page == OrbitPage.sftp)
+            WorkspaceButton(controller: controller, compact: true),
           LocalShellQuickButton(controller: controller, compact: true),
           actionButton(
             icon: LucideIcons.plus,

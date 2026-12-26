@@ -55,6 +55,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   bool _virtualAlt = false;
   bool _touchSelectMode = false;
   bool _localSelectMode = false;
+  bool _forwardTmuxClicks = false;
 
   @override
   void initState() {
@@ -63,13 +64,19 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   }
 
   void _onMouseReportActiveChanged() {
-    if (!widget.pane.mouseReportActive.value && _localSelectMode && mounted) {
-      setState(() => _localSelectMode = false);
+    if (!widget.pane.mouseReportActive.value && (_localSelectMode || _forwardTmuxClicks) && mounted) {
+      setState(() {
+        _localSelectMode = false;
+        _forwardTmuxClicks = false;
+      });
     }
   }
 
   void _toggleLocalSelectMode() {
-    setState(() => _localSelectMode = !_localSelectMode);
+    setState(() {
+      _localSelectMode = !_localSelectMode;
+      _forwardTmuxClicks = false;
+    });
     _restoreTerminalFocus();
   }
 
@@ -117,6 +124,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
       );
       widget.pane.mouseReportActive.addListener(_onMouseReportActiveChanged);
       _localSelectMode = false;
+      _forwardTmuxClicks = false;
     }
     if (_searchCtrl.text != widget.pane.searchPattern) {
       _searchCtrl.text = widget.pane.searchPattern;
@@ -363,6 +371,13 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                 : s.t('terminal.localSelectEnable'),
             accent: _localSelectMode,
           ),
+        if (!isMobilePlatform && widget.pane.mouseReportActive.value)
+          OrbitPopupMenuItem(
+            value: 'forwardTmuxClicks',
+            icon: LucideIcons.mousePointer2,
+            label: s.t(_forwardTmuxClicks ? 'terminal.tmuxLocal' : 'terminal.tmuxRemote'),
+            accent: _forwardTmuxClicks,
+          ),
         if (!widget.pane.isLocal) ...[
           OrbitPopupMenuItem(
             value: 'sftp',
@@ -458,6 +473,12 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
         break;
       case 'toggleLocalSelect':
         _toggleLocalSelectMode();
+        return;
+      case 'forwardTmuxClicks':
+        setState(() {
+          _localSelectMode = false;
+          _forwardTmuxClicks = !_forwardTmuxClicks;
+        });
         return;
       case 'clear':
         await widget.controller.clearTerminal(widget.pane.sessionId);
@@ -994,6 +1015,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
                         virtualAlt: _virtualAlt,
                         touchSelectMode: showMobileKeyBar && _touchSelectMode,
                         localSelectMode: !isMobilePlatform && _localSelectMode,
+                        forwardTmuxClicks: _forwardTmuxClicks,
                         onConsumeVirtualModifiers: _consumeVirtualModifiers,
                         onRequestFocus: () => widget.controller.focusPane(
                           widget.tab,

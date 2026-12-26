@@ -20,6 +20,8 @@ import '../utils/platform_file_io.dart';
 import '../utils/terminal_link_detector.dart';
 import 'monitor_alert_engine.dart';
 
+part 'saved_workspaces.dart';
+
 enum OrbitPage {
   workspace,
   hosts,
@@ -70,6 +72,7 @@ class SftpTabState {
   final int port;
   final String username;
   final String initialPath;
+  bool promptOnRestore = false;
 
   String? sftpSessionId;
   String state =
@@ -162,6 +165,12 @@ class TerminalPaneState {
   final String username;
 
   bool get isLocal => sessionKind == 'local';
+  bool promptOnRestore = false;
+  String? restoredSftpPath;
+  String? adapterSession;
+  // Explicit attach also identifies tmux with a hidden/custom status line.
+  TmuxDestination? tmuxDestination;
+  bool get tmuxAttached => tmuxDestination != null || adapterProfile?.id == 'tmux';
   bool get isLocalAgent => isLocal && adapterProfile?.kind == 'agent';
   String get protocolBadge =>
       adapterProfile?.badge ??
@@ -320,6 +329,14 @@ class WorkbenchController extends ChangeNotifier {
   static const int maxClipboardEntryChars = 256 * 1024;
 
   OrbitPage page = OrbitPage.workspace;
+  late File _workspaceFile;
+  List<SavedWorkspace> _workspaces = const [];
+  List<SavedWorkspace> get workspaces => _workspaces;
+  void _workspaceChanged() {
+    _syncVisibilities();
+    notifyListeners();
+  }
+
   CommandManual? selectedManual;
   String? selectedClipboardEntryId;
   final List<ClipboardEntryModel> _clipboardHistory = [];
@@ -645,7 +662,15 @@ class WorkbenchController extends ChangeNotifier {
     );
   }
 
-  PasswordPromptRequest? pendingPassword;
+  final _passwordQueue = Queue<PasswordPromptRequest>();
+  PasswordPromptRequest? get pendingPassword => _passwordQueue.firstOrNull;
+  set pendingPassword(PasswordPromptRequest? request) {
+    if (request == null) {
+      if (_passwordQueue.isNotEmpty) _passwordQueue.removeFirst();
+    } else {
+      _passwordQueue.add(request);
+    }
+  }
   String? noticeMessage;
   Timer? _noticeTimer;
   int _idSeq = 1;
@@ -841,6 +866,8 @@ class WorkbenchController extends ChangeNotifier {
         '${dataDir.path}${Platform.pathSeparator}clipboard_history.json',
       );
       _loadClipboardHistorySync();
+      _workspaceFile = File('${dataDir.path}${Platform.pathSeparator}workspaces.json');
+      _workspaces = SavedWorkspace.load(_workspaceFile);
 
       bridge.onFrameDirty = _handleFrameDirty;
       _eventSub = bridge.events.listen(_handleCoreEvent);
@@ -1862,7 +1889,7 @@ class WorkbenchController extends ChangeNotifier {
       if (req.hostId != null) {
         final host = hosts.where((h) => h.id == req.hostId).firstOrNull;
         if (host != null) {
-          await openSftpHostTab(host, passwordOverride: password);
+          await openSftpHostTab(host, passwordOverride: password, initialPath: req.initialPath ?? '~');
         }
       } else if (req.address != null && req.username != null) {
         await openQuickSftpTab(
@@ -2164,6 +2191,7 @@ class WorkbenchController extends ChangeNotifier {
     final attemptSid = pane.sessionId;
     final initialSize = (pane.cols, pane.rows);
     final profile = pane.localProfile;
+    pane.adapterSession ??= adapterSession;
     pane._inputTail = Future.value();
     pane._pendingInputBytes = 0;
     pane.state = 'connecting';
@@ -2178,8 +2206,7 @@ class WorkbenchController extends ChangeNotifier {
         if (profile != null && profile.id.isNotEmpty) 'profileId': profile.id,
         if (profile == null || profile.id.isEmpty) 'executable': pane.address,
         if (pane.adapterProfile != null) 'adapterId': pane.adapterProfile!.id,
-        if (adapterSession != null && adapterSession.isNotEmpty)
-          'adapterSession': adapterSession,
+        'adapterSession': ?pane.adapterSession,
         if (cwdOverride != null && cwdOverride.isNotEmpty) 'cwd': cwdOverride,
         'title': pane.title,
         'cols': initialSize.$1,
@@ -2195,6 +2222,17 @@ class WorkbenchController extends ChangeNotifier {
       if (pane.state != 'exited' && pane.state != 'error') {
         pane.state = 'running';
         pane.statusMessage = '';
+        final attach = pane.tmuxDestination?.attachCommand;
+        if (attach != null && pane.adapterProfile == null) {
+          final command = '$attach\r';
+          unawaited(_enqueueTerminalInput(
+            attemptSid,
+            utf8.encode(command),
+            originalText: command,
+            clearSelection: false,
+            scrollToBottom: true,
+          ));
+        }
       }
       unawaited(_syncPaneSize(pane));
       notifyListeners();
@@ -2220,6 +2258,18 @@ class WorkbenchController extends ChangeNotifier {
       await _connectLocalPane(pane);
       return;
     }
+    final host = hosts.where((h) => h.id == pane.hostId).firstOrNull;
+    if (passwordOverride == null &&
+        (pane.promptOnRestore || (host != null && host.auth == 'password' && !host.hasPassword))) {
+      pane.state = 'error';
+      pane.statusMessage = strings.t('workspace.password');
+      pendingPassword = PasswordPromptRequest(
+        title: pane.title, subtitle: formatUserHostPort(pane.username, pane.address, pane.port),
+        hostId: pane.hostId, retryPaneId: pane.paneId,
+      );
+      notifyListeners();
+      return;
+    }
     final attemptSid = pane.sessionId;
     final initialSize = (pane.cols, pane.rows);
     pane._inputTail = Future.value();
@@ -2229,6 +2279,9 @@ class WorkbenchController extends ChangeNotifier {
     pane.mouseReportActive.value = false;
     if (pane == focusedPane) unawaited(_followDrawerPane(pane));
     pane.statusMessage = '正在连接 ${formatHostPort(pane.address, pane.port)}...';
+    if (pane.hostId == null && passwordOverride?.isNotEmpty == true) {
+      pane.promptOnRestore = true;
+    }
     notifyListeners();
     try {
       await bridge.invoke('openSshSession', {
@@ -2241,7 +2294,8 @@ class WorkbenchController extends ChangeNotifier {
         'mode': 'shell',
         if (pane.adapterProfile != null)
           'terminalAdapter': pane.adapterProfile!.id,
-        if (pane.adapterProfile != null) 'adapterSession': pane.sessionId,
+        if (pane.adapterProfile != null) 'adapterSession': pane.adapterSession ?? pane.sessionId,
+        'startupCommand': ?pane.tmuxDestination?.attachCommand,
         'cols': initialSize.$1,
         'rows': initialSize.$2,
       });
@@ -2258,6 +2312,10 @@ class WorkbenchController extends ChangeNotifier {
       }
       if (_waitingDrawerPane == pane && pane.state == 'running') {
         unawaited(_followDrawerPane(pane));
+      }
+      if (pane.state == 'running' && pane.restoredSftpPath != null) {
+        final tab = _terminalSftpTab(attemptSid, pane.title, pane);
+        unawaited(_attachSftpChannelToTab(tab, ++tab.connectSeq));
       }
       unawaited(_syncPaneSize(pane));
       notifyListeners();
@@ -2537,6 +2595,7 @@ class WorkbenchController extends ChangeNotifier {
     _pendingDragSelections.remove(sid);
     _drainingDragSelections.remove(sid);
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
+    _passwordQueue.removeWhere((r) => r.retryPaneId == pane.paneId);
     _panesBySession.remove(pane.sessionId);
     pane.dispose();
     _removeTrust(sid);
@@ -2582,6 +2641,7 @@ class WorkbenchController extends ChangeNotifier {
     final sessionIds = tab.panes.map((p) => p.sessionId).toList();
     var drawerCleared = false;
     for (final p in tab.panes) {
+      _passwordQueue.removeWhere((r) => r.retryPaneId == p.paneId);
       _selectionChains.remove(p.sessionId);
       _pendingDragSelections.remove(p.sessionId);
       _drainingDragSelections.remove(p.sessionId);
@@ -3470,6 +3530,14 @@ class WorkbenchController extends ChangeNotifier {
     page = OrbitPage.sftp;
     _syncVisibilities();
 
+    final tab = _quickSftpTab(username, address, port, initialPath, name: name);
+    activeSftpTabId = tab.tabId;
+    sftpPageFilter = '';
+    notifyListeners();
+    await _connectSftpTab(tab, passwordOverride: password);
+  }
+
+  SftpTabState _quickSftpTab(String username, String address, int port, String initialPath, {String? name}) {
     final normalizedAddress = normalizeSshHost(address);
     final cleanTitle = (name != null && name.trim().isNotEmpty)
         ? name.trim()
@@ -3486,11 +3554,7 @@ class WorkbenchController extends ChangeNotifier {
       initialPath: initialPath,
     );
     sftpTabs.add(tab);
-    activeSftpTabId = tab.tabId;
-    sftpPageFilter = '';
-    notifyListeners();
-
-    await _connectSftpTab(tab, passwordOverride: password);
+    return tab;
   }
 
   Future<void> openSftpTabFromTerminal(TerminalPaneState pane) async {
@@ -3529,7 +3593,9 @@ class WorkbenchController extends ChangeNotifier {
       address: pane?.address ?? title,
       port: pane?.port ?? 22,
       username: pane?.username ?? '',
+      initialPath: pane?.restoredSftpPath ?? '~',
     );
+    pane?.restoredSftpPath = null;
     sftpTabs.add(tab);
     return tab;
   }
@@ -3541,6 +3607,22 @@ class WorkbenchController extends ChangeNotifier {
     final seq = ++tab.connectSeq;
     ++tab.listSeq;
     final attemptSshId = tab.sshSessionId;
+    final host = tab.host;
+    if (passwordOverride == null &&
+        (tab.promptOnRestore || (host != null && host.auth == 'password' && !host.hasPassword))) {
+      tab.state = 'error';
+      tab.loading = false;
+      tab.error = strings.t('workspace.password');
+      pendingPassword = PasswordPromptRequest(
+        title: 'SFTP · ${tab.title}', subtitle: tab.subtitle, hostId: host?.id,
+        sftpPageTab: true, retrySftpTabId: tab.tabId,
+      );
+      notifyListeners();
+      return;
+    }
+    if (tab.host == null && passwordOverride?.isNotEmpty == true) {
+      tab.promptOnRestore = true;
+    }
     tab.state = 'connecting';
     tab.statusMessage = '正在连接 ${formatHostPort(tab.address, tab.port)}...';
     tab.loading = true;
@@ -3695,6 +3777,7 @@ class WorkbenchController extends ChangeNotifier {
     final idx = sftpTabs.indexWhere((t) => t.tabId == tabId);
     if (idx < 0) return;
     final tab = sftpTabs.removeAt(idx);
+    _passwordQueue.removeWhere((r) => r.retrySftpTabId == tabId);
     if (_drawerTab == tab) _drawerTab = null;
     ++tab.connectSeq;
     ++tab.listSeq;
@@ -5424,6 +5507,7 @@ class WorkbenchController extends ChangeNotifier {
     String? command,
     String? tmuxTarget,
     String? tmuxWindowId,
+    TmuxDestination? tmuxDestination,
     String? dockerLogsId,
     String? dockerExecId,
     String? systemdLogsUnit,
@@ -5444,7 +5528,8 @@ class WorkbenchController extends ChangeNotifier {
       username: parentPane.username,
       cols: _lastTerminalCols,
       rows: _lastTerminalRows,
-    );
+    )..tmuxDestination = tmuxDestination;
+    pane.promptOnRestore = parentPane.promptOnRestore;
 
     final cur = activeTab;
     if (splitInActiveTab && cur != null && cur.canAddPane) {
@@ -6238,6 +6323,7 @@ class WorkbenchController extends ChangeNotifier {
       return;
     }
     final target = session.id.isNotEmpty ? session.id : session.name;
+    final destination = TmuxDestination(session.name, window?.index);
     final label = window != null
         ? 'tmux:${session.name}/${window.name}'
         : 'tmux:${session.name}';
@@ -6250,6 +6336,7 @@ class WorkbenchController extends ChangeNotifier {
                 'else tmux attach-session -t $qTarget; fi\r'
           : 'if [ -n "\$TMUX" ]; then tmux switch-client -t $qTarget; '
                 'else tmux attach-session -t $qTarget; fi\r';
+      sourcePane.tmuxDestination = destination;
       await sendInput(sourcePane.sessionId, cmd);
       showNotice('已进入 $label');
       return;
@@ -6265,6 +6352,7 @@ class WorkbenchController extends ChangeNotifier {
       sourcePane,
       title: '${sourcePane.title} · $label',
       tmuxTarget: target,
+      tmuxDestination: destination,
       tmuxWindowId: window?.id,
       splitInActiveTab: split,
       splitAxis: axis,
