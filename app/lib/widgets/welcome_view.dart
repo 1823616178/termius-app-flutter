@@ -7,6 +7,7 @@ import '../theme/orbit_theme.dart';
 import '../utils/platform_file_io.dart';
 import 'local_shell_picker.dart';
 import 'orbit_ui.dart';
+import 'saved_workspaces.dart';
 import 'sword_cat.dart';
 
 /// Lightweight 2D quick-connect workspace welcome view (zero 3D/WebGL overhead).
@@ -407,6 +408,10 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                       controller: widget.controller,
                       compact: compact,
                     ),
+                  ],
+                  if (widget.controller.workspaces.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    WorkspaceCards(controller: widget.controller, compact: widget.compactShell || isMobilePlatform),
                   ],
                   SizedBox(height: compact ? 16 : 20),
                   if (compact) ...[

@@ -41,6 +41,7 @@ class TerminalViewport extends StatefulWidget {
     this.virtualAlt = false,
     this.touchSelectMode = false,
     this.localSelectMode = false,
+    this.forwardTmuxClicks = false,
     this.onConsumeVirtualModifiers,
   });
 
@@ -54,6 +55,7 @@ class TerminalViewport extends StatefulWidget {
   final bool virtualAlt;
   final bool touchSelectMode;
   final bool localSelectMode;
+  final bool forwardTmuxClicks;
   final VoidCallback? onConsumeVirtualModifiers;
 
   @override
@@ -358,6 +360,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     final prevCursorRow = _snapshot?.cursorRow;
     final prevCursorCol = _snapshot?.cursorCol;
     final prevMouseReport = _snapshot?.mouseReport ?? false;
+    final wasAltScreen = _snapshot?.altScreen ?? false;
     final prevHasSelection = _snapshot?.hasSelection ?? false;
     final snap = widget.controller.bridge.getViewportSnapshot(
       widget.pane.sessionId,
@@ -368,6 +371,7 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     );
     if (snap != null) {
       _snapshot = snap;
+      if (wasAltScreen && !snap.altScreen) widget.pane.tmuxDestination = null;
       _lastGeneration = snap.generation;
       _syncMouseReportNotifier(snap.mouseReport);
       if (!snap.hasSelection) {
@@ -1503,10 +1507,39 @@ class TerminalViewportState extends State<TerminalViewport> with TextInputClient
     }
   }
 
+  // Shell-launched tmux has no attach metadata. Recognize its default
+  // "[session] 0:bash*" status line only on click, never on every repaint.
+  static final _tmuxStatus = RegExp(r'^\[[^\]]+\]\s+.*?\d+:([^\s*]+)\*');
+  static const _mouseApplications = {'vi', 'vim', 'nvim', 'htop', 'btop', 'mc', 'nano', 'emacs'};
+
+  bool _selectTmuxTextLocally(PointerDownEvent event) {
+    final snap = _snapshot!;
+    if (widget.forwardTmuxClicks ||
+        event.buttons != kPrimaryMouseButton ||
+        _mouseModifiers(0) != 0 ||
+        !snap.altScreen ||
+        snap.rows < 2) {
+      return false;
+    }
+    final row = _posToCell(event.localPosition).$1;
+    for (final edge in [snap.rows - 1, 0]) {
+      final start = edge * snap.cols;
+      if (snap.codepointAt(start) != 0x5b) continue;
+      final line = String.fromCharCodes(
+        Iterable.generate(snap.cols, (i) => snap.codepointAt(start + i)),
+      );
+      final match = _tmuxStatus.firstMatch(line);
+      if (match != null) {
+        return row != edge && !_mouseApplications.contains(match[1]);
+      }
+    }
+    return widget.pane.tmuxAttached;
+  }
+
   void _handleTerminalPointerDown(PointerDownEvent event) {
     _lastPointerDownKind = event.kind;
     _localBypassPointer = null;
-    if (_shouldReportMouse(event.kind)) {
+    if (_shouldReportMouse(event.kind) && !_selectTmuxTextLocally(event)) {
       _focusReportedMouse();
       final button = _mouseButtonFromMask(event.buttons);
       if (button == null) {
