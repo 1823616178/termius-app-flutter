@@ -100,3 +100,11 @@ flutter run -d android
 ```
 
 Windows 主机仍可使用 `scripts/build_android_rust.ps1`。完整的版本规则、发版流程和 Android 签名 Secret 说明见 [`docs/release-versioning.md`](docs/release-versioning.md)。
+
+## CNB 云原生构建（Windows / Android / Linux）
+
+仓库内的 `.cnb.yml` 提供与 GitHub Actions 等价的三端打包：`main` push 走 `verify` + Android + Linux；
+`v*` tag 出三端安装包并挂到 CNB Release；PR 只跑 `verify`；分支页「三端打包」按钮可手动触发。
+Android / Linux 用 `.cnb/Dockerfile` 构建的镜像（Flutter 3.50.1、Android SDK 36 / NDK 28.2.13676358、
+Rust、GTK 依赖），Windows 需要根组织接入一台在线的自托管 Windows 构建节点（标签含 `windows`）。
+细节见 [`docs/release-versioning.md`](docs/release-versioning.md)。

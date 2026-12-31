@@ -1,0 +1,6 @@
+# 分支详情页手动触发按钮（`.cnb.yml` 的 "$" 下 web_trigger_package 事件）。
+branch:
+  - buttons:
+      - name: 三端打包
+        description: 构建 Android（APK/AAB）、Linux（DEB）、Windows（MSI），产物上传为 commit 附件（保留 14 天）
+        event: web_trigger_package
