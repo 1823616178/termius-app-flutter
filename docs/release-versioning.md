@@ -7,10 +7,11 @@ slot is limited to `0..9`, so the next release after `2.1.9` is `2.2.0`. The
 Flutter build number after `+` is incremented on every release. For example,
 `2.1.3+6` becomes `2.1.4+7`.
 
-Start a release from the **Release Linux, Android & Windows** workflow on a
-branch. The workflow commits the new `pubspec.yaml`, creates the matching
-`v<major>.<minor>.<patch>` tag, builds all three packages, and publishes one
-GitHub Release with SHA-256 files.
+Start a release either from the **Release Linux, Android & Windows** workflow
+(`workflow_dispatch`) on a branch, or by pushing a commit to `main` whose
+commit message contains `[release]`. The workflow commits the new
+`pubspec.yaml`, creates the matching `v<major>.<minor>.<patch>` tag, builds all
+three packages, and publishes one GitHub Release with SHA-256 files.
 
 If a build fails after the tag is created, rerunning the same workflow reuses
 that tag while its GitHub Release is incomplete instead of consuming another
