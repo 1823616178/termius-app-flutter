@@ -132,7 +132,9 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   }
 
   void _restoreTerminalFocus() {
-    if (mounted && !isMobilePlatform && widget.focused) {
+    if (mounted &&
+        !isMobilePlatform &&
+        (widget.focused || widget.tab.focusedPaneId == widget.pane.paneId)) {
       _viewportKey.currentState?.focusTerminal();
     }
   }
@@ -317,6 +319,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
   }
 
   Future<void> _openContextMenu(TapDownDetails details) async {
+    widget.controller.focusPane(widget.tab, widget.pane.paneId);
     final s = widget.controller.strings;
     final pos = details.globalPosition;
     final isMac = Theme.of(context).platform == TargetPlatform.macOS;
@@ -469,7 +472,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
         await _viewportKey.currentState?.pasteFromClipboard();
         break;
       case 'selectAll':
-        await widget.controller.selectAllTerminal(widget.pane.sessionId);
+        await _viewportKey.currentState?.selectAll();
         break;
       case 'toggleLocalSelect':
         _toggleLocalSelectMode();
@@ -479,6 +482,7 @@ class _TerminalPaneWidgetState extends State<TerminalPaneWidget> {
           _localSelectMode = false;
           _forwardTmuxClicks = !_forwardTmuxClicks;
         });
+        _restoreTerminalFocus();
         return;
       case 'clear':
         await widget.controller.clearTerminal(widget.pane.sessionId);

@@ -1983,13 +1983,34 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let ec = payload.get("endCol").and_then(Value::as_u64).unwrap_or(0) as usize;
             let sess = get_session(core, &sid)?;
             if let Some(vt) = sess.vt() {
+                let prev = vt.generation();
                 let gen = vt.set_viewport_selection(sr, sc, er, ec);
-                events(CoreEvent::FrameDirty {
-                    session_id: sid,
-                    generation: gen,
-                });
+                if gen != prev && vt.is_visible() {
+                    events(CoreEvent::FrameDirty {
+                        session_id: sid,
+                        generation: gen,
+                    });
+                }
             }
             Ok(json!({ "ok": true }))
+        }
+        "extendTerminalSelection" => {
+            let sid = req_str(&payload, "sessionId")?;
+            let row = payload.get("row").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let col = payload.get("col").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let sess = get_session(core, &sid)?;
+            let mut selected = false;
+            if let Some(vt) = sess.vt() {
+                let (has_sel, gen) = vt.extend_viewport_selection(row, col);
+                selected = has_sel;
+                if let Some(generation) = gen.filter(|_| vt.is_visible()) {
+                    events(CoreEvent::FrameDirty {
+                        session_id: sid,
+                        generation,
+                    });
+                }
+            }
+            Ok(json!({ "selected": selected }))
         }
         "clearTerminalSelection" => {
             let sid = req_str(&payload, "sessionId")?;
@@ -2007,10 +2028,12 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sess = get_session(core, &sid)?;
             if let Some(vt) = sess.vt() {
                 let gen = vt.select_all();
-                events(CoreEvent::FrameDirty {
-                    session_id: sid,
-                    generation: gen,
-                });
+                if vt.is_visible() {
+                    events(CoreEvent::FrameDirty {
+                        session_id: sid,
+                        generation: gen,
+                    });
+                }
             }
             Ok(json!({ "ok": true }))
         }
@@ -2021,12 +2044,21 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
             let sess = get_session(core, &sid)?;
             let mut selected = false;
             if let Some(vt) = sess.vt() {
+                let prev = vt.generation();
                 if let Some(gen) = vt.select_word_at(row, col) {
                     selected = true;
                     if vt.is_visible() {
                         events(CoreEvent::FrameDirty {
                             session_id: sid,
                             generation: gen,
+                        });
+                    }
+                } else {
+                    let after = vt.generation();
+                    if after != prev && vt.is_visible() {
+                        events(CoreEvent::FrameDirty {
+                            session_id: sid,
+                            generation: after,
                         });
                     }
                 }

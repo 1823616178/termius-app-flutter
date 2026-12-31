@@ -7,6 +7,10 @@ class OrbitStrings {
 
   String t(String key) => (isEn ? _en[key] : _zh[key]) ?? _zh[key] ?? key;
 
+  String copiedCharsNotice(int count) => isEn
+      ? 'Copied $count ${count == 1 ? 'character' : 'characters'}'
+      : '已复制 $count 个字符';
+
   static const Map<String, String> _zh = {
     'typography.panel': '界面排版',
     'typography.bodyFont': '正文英文字体',
@@ -237,6 +241,7 @@ class OrbitStrings {
     'terminal.reset': '重置终端状态',
     'terminal.scrollToBottom': '回到底部',
     'terminal.copy': '复制',
+    'terminal.copyFailed': '写入剪贴板失败，请重试',
     'terminal.paste': '粘贴',
     'terminal.selectAll': '全选',
     'terminal.openLink': '打开链接',
@@ -812,6 +817,7 @@ class OrbitStrings {
     'terminal.reset': 'Reset terminal',
     'terminal.scrollToBottom': 'Jump to bottom',
     'terminal.copy': 'Copy',
+    'terminal.copyFailed': 'Failed to write to clipboard',
     'terminal.paste': 'Paste',
     'terminal.selectAll': 'Select All',
     'terminal.openLink': 'Open Link',

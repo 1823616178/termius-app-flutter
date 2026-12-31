@@ -582,8 +582,20 @@ class WorkbenchController extends ChangeNotifier {
   final Map<String, Completer<SftpTransferModel>> _downloadWaiters = {};
   final List<_ExternalEditWatch> _externalEditWatches = [];
   final Map<String, Future<void>> _selectionChains = {};
-  final Map<String, (int, int, int, int)> _pendingDragSelections = {};
-  final Set<String> _drainingDragSelections = {};
+  final Map<String, int> _selectionDragEpoch = {};
+  final Map<String, (int, Future<void> Function())> _pendingDragSelectionOps = {};
+  final Map<String, int> _activeDragDrainEpoch = {};
+  Object? _focusedTerminalOwner;
+
+  bool get terminalHasFocus => _focusedTerminalOwner != null;
+
+  void setTerminalFocus(Object owner, bool focused) {
+    if (focused) {
+      _focusedTerminalOwner = owner;
+    } else if (identical(_focusedTerminalOwner, owner)) {
+      _focusedTerminalOwner = null;
+    }
+  }
 
   /// Optional override for opening external URLs (used in tests).
   Future<bool> Function(String url)? externalUrlOpener;
@@ -952,40 +964,64 @@ class WorkbenchController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> copyText(
+  Future<bool> copyText(
     String text, {
     ClipboardEntrySource source = ClipboardEntrySource.app,
     String? notice,
     bool recordHistory = true,
     bool preserveExistingSource = false,
+    String? replaceTransientText,
   }) async {
-    if (text.isEmpty) return;
+    if (text.isEmpty) return false;
+    _clipboardSyncTimer?.cancel();
+    _clipboardSyncTimer = null;
     final writer = clipboardWriter ?? _defaultClipboardWriter;
-    await writer(text);
-    if (_disposed) return;
+    var wrote = false;
+    const retryDelays = [
+      Duration(milliseconds: 25),
+      Duration(milliseconds: 50),
+    ];
+    for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        await writer(text);
+        wrote = true;
+        break;
+      } catch (_) {
+        if (attempt == retryDelays.length || _disposed) break;
+        await Future<void>.delayed(retryDelays[attempt]);
+      }
+    }
+    if (_disposed) return false;
+    if (!wrote) {
+      showNotice(strings.t('terminal.copyFailed'));
+      return false;
+    }
+    _clipboardSyncTimer?.cancel();
+    _clipboardSyncTimer = null;
     _lastSeenSystemClipboardText = text;
     if (recordHistory) {
       recordClipboardText(
         text,
         source: source,
         preserveExistingSource: preserveExistingSource,
+        replaceTransientText: replaceTransientText,
       );
     }
     if (notice != null && notice.isNotEmpty) {
       showNotice(notice);
     }
+    return true;
   }
 
   Future<bool> copyPendingOsc52(TerminalPaneState pane) async {
     final text = pane.pendingOsc52Text.value;
     if (text == null || text.isEmpty) return false;
     pane.pendingOsc52Text.value = null;
-    await copyText(
+    return copyText(
       text,
       source: ClipboardEntrySource.terminal,
-      notice: '已复制 ${text.length} 个字符',
+      notice: strings.copiedCharsNotice(text.length),
     );
-    return true;
   }
 
   void dismissPendingOsc52(TerminalPaneState pane) {
@@ -1027,6 +1063,7 @@ class WorkbenchController extends ChangeNotifier {
     ClipboardEntrySource source = ClipboardEntrySource.app,
     bool preserveExistingSource = false,
     DateTime? copiedAt,
+    String? replaceTransientText,
   }) {
     if (_disposed ||
         text.trim().isEmpty ||
@@ -1034,6 +1071,23 @@ class WorkbenchController extends ChangeNotifier {
       return null;
     }
     final now = copiedAt ?? DateTime.now();
+    if (replaceTransientText != null &&
+        replaceTransientText.isNotEmpty &&
+        replaceTransientText != text) {
+      final transientIdx = _clipboardHistory.indexWhere(
+        (e) =>
+            !e.pinned &&
+            e.source == source &&
+            e.text == replaceTransientText &&
+            now.difference(e.copiedAt).abs() <= const Duration(seconds: 2),
+      );
+      if (transientIdx >= 0) {
+        final removed = _clipboardHistory.removeAt(transientIdx);
+        if (selectedClipboardEntryId == removed.id) {
+          selectedClipboardEntryId = null;
+        }
+      }
+    }
     final existingIdx = _clipboardHistory.indexWhere((e) => e.text == text);
     late final ClipboardEntryModel entry;
     if (existingIdx >= 0) {
@@ -1366,23 +1420,13 @@ class WorkbenchController extends ChangeNotifier {
         if (pane != null && text != null && text.isNotEmpty) {
           if (preferences.terminalCopyMode == TerminalCopyMode.selectToCopy) {
             pane.pendingOsc52Text.value = null;
-            final writer = clipboardWriter;
-            if (writer != null) {
-              unawaited(
-                writer(text)
-                    .then((_) {
-                      if (!_disposed) {
-                        _lastSeenSystemClipboardText = text;
-                        recordClipboardText(
-                          text,
-                          source: ClipboardEntrySource.terminal,
-                        );
-                        showNotice('已复制 ${text.length} 个字符');
-                      }
-                    })
-                    .catchError((_) {}),
-              );
-            }
+            unawaited(
+              copyText(
+                text,
+                source: ClipboardEntrySource.terminal,
+                notice: strings.copiedCharsNotice(text.length),
+              ),
+            );
           } else {
             // In manual copy mode, never overwrite the system clipboard
             // automatically; buffer the tmux/OSC 52 selection so the user can
@@ -2591,9 +2635,7 @@ class WorkbenchController extends ChangeNotifier {
   Future<void> closePane(WorkspaceTabState tab, TerminalPaneState pane) async {
     final previousFocus = focusedPane;
     final sid = pane.sessionId;
-    _selectionChains.remove(sid);
-    _pendingDragSelections.remove(sid);
-    _drainingDragSelections.remove(sid);
+    _clearSelectionQueueState(sid);
     tab.panes.removeWhere((p) => p.paneId == pane.paneId);
     _passwordQueue.removeWhere((r) => r.retryPaneId == pane.paneId);
     _panesBySession.remove(pane.sessionId);
@@ -2642,9 +2684,7 @@ class WorkbenchController extends ChangeNotifier {
     var drawerCleared = false;
     for (final p in tab.panes) {
       _passwordQueue.removeWhere((r) => r.retryPaneId == p.paneId);
-      _selectionChains.remove(p.sessionId);
-      _pendingDragSelections.remove(p.sessionId);
-      _drainingDragSelections.remove(p.sessionId);
+      _clearSelectionQueueState(p.sessionId);
       _panesBySession.remove(p.sessionId);
       p.dispose();
       _removeTrust(p.sessionId);
@@ -2753,8 +2793,15 @@ class WorkbenchController extends ChangeNotifier {
       return Future.value();
     }
     pane._pendingInputBytes += byteCount;
+    final pendingSelection = clearSelection ? _selectionChains[sessionId] : null;
+    if (clearSelection) {
+      _bumpSelectionEpoch(sessionId);
+    }
     return pane._inputTail = pane._inputTail.then((_) async {
       try {
+        if (pendingSelection != null) {
+          await pendingSelection.catchError((_) {});
+        }
         if (_disposed ||
             _findPaneBySessionId(sessionId) != pane ||
             pane.state != 'running') {
@@ -2845,41 +2892,93 @@ class WorkbenchController extends ChangeNotifier {
         .catchError((_) {});
   }
 
-  Future<void> _enqueueSelectionOp(
-    String sessionId,
-    Future<void> Function() action,
-  ) {
-    final prev = _selectionChains[sessionId] ?? Future<void>.value();
-    final next = prev.catchError((_) {}).then((_) => action());
-    _selectionChains[sessionId] = next;
+  void _clearSelectionQueueState(String sessionId) {
+    _selectionChains.remove(sessionId);
+    _selectionDragEpoch.remove(sessionId);
+    _pendingDragSelectionOps.remove(sessionId);
+    _activeDragDrainEpoch.remove(sessionId);
+  }
+
+  int _bumpSelectionEpoch(String sessionId) {
+    final next = (_selectionDragEpoch[sessionId] ?? 0) + 1;
+    _selectionDragEpoch[sessionId] = next;
+    _pendingDragSelectionOps.remove(sessionId);
     return next;
   }
 
+  Future<T> _enqueueSelectionOp<T>(
+    String sessionId,
+    Future<T> Function() action,
+  ) {
+    final prev = _selectionChains[sessionId] ?? Future<void>.value();
+    final next = prev.catchError((_) {}).then((_) => action());
+    final tail = next.then<void>((_) {}, onError: (_) {});
+    _selectionChains[sessionId] = tail;
+    unawaited(
+      tail.whenComplete(() {
+        if (identical(_selectionChains[sessionId], tail)) {
+          _selectionChains.remove(sessionId);
+        }
+      }),
+    );
+    return next;
+  }
+
+  Future<void> _enqueueCoalescedSelectionOp(
+    String sessionId,
+    Future<void> Function() action,
+  ) {
+    final epoch = _selectionDragEpoch[sessionId] ?? 0;
+    _pendingDragSelectionOps[sessionId] = (epoch, action);
+    if (_activeDragDrainEpoch[sessionId] == epoch) {
+      return _selectionChains[sessionId] ?? Future<void>.value();
+    }
+    _activeDragDrainEpoch[sessionId] = epoch;
+    return _enqueueSelectionOp<void>(sessionId, () async {
+      try {
+        while (true) {
+          final pending = _pendingDragSelectionOps[sessionId];
+          if (pending == null || pending.$1 != epoch) break;
+          _pendingDragSelectionOps.remove(sessionId);
+          await pending.$2().catchError((_) {});
+        }
+      } finally {
+        if (_activeDragDrainEpoch[sessionId] == epoch) {
+          _activeDragDrainEpoch.remove(sessionId);
+        }
+      }
+    });
+  }
+
   Future<void> selectAllTerminal(String sessionId) {
-    _pendingDragSelections.remove(sessionId);
-    return _enqueueSelectionOp(sessionId, () async {
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<void>(sessionId, () async {
       await bridge
           .invoke('selectAllTerminal', {'sessionId': sessionId})
           .catchError((_) {});
     });
   }
 
-  Future<void> selectTerminalWord(String sessionId, int row, int col) {
-    _pendingDragSelections.remove(sessionId);
-    return _enqueueSelectionOp(sessionId, () async {
-      await bridge
-          .invoke('selectTerminalWord', {
-            'sessionId': sessionId,
-            'row': row,
-            'col': col,
-          })
-          .catchError((_) {});
+  Future<bool> selectTerminalWord(String sessionId, int row, int col) {
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<bool>(sessionId, () async {
+      try {
+        final raw = await bridge.invoke('selectTerminalWord', {
+          'sessionId': sessionId,
+          'row': row,
+          'col': col,
+        });
+        if (raw is Map && raw['selected'] == false) return false;
+        return true;
+      } catch (_) {
+        return false;
+      }
     });
   }
 
   Future<void> selectTerminalLine(String sessionId, int row) {
-    _pendingDragSelections.remove(sessionId);
-    return _enqueueSelectionOp(sessionId, () async {
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<void>(sessionId, () async {
       await bridge
           .invoke('selectTerminalLine', {'sessionId': sessionId, 'row': row})
           .catchError((_) {});
@@ -2893,58 +2992,76 @@ class WorkbenchController extends ChangeNotifier {
     int endRow,
     int endCol,
   ) {
-    _pendingDragSelections[sessionId] = (startRow, startCol, endRow, endCol);
-    if (_drainingDragSelections.contains(sessionId)) {
-      return _selectionChains[sessionId] ?? Future<void>.value();
+    return _enqueueCoalescedSelectionOp(sessionId, () async {
+      await bridge.invoke('setTerminalSelection', {
+        'sessionId': sessionId,
+        'startRow': startRow,
+        'startCol': startCol,
+        'endRow': endRow,
+        'endCol': endCol,
+      });
+    });
+  }
+
+  Future<bool> extendSelection(
+    String sessionId,
+    int row,
+    int col, {
+    bool coalesce = true,
+  }) {
+    if (coalesce) {
+      return _enqueueCoalescedSelectionOp(sessionId, () async {
+        await bridge.invoke('extendTerminalSelection', {
+          'sessionId': sessionId,
+          'row': row,
+          'col': col,
+        });
+      }).then((_) => true);
     }
-    _drainingDragSelections.add(sessionId);
-    return _enqueueSelectionOp(sessionId, () async {
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<bool>(sessionId, () async {
       try {
-        while (true) {
-          final next = _pendingDragSelections.remove(sessionId);
-          if (next == null) break;
-          await bridge
-              .invoke('setTerminalSelection', {
-                'sessionId': sessionId,
-                'startRow': next.$1,
-                'startCol': next.$2,
-                'endRow': next.$3,
-                'endCol': next.$4,
-              })
-              .catchError((_) {});
-        }
-      } finally {
-        _drainingDragSelections.remove(sessionId);
+        final raw = await bridge.invoke('extendTerminalSelection', {
+          'sessionId': sessionId,
+          'row': row,
+          'col': col,
+        });
+        if (raw is Map && raw['selected'] == false) return false;
+        return true;
+      } catch (_) {
+        return false;
       }
     });
   }
 
   Future<void> clearSelection(String sessionId) {
-    _pendingDragSelections.remove(sessionId);
-    return _enqueueSelectionOp(sessionId, () async {
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<void>(sessionId, () async {
       await bridge
           .invoke('clearTerminalSelection', {'sessionId': sessionId})
           .catchError((_) {});
     });
   }
 
-  Future<String> extractSelection(String sessionId) async {
+  Future<String> extractSelection(String sessionId) {
     final pane = _findPaneBySessionId(sessionId);
-    if (pane != null && pane.state != 'running' && pane.state != 'exited') {
-      return '';
+    if (pane != null &&
+        pane.state != 'running' &&
+        pane.state != 'exited' &&
+        pane.state != 'error') {
+      return Future.value('');
     }
-    final pending = _selectionChains[sessionId];
-    if (pending != null) {
-      await pending.catchError((_) {});
-    }
-    try {
-      final raw =
-          await bridge.invoke('extractSelection', {'sessionId': sessionId})
-              as Map<String, dynamic>;
-      return raw['text'] as String? ?? '';
-    } catch (_) {
-      return '';
-    }
+    _bumpSelectionEpoch(sessionId);
+    return _enqueueSelectionOp<String>(sessionId, () async {
+      try {
+        final raw =
+            await bridge.invoke('extractSelection', {'sessionId': sessionId})
+                as Map<String, dynamic>;
+        return raw['text'] as String? ?? '';
+      } catch (_) {
+        return '';
+      }
+    });
   }
 
   Future<TerminalLinkMatch?> getTerminalLinkAt(

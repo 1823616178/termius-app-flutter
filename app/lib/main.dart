@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
@@ -126,6 +127,8 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
   Timer? _trayAlertResetTimer;
   int _trayMenuAlertCount = 0;
   String? _panelSelection;
+  bool _panelSelectionChanged = false;
+  bool _panelPrimaryPointerDown = false;
   DisplayCornerInsets _displayCornerInsets = DisplayCornerInsets.zero;
 
   @override
@@ -479,10 +482,27 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
       _workspaceDrag.cancel();
       return KeyEventResult.handled;
     }
-    if (isDesktopPlatform && event.logicalKey == LogicalKeyboardKey.keyC) {
+    if (isDesktopPlatform && !widget.controller.terminalHasFocus) {
       final hw = HardwareKeyboard.instance;
+      final key = event.logicalKey;
+      final physicalKey = event.physicalKey;
+      final label = key.keyLabel;
+      final isDifferentAsciiLetter = label.length == 1 &&
+          ((label.codeUnitAt(0) >= 65 && label.codeUnitAt(0) <= 90) ||
+              (label.codeUnitAt(0) >= 97 && label.codeUnitAt(0) <= 122));
+      final isKeyC = key == LogicalKeyboardKey.keyC ||
+          (!isDifferentAsciiLetter && physicalKey == PhysicalKeyboardKey.keyC);
+      final isInsert = key == LogicalKeyboardKey.insert ||
+          physicalKey == PhysicalKeyboardKey.insert;
       final copyMod = Platform.isMacOS ? hw.isMetaPressed : hw.isControlPressed;
-      if (copyMod && !hw.isAltPressed) {
+      final isCopyChord = (copyMod && !hw.isAltPressed && isKeyC) ||
+          (!Platform.isMacOS &&
+              hw.isControlPressed &&
+              !hw.isShiftPressed &&
+              !hw.isAltPressed &&
+              !hw.isMetaPressed &&
+              isInsert);
+      if (isCopyChord) {
         widget.controller.scheduleDesktopClipboardSync();
       }
     }
@@ -1623,10 +1643,23 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
           );
           if (!ctrl.preferences.panelTypography.copyOnSelect) {
             _panelSelection = null;
+            _panelSelectionChanged = false;
+            _panelPrimaryPointerDown = false;
             return workbench;
           }
           return Listener(
+            onPointerDown: (event) {
+              _panelPrimaryPointerDown =
+                  (event.buttons & kPrimaryMouseButton) != 0 ||
+                  event.kind == PointerDeviceKind.touch;
+              _panelSelectionChanged = false;
+            },
             onPointerUp: (_) {
+              final shouldCopy =
+                  _panelPrimaryPointerDown && _panelSelectionChanged;
+              _panelPrimaryPointerDown = false;
+              _panelSelectionChanged = false;
+              if (!shouldCopy) return;
               final selection = _panelSelection;
               if (selection != null && selection.isNotEmpty) {
                 unawaited(
@@ -1634,9 +1667,18 @@ class _GraphiteOrbitAppState extends State<GraphiteOrbitApp>
                 );
               }
             },
+            onPointerCancel: (_) {
+              _panelPrimaryPointerDown = false;
+              _panelSelectionChanged = false;
+            },
             child: SelectionArea(
-              onSelectionChanged: (selection) =>
-                  _panelSelection = selection?.plainText,
+              onSelectionChanged: (selection) {
+                final next = selection?.plainText;
+                if (next != _panelSelection) {
+                  _panelSelection = next;
+                  _panelSelectionChanged = next != null && next.isNotEmpty;
+                }
+              },
               child: workbench,
             ),
           );

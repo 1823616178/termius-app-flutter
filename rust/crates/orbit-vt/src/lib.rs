@@ -14,7 +14,8 @@ pub type CwdChangeCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
@@ -375,6 +376,13 @@ fn is_plausible_posix_cwd(s: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, ' ' | '\t' | '"' | '\'' | ';' | '|' | '&'))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionKind {
+    Simple,
+    Word,
+    Line,
+}
+
 struct InnerState {
     term: Term<OrbitEventProxy>,
     processor: Processor,
@@ -382,6 +390,8 @@ struct InnerState {
     palette: TerminalPalette,
     min_contrast: f32,
     selection: Option<SelectionSpan>,
+    selection_anchor: Option<(CellCoord, CellCoord)>,
+    selection_kind: SelectionKind,
     history: Option<Arc<search::SearchImage>>,
     content_revision: u64,
     layout_revision: u64,
@@ -394,6 +404,119 @@ struct InnerState {
     cached_query: Option<SearchQuery>,
     search_matches: Vec<SearchMatch>,
     active_search: Option<usize>,
+}
+
+impl InnerState {
+    fn clamp_coord(&self, coord: CellCoord) -> CellCoord {
+        let top = self.term.topmost_line().0;
+        let bottom = self.term.bottommost_line().0;
+        let last_col = self.term.columns().saturating_sub(1);
+        CellCoord {
+            line: coord.line.clamp(top, bottom),
+            col: coord.col.min(last_col),
+        }
+    }
+
+    fn snap_ordered_span(&self, raw_a: CellCoord, raw_b: CellCoord) -> SelectionSpan {
+        let cols = self.term.columns();
+        let a0 = self.clamp_coord(raw_a);
+        let b0 = self.clamp_coord(raw_b);
+        let (mut a, mut b) = if (a0.line, a0.col) <= (b0.line, b0.col) {
+            (a0, b0)
+        } else {
+            (b0, a0)
+        };
+        if cols > 0 {
+            let grid = self.term.grid();
+            let start_flags = grid[Line(a.line)][Column(a.col)].flags;
+            if start_flags.contains(CellFlags::WIDE_CHAR_SPACER) && a.col > 0 {
+                a.col -= 1;
+            }
+            let end_flags = grid[Line(b.line)][Column(b.col)].flags;
+            if end_flags.contains(CellFlags::WIDE_CHAR) && b.col + 1 < cols {
+                b.col += 1;
+            }
+        }
+        SelectionSpan { start: a, end: b }
+    }
+
+    fn set_selection_state(
+        &mut self,
+        span: Option<SelectionSpan>,
+        anchor: Option<(CellCoord, CellCoord)>,
+        kind: SelectionKind,
+    ) {
+        self.selection = span;
+        self.selection_anchor = anchor;
+        self.selection_kind = kind;
+        self.term.selection = span.map(|s| {
+            let (a, b) = s.ordered();
+            let mut sel = Selection::new(
+                SelectionType::Simple,
+                Point::new(Line(a.line), Column(a.col)),
+                Side::Left,
+            );
+            sel.update(Point::new(Line(b.line), Column(b.col)), Side::Right);
+            sel
+        });
+    }
+
+    fn clear_selection_state(&mut self) -> bool {
+        let had = self.selection.take().is_some();
+        self.selection_anchor = None;
+        self.selection_kind = SelectionKind::Simple;
+        self.term.selection = None;
+        had
+    }
+
+    fn sync_selection_after_advance(&mut self, prev_span: Option<SelectionSpan>) {
+        let Some(prev) = prev_span else {
+            return;
+        };
+        let next = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term))
+            .map(|r| SelectionSpan {
+                start: CellCoord {
+                    line: r.start.line.0,
+                    col: r.start.column.0,
+                },
+                end: CellCoord {
+                    line: r.end.line.0,
+                    col: r.end.column.0,
+                },
+            });
+        let Some(next_span) = next else {
+            self.selection = None;
+            self.selection_anchor = None;
+            self.selection_kind = SelectionKind::Simple;
+            self.term.selection = None;
+            return;
+        };
+        let (prev_a, prev_b) = prev.ordered();
+        let top = self.term.topmost_line().0;
+        let delta = if next_span.start.line == top && next_span.end.line > top {
+            next_span.end.line - prev_b.line
+        } else {
+            next_span.start.line - prev_a.line
+        };
+        self.selection = Some(next_span);
+        if delta != 0 {
+            if let Some((a, b)) = self.selection_anchor {
+                let shifted_a = self.clamp_coord(CellCoord {
+                    line: a.line.saturating_add(delta),
+                    col: a.col,
+                });
+                let shifted_b = self.clamp_coord(CellCoord {
+                    line: b.line.saturating_add(delta),
+                    col: b.col,
+                });
+                self.selection_anchor = Some((shifted_a, shifted_b));
+            }
+        }
+    }
 }
 
 /// Thread-safe headless terminal state machine decoupled from Flutter UI.
@@ -449,6 +572,8 @@ impl HeadlessTerminal {
                 palette: appearance.palette,
                 min_contrast: appearance.minimum_contrast,
                 selection: None,
+                selection_anchor: None,
+                selection_kind: SelectionKind::Simple,
                 history: None,
                 content_revision: 0,
                 layout_revision: 0,
@@ -564,6 +689,7 @@ impl HeadlessTerminal {
             let synced_before = state.processor.sync_bytes_count();
             let alternate = state.term.mode().contains(TermMode::ALT_SCREEN);
             let prev_osc7 = state.osc7.cwd.clone();
+            let prev_selection = state.selection;
 
             let InnerState {
                 ref mut term,
@@ -591,6 +717,7 @@ impl HeadlessTerminal {
                 if alternate != state.term.mode().contains(TermMode::ALT_SCREEN) {
                     state.invalidate_search();
                 }
+                state.sync_selection_after_advance(prev_selection);
                 state.content_revision = state.content_revision.wrapping_add(1);
                 state.cached_query = None;
                 state.history = None;
@@ -634,6 +761,7 @@ impl HeadlessTerminal {
             return None;
         }
         let alternate = state.term.mode().contains(TermMode::ALT_SCREEN);
+        let prev_selection = state.selection;
         let InnerState {
             ref mut term,
             ref mut processor,
@@ -643,6 +771,7 @@ impl HeadlessTerminal {
         if alternate != state.term.mode().contains(TermMode::ALT_SCREEN) {
             state.invalidate_search();
         }
+        state.sync_selection_after_advance(prev_selection);
         state.content_revision = state.content_revision.wrapping_add(1);
         state.cached_query = None;
         state.history = None;
@@ -665,7 +794,7 @@ impl HeadlessTerminal {
         }
         state.term.resize(size);
         state.invalidate_search();
-        state.selection = None;
+        state.clear_selection_state();
         state.damage_base = 0;
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
@@ -691,7 +820,7 @@ impl HeadlessTerminal {
     pub fn prepare_for_input(&self, clear_selection: bool, scroll_to_bottom: bool) -> Option<u64> {
         let mut state = self.inner.lock();
         let mut changed = false;
-        if clear_selection && state.selection.take().is_some() {
+        if clear_selection && state.clear_selection_state() {
             changed = true;
         }
         if scroll_to_bottom && state.term.grid().display_offset() > 0 {
@@ -715,7 +844,7 @@ impl HeadlessTerminal {
         // restore DECTCEM cursor visibility in case an interrupted TUI left it hidden.
         processor.stop_sync(term);
         processor.advance(term, b"\x1b[2J\x1b[3J\x1b[H\x1b[?25h");
-        state.selection = None;
+        state.clear_selection_state();
         state.damage_base = 0;
         state.invalidate_search();
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
@@ -736,7 +865,7 @@ impl HeadlessTerminal {
             b"\x1b[!p\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0 q",
         );
         term.scroll_display(Scroll::Bottom);
-        state.selection = None;
+        state.clear_selection_state();
         state.damage_base = 0;
         state.invalidate_search();
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
@@ -751,25 +880,120 @@ impl HeadlessTerminal {
     ) -> u64 {
         let mut state = self.inner.lock();
         let offset = state.term.grid().display_offset() as i32;
-        let cols = state.term.columns().saturating_sub(1);
-        let selection = SelectionSpan {
-            start: CellCoord {
-                line: start_row - offset,
-                col: start_col.min(cols),
-            },
-            end: CellCoord {
-                line: end_row - offset,
-                col: end_col.min(cols),
+        let raw_start = CellCoord {
+            line: start_row - offset,
+            col: start_col,
+        };
+        let raw_end = CellCoord {
+            line: end_row - offset,
+            col: end_col,
+        };
+        let selection = state.snap_ordered_span(raw_start, raw_end);
+        let anchor_span = state.snap_ordered_span(raw_start, raw_start);
+        let anchor = (anchor_span.start, anchor_span.end);
+        if state.selection == Some(selection)
+            && state.selection_anchor == Some(anchor)
+            && state.selection_kind == SelectionKind::Simple
+        {
+            return self.generation();
+        }
+        state.set_selection_state(Some(selection), Some(anchor), SelectionKind::Simple);
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Extends the active selection from its stored grid-space anchor to `(viewport_row, col)`.
+    /// Preserves the anchor across scrollback changes and live output scrolling, and honors
+    /// word/line selection granularity when extending a double-click or triple-click selection.
+    /// Returns `(has_selection, Some(new_generation))` when the selection changed.
+    pub fn extend_viewport_selection(&self, viewport_row: i32, col: usize) -> (bool, Option<u64>) {
+        let mut state = self.inner.lock();
+        let cols = state.term.columns();
+        if cols == 0 {
+            return (false, None);
+        }
+        let anchor = match state.selection_anchor {
+            Some(a) => a,
+            None => match state.selection {
+                Some(s) => {
+                    let (a, _) = s.ordered();
+                    (a, a)
+                }
+                None => return (false, None),
             },
         };
-        if state.selection == Some(selection) { return self.generation(); }
-        state.selection = Some(selection);
-        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+        let offset = state.term.grid().display_offset() as i32;
+        let target = state.clamp_coord(CellCoord {
+            line: viewport_row - offset,
+            col,
+        });
+        let kind = state.selection_kind;
+        let next = match kind {
+            SelectionKind::Simple => {
+                let (anchor_start, anchor_end) = anchor;
+                if (target.line, target.col) < (anchor_start.line, anchor_start.col) {
+                    state.snap_ordered_span(target, anchor_end)
+                } else if (target.line, target.col) > (anchor_end.line, anchor_end.col) {
+                    state.snap_ordered_span(anchor_start, target)
+                } else {
+                    state.snap_ordered_span(anchor_start, anchor_end)
+                }
+            }
+            SelectionKind::Word => {
+                let (t_start, t_end) = word_span_at_locked(&state, target.line, target.col)
+                    .unwrap_or_else(|| {
+                        let single = state.snap_ordered_span(target, target);
+                        (single.start, single.end)
+                    });
+                let min_coord = if (anchor.0.line, anchor.0.col) <= (t_start.line, t_start.col) {
+                    anchor.0
+                } else {
+                    t_start
+                };
+                let max_coord = if (anchor.1.line, anchor.1.col) >= (t_end.line, t_end.col) {
+                    anchor.1
+                } else {
+                    t_end
+                };
+                state.snap_ordered_span(min_coord, max_coord)
+            }
+            SelectionKind::Line => {
+                let (first_line, last_line) = logical_line_range(&state, target.line);
+                let l_start = CellCoord {
+                    line: first_line,
+                    col: 0,
+                };
+                let l_end = CellCoord {
+                    line: last_line,
+                    col: cols.saturating_sub(1),
+                };
+                let min_coord = if (anchor.0.line, anchor.0.col) <= (l_start.line, l_start.col) {
+                    anchor.0
+                } else {
+                    l_start
+                };
+                let max_coord = if (anchor.1.line, anchor.1.col) >= (l_end.line, l_end.col) {
+                    anchor.1
+                } else {
+                    l_end
+                };
+                SelectionSpan {
+                    start: min_coord,
+                    end: max_coord,
+                }
+            }
+        };
+        if state.selection == Some(next) {
+            return (true, None);
+        }
+        state.set_selection_state(Some(next), Some(anchor), kind);
+        (true, Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1))
     }
 
     pub fn clear_selection(&self) -> Option<u64> {
         let mut state = self.inner.lock();
-        state.selection.take()?;
+        if !state.clear_selection_state() {
+            return None;
+        }
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -805,17 +1029,21 @@ impl HeadlessTerminal {
         let top = state.term.topmost_line().0;
         let bottom = state.term.bottommost_line().0;
         let last_col = state.term.columns().saturating_sub(1);
-        state.selection = Some(SelectionSpan {
-            start: CellCoord { line: top, col: 0 },
-            end: CellCoord {
-                line: bottom,
-                col: last_col,
-            },
-        });
+        let start = CellCoord { line: top, col: 0 };
+        let end = CellCoord {
+            line: bottom,
+            col: last_col,
+        };
+        state.set_selection_state(
+            Some(SelectionSpan { start, end }),
+            Some((start, start)),
+            SelectionKind::Simple,
+        );
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Selects the semantic word (or full detected link) at the given viewport cell.
+    /// Returns `None` when the clicked cell is blank whitespace so empty bars are never selected.
     pub fn select_word_at(&self, viewport_row: i32, col: usize) -> Option<u64> {
         let mut state = self.inner.lock();
         let cols = state.term.columns();
@@ -826,53 +1054,20 @@ impl HeadlessTerminal {
         let top = state.term.topmost_line().0;
         let bottom = state.term.bottommost_line().0;
         let line_idx = (viewport_row - offset).clamp(top, bottom);
-        let mut col = col.min(cols - 1);
-        {
-            let grid = state.term.grid();
-            let cell = &grid[Line(line_idx)][Column(col)];
-            if (cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER))
-                && col > 0
-            {
-                col -= 1;
+        let col = col.min(cols - 1);
+
+        let Some((raw_start, raw_end)) = word_span_at_locked(&state, line_idx, col) else {
+            if state.clear_selection_state() {
+                self.generation.fetch_add(1, Ordering::AcqRel);
             }
-        }
-
-        // If double-clicking inside an explicit OSC 8 link or detected URL, select the full link.
-        if let Some((_, start, end)) = find_link_coords_locked(&state, line_idx, col) {
-            state.selection = Some(SelectionSpan { start, end });
-            return Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1);
-        }
-
-        let (first_line, last_line) = logical_line_range(&state, line_idx);
-        let logical = flatten_logical_line(&state, first_line, last_line);
-        let target_idx = logical.index_at(line_idx, col)?;
-        let target_char = logical.chars[target_idx].ch;
-        let target_class = word_char_class(target_char);
-
-        let mut start_idx = target_idx;
-        while start_idx > 0 && same_word_class(logical.chars[start_idx - 1].ch, target_char, target_class) {
-            start_idx -= 1;
-        }
-        let mut end_idx = target_idx;
-        while end_idx + 1 < logical.chars.len()
-            && same_word_class(logical.chars[end_idx + 1].ch, target_char, target_class)
-        {
-            end_idx += 1;
-        }
-
-        let first = logical.chars[start_idx];
-        let last = logical.chars[end_idx];
-        state.selection = Some(SelectionSpan {
-            start: CellCoord {
-                line: first.line,
-                col: first.start_col,
-            },
-            end: CellCoord {
-                line: last.line,
-                col: last.end_col,
-            },
-        });
+            return None;
+        };
+        let span = state.snap_ordered_span(raw_start, raw_end);
+        state.set_selection_state(
+            Some(span),
+            Some((span.start, span.end)),
+            SelectionKind::Word,
+        );
         Some(self.generation.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -886,16 +1081,19 @@ impl HeadlessTerminal {
         let line_idx = (viewport_row - offset).clamp(top, bottom);
         let (first_line, last_line) = logical_line_range(&state, line_idx);
         let last_col = cols.saturating_sub(1);
-        state.selection = Some(SelectionSpan {
-            start: CellCoord {
-                line: first_line,
-                col: 0,
-            },
-            end: CellCoord {
-                line: last_line,
-                col: last_col,
-            },
-        });
+        let start = CellCoord {
+            line: first_line,
+            col: 0,
+        };
+        let end = CellCoord {
+            line: last_line,
+            col: last_col,
+        };
+        state.set_selection_state(
+            Some(SelectionSpan { start, end }),
+            Some((start, end)),
+            SelectionKind::Line,
+        );
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -1469,7 +1667,7 @@ fn logical_line_range(state: &InnerState, line_idx: i32) -> (i32, i32) {
     let grid = state.term.grid();
 
     let mut first = line_idx.clamp(top, bottom);
-    let min_first = (first - 32).max(top);
+    let min_first = (first - 256).max(top);
     while first > min_first
         && grid[Line(first - 1)][Column(last_col)]
             .flags
@@ -1479,7 +1677,7 @@ fn logical_line_range(state: &InnerState, line_idx: i32) -> (i32, i32) {
     }
 
     let mut last = line_idx.clamp(top, bottom);
-    let max_last = (last + 32).min(bottom);
+    let max_last = (last + 256).min(bottom);
     while last < max_last
         && grid[Line(last)][Column(last_col)]
             .flags
@@ -1718,6 +1916,68 @@ fn find_link_coords_locked(
     }
 
     None
+}
+
+fn word_span_at_locked(
+    state: &InnerState,
+    line_idx: i32,
+    col: usize,
+) -> Option<(CellCoord, CellCoord)> {
+    let cols = state.term.columns();
+    if cols == 0 {
+        return None;
+    }
+    let mut col = col.min(cols - 1);
+    {
+        let grid = state.term.grid();
+        let cell = &grid[Line(line_idx)][Column(col)];
+        if (cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(CellFlags::LEADING_WIDE_CHAR_SPACER))
+            && col > 0
+        {
+            col -= 1;
+        }
+    }
+
+    // If double-clicking inside an explicit OSC 8 link or detected URL, select the full link.
+    if let Some((_, start, end)) = find_link_coords_locked(state, line_idx, col) {
+        return Some((start, end));
+    }
+
+    let (first_line, last_line) = logical_line_range(state, line_idx);
+    let logical = flatten_logical_line(state, first_line, last_line);
+    let target_idx = logical.index_at(line_idx, col)?;
+    let target_char = logical.chars[target_idx].ch;
+    let target_class = word_char_class(target_char);
+    if target_class == WordClass::Whitespace {
+        return None;
+    }
+
+    let mut start_idx = target_idx;
+    while start_idx > 0
+        && same_word_class(logical.chars[start_idx - 1].ch, target_char, target_class)
+    {
+        start_idx -= 1;
+    }
+    let mut end_idx = target_idx;
+    while end_idx + 1 < logical.chars.len()
+        && same_word_class(logical.chars[end_idx + 1].ch, target_char, target_class)
+    {
+        end_idx += 1;
+    }
+
+    let first = logical.chars[start_idx];
+    let last = logical.chars[end_idx];
+    Some((
+        CellCoord {
+            line: first.line,
+            col: first.start_col,
+        },
+        CellCoord {
+            line: last.line,
+            col: last.end_col,
+        },
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2368,5 +2628,135 @@ mod tests {
         let resized_gen = vt.resize_if_changed(44, 12);
         assert!(resized_gen.is_some());
         assert!(resized_gen.unwrap() > gen_before);
+    }
+
+    #[test]
+    fn selection_snaps_wide_cjk_boundaries_without_dropping_chars() {
+        let vt = HeadlessTerminal::new(20, 4, TerminalAppearance::from_theme("orbit-vivid"), None);
+        vt.advance("你好世界abc\r\n".as_bytes());
+
+        // Start on right half (WIDE_CHAR_SPACER, col 1) of '你' and end on left half (col 4) of '世'.
+        vt.set_viewport_selection(0, 1, 0, 4);
+        assert_eq!(vt.extract_selection_text(), "你好世");
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let is_selected = |col: usize| -> bool {
+            let off = SNAPSHOT_HEADER_BYTES + col * SNAPSHOT_CELL_BYTES;
+            let flags = u16::from_le_bytes(snap[off + 12..off + 14].try_into().unwrap());
+            (flags & FLAG_SELECTED) != 0
+        };
+        for col in 0..=5 {
+            assert!(is_selected(col), "col {col} must be highlighted as part of wide CJK span");
+        }
+        assert!(!is_selected(6));
+
+        // Reverse drag right-to-left ending on spacer col 1 must still include '你'.
+        vt.set_viewport_selection(0, 5, 0, 1);
+        assert_eq!(vt.extract_selection_text(), "你好世");
+
+        // Single-cell selection on right half of '你' snaps to the full wide glyph.
+        vt.set_viewport_selection(0, 1, 0, 1);
+        assert_eq!(vt.extract_selection_text(), "你");
+    }
+
+    #[test]
+    fn selection_tracks_live_scrollback_and_clears_on_alt_screen() {
+        let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("orbit-vivid"), None);
+        for i in 0..6 {
+            vt.advance(format!("LINE_{i:02}\r\n").as_bytes());
+        }
+        // Row 0 currently holds LINE_01 (after 6 newlines on 6-row screen, LINE_00 scrolled to -1).
+        let row0_before = {
+            vt.set_viewport_selection(0, 0, 0, 6);
+            vt.extract_selection_text()
+        };
+        assert_eq!(row0_before, "LINE_01");
+
+        // Stream 5 more lines -> LINE_01 scrolls up 5 rows into scrollback.
+        for i in 6..11 {
+            vt.advance(format!("LINE_{i:02}\r\n").as_bytes());
+        }
+        assert_eq!(
+            vt.extract_selection_text(),
+            "LINE_01",
+            "selection must rotate with scrolled output instead of copying newer text"
+        );
+
+        let read_flags = |snap: &[u8]| u16::from_le_bytes(snap[26..28].try_into().unwrap());
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        assert_ne!(read_flags(&snap) & MODE_HAS_SELECTION, 0);
+
+        // Entering alternate screen clears main-screen selection.
+        vt.advance(b"\x1b[?1049h\x1b[HALT_TEXT");
+        assert_eq!(vt.extract_selection_text(), "");
+        let alt_snap = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(read_flags(&alt_snap) & MODE_HAS_SELECTION, 0);
+
+        // Selecting inside alt screen and exiting alt screen clears alt selection too.
+        vt.set_viewport_selection(0, 0, 0, 7);
+        assert_eq!(vt.extract_selection_text(), "ALT_TEXT");
+        vt.advance(b"\x1b[?1049l");
+        assert_eq!(vt.extract_selection_text(), "");
+        let back_snap = vt.encode_viewport_snapshot(0).unwrap();
+        assert_eq!(read_flags(&back_snap) & MODE_HAS_SELECTION, 0);
+    }
+
+    #[test]
+    fn extend_viewport_selection_preserves_anchor_across_scroll_and_word_line_modes() {
+        let vt = HeadlessTerminal::new(32, 6, TerminalAppearance::from_theme("orbit-vivid"), None);
+        for i in 0..20 {
+            vt.advance(format!("row_{i:02}\r\n").as_bytes());
+        }
+        // Viewport bottom shows row_15..row_19 on rows 0..4 (row 5 is empty prompt line).
+        // Start drag at end of row_19 (col 5) so anchor is at (4, 5), then scroll up 5 lines
+        // and extend upward to viewport row 2 (row_12, col 0).
+        vt.set_viewport_selection(4, 5, 4, 0);
+        assert_eq!(vt.extract_selection_text(), "row_19");
+
+        vt.scroll(5);
+        let (has_sel, gen) = vt.extend_viewport_selection(2, 0);
+        assert!(has_sel);
+        assert!(gen.is_some());
+        let cross_screen = vt.extract_selection_text();
+        assert!(cross_screen.starts_with("row_12\n"), "got: {cross_screen:?}");
+        assert!(cross_screen.ends_with("row_19"), "got: {cross_screen:?}");
+
+        // Word-mode drag extension from middle word right and left.
+        vt.clear();
+        vt.advance(b"alpha beta gamma\r\nsecond line\r\nthird line");
+        assert!(vt.select_word_at(0, 7).is_some());
+        assert_eq!(vt.extract_selection_text(), "beta");
+        assert!(vt.extend_viewport_selection(0, 12).0);
+        assert_eq!(vt.extract_selection_text(), "beta gamma");
+        assert!(vt.extend_viewport_selection(0, 1).0);
+        assert_eq!(vt.extract_selection_text(), "alpha beta");
+
+        // Line-mode drag extension across multiple lines.
+        vt.select_line_at(0);
+        assert_eq!(vt.extract_selection_text(), "alpha beta gamma");
+        assert!(vt.extend_viewport_selection(2, 0).0);
+        assert_eq!(
+            vt.extract_selection_text(),
+            "alpha beta gamma\nsecond line\nthird line"
+        );
+    }
+
+    #[test]
+    fn select_word_ignores_blank_space_and_select_line_handles_long_wrapped_lines() {
+        let vt = HeadlessTerminal::new(10, 8, TerminalAppearance::from_theme("orbit-vivid"), None);
+        vt.advance(b"hi        \r\n");
+
+        // Double-clicking trailing blank space returns None and leaves no active selection.
+        assert!(vt.select_word_at(0, 6).is_none());
+        assert_eq!(vt.extract_selection_text(), "");
+        let snap = vt.encode_viewport_snapshot(0).unwrap();
+        let mode_flags = u16::from_le_bytes(snap[26..28].try_into().unwrap());
+        assert_eq!(mode_flags & MODE_HAS_SELECTION, 0);
+
+        // Long wrapped line spanning 45 rows (> old 32-row cap) is selected intact.
+        vt.clear();
+        let payload = "A".repeat(450);
+        vt.advance(payload.as_bytes());
+        vt.select_line_at(7);
+        assert_eq!(vt.extract_selection_text(), payload);
     }
 }
