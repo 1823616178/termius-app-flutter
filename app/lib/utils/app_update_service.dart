@@ -300,6 +300,7 @@ class _ParsedSemVer {
 AppReleaseAsset? selectPlatformReleaseAsset(
   List<AppReleaseAsset> assets, {
   String? operatingSystem,
+  String? platformVersion,
 }) {
   if (assets.isEmpty) return null;
   final os = (operatingSystem ?? Platform.operatingSystem).toLowerCase();
@@ -352,9 +353,27 @@ AppReleaseAsset? selectPlatformReleaseAsset(
   }
 
   if (os == 'android') {
-    return assets
+    final apks = assets
         .where((a) => a.name.toLowerCase().endsWith('.apk'))
-        .firstOrNull;
+        .toList(growable: false);
+    if (apks.isEmpty) return null;
+    final version = (platformVersion ?? Platform.version).toLowerCase();
+    final isX64 = version.contains('x64') || version.contains('x86_64');
+    bool matchesArch(AppReleaseAsset a) {
+      final lower = a.name.toLowerCase();
+      if (isX64) {
+        return (lower.contains('x86_64') || lower.contains('x64')) &&
+            !lower.contains('arm64');
+      }
+      return lower.contains('arm64-v8a') ||
+          (lower.contains('arm64') && !lower.contains('x86_64'));
+    }
+
+    return apks.where(matchesArch).firstOrNull ??
+        apks
+            .where((a) => a.name.toLowerCase().contains('arm64'))
+            .firstOrNull ??
+        apks.first;
   }
 
   if (os == 'macos') {

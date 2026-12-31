@@ -117,6 +117,34 @@ void main() {
         selectPlatformReleaseAsset(assets, operatingSystem: 'android')?.name,
         'app-release.apk',
       );
+      const splitAndroidAssets = [
+        AppReleaseAsset(
+          name: 'Graphite-Orbit-2.2.2-android-x86_64.apk',
+          downloadUrl: 'https://example.com/android-x86_64.apk',
+          size: 1000,
+        ),
+        AppReleaseAsset(
+          name: 'Graphite-Orbit-2.2.2-android-arm64-v8a.apk',
+          downloadUrl: 'https://example.com/android-arm64-v8a.apk',
+          size: 1000,
+        ),
+      ];
+      expect(
+        selectPlatformReleaseAsset(
+          splitAndroidAssets,
+          operatingSystem: 'android',
+          platformVersion: '3.10.4 (stable) on "android_arm64"',
+        )?.name,
+        'Graphite-Orbit-2.2.2-android-arm64-v8a.apk',
+      );
+      expect(
+        selectPlatformReleaseAsset(
+          splitAndroidAssets,
+          operatingSystem: 'android',
+          platformVersion: '3.10.4 (stable) on "android_x64"',
+        )?.name,
+        'Graphite-Orbit-2.2.2-android-x86_64.apk',
+      );
       expect(
         selectPlatformReleaseAsset(assets, operatingSystem: 'macos')?.name,
         'Graphite-Orbit-1.2.0.dmg',

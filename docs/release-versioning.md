@@ -35,5 +35,5 @@ be updated by later releases:
   development hosts.
 
 Both Android CI workflows use arm64-v8a and x86_64, and apply 16 KiB ELF page
-alignment for Android 15 and newer devices. They produce both an APK and an
-AAB for Play Console submission.
+alignment for Android 15 and newer devices. They produce split per-ABI APKs
+(`arm64-v8a` and `x86_64`) and an arm64/x86_64 AAB for Play Console submission.

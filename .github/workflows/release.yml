@@ -233,22 +233,37 @@ jobs:
         working-directory: app
         run: bash scripts/build_android_rust.sh --abis arm64-v8a,x86_64 --profile release --clean-jni
 
-      - name: Build Android APK and App Bundle
+      - name: Build Android APKs and App Bundle
         working-directory: app
         env:
           BUILD_VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          BUILD_REPO: ${{ github.repository }}
         run: |
-          flutter build apk --release --target-platform android-arm64,android-x64 \
-            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER"
+          set -Eeuo pipefail
+          flutter build apk --release --split-per-abi \
+            --target-platform android-arm64,android-x64 \
+            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER" \
+            --dart-define="ORBIT_APP_VERSION=$BUILD_VERSION" \
+            --dart-define="ORBIT_UPDATE_REPO=$BUILD_REPO"
           flutter build appbundle --release \
-            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER"
+            --target-platform android-arm64,android-x64 \
+            --build-name "$BUILD_VERSION" --build-number "$BUILD_NUMBER" \
+            --dart-define="ORBIT_APP_VERSION=$BUILD_VERSION" \
+            --dart-define="ORBIT_UPDATE_REPO=$BUILD_REPO"
           mkdir -p build/release-packages
-          cp build/app/outputs/flutter-apk/app-release.apk \
-            "build/release-packages/Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.apk"
-          cp build/app/outputs/bundle/release/app-release.aab \
-            "build/release-packages/Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.aab"
-          (cd build/release-packages && sha256sum ./* > "Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.sha256")
+          arm64_apk="Graphite-Orbit-$BUILD_VERSION-android-arm64-v8a.apk"
+          x64_apk="Graphite-Orbit-$BUILD_VERSION-android-x86_64.apk"
+          aab="Graphite-Orbit-$BUILD_VERSION-android-arm64-x86_64.aab"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "build/release-packages/$arm64_apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "build/release-packages/$x64_apk"
+          cp build/app/outputs/bundle/release/app-release.aab "build/release-packages/$aab"
+          (
+            cd build/release-packages
+            sha256sum "$arm64_apk" > "$arm64_apk.sha256"
+            sha256sum "$x64_apk" > "$x64_apk.sha256"
+            sha256sum "$aab" > "$aab.sha256"
+          )
 
       - name: Upload Android packages
         uses: actions/upload-artifact@v4
