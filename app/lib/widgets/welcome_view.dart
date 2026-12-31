@@ -30,6 +30,7 @@ class WorkspaceWelcomeView extends StatefulWidget {
 class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
   final _quickCtrl = TextEditingController();
   String? _quickError;
+  bool _catExpanded = false;
 
   @override
   void dispose() {
@@ -80,12 +81,18 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = widget.compactShell || constraints.maxWidth < 640;
+        const catGap = 8.0;
+        const minDesktopMargin = SwordCat.collapsedWidth + catGap;
         final margin = ((constraints.maxWidth - 820) / 2).clamp(
-          compact ? 14.0 : 40.0,
+          compact ? 14.0 : minDesktopMargin,
           double.infinity,
         );
-        const petSpace = SwordCat.expandedWidth + 8;
-        final titleInset = (petSpace - margin).clamp(0.0, petSpace);
+        final catMotionEnabled =
+            !OrbitMotion.reduced(context) &&
+            TickerMode.valuesOf(context).enabled;
+        final catToggleDuration = catMotionEnabled
+            ? SwordCat.toggleDuration
+            : Duration.zero;
         return Container(
           color: c.appBg,
           alignment: compact ? Alignment.topCenter : Alignment.center,
@@ -95,6 +102,12 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
               label: s.t('welcome.pet'),
               typing: _quickCtrl.text.isNotEmpty,
               invalid: _quickError != null,
+              initialExpanded: _catExpanded,
+              onExpandedChanged: (expanded) {
+                if (_catExpanded != expanded) {
+                  setState(() => _catExpanded = expanded);
+                }
+              },
             ),
             child: Padding(
               padding: EdgeInsets.symmetric(horizontal: margin),
@@ -104,60 +117,82 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                   if (!compact)
                     Row(
                       children: [
-                        SizedBox(
-                          width: titleInset,
-                          height: SwordCat.height + 20,
+                        TweenAnimationBuilder<double>(
+                          tween: Tween(end: _catExpanded ? 1.0 : 0.0),
+                          duration: catToggleDuration,
+                          curve: SwordCat.toggleCurve,
+                          builder: (context, reveal, _) {
+                            final petSpace =
+                                SwordCat.widthForReveal(reveal) + catGap;
+                            final titleInset = (petSpace - margin).clamp(
+                              0.0,
+                              SwordCat.expandedWidth + catGap,
+                            );
+                            return SizedBox(
+                              width: titleInset,
+                              height: SwordCat.height,
+                            );
+                          },
                         ),
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(8),
-                            gradient: LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [c.surface2, c.surfaceChrome],
-                            ),
-                            border: Border.all(color: c.accentPrimaryRing),
-                            boxShadow: [
-                              BoxShadow(
-                                color: c.accentPrimary.withValues(alpha: 0.14),
-                                blurRadius: 12,
-                                offset: const Offset(0, 5),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Container(
+                            key: const ValueKey('welcome-brand-icon'),
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(8),
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [c.surface2, c.surfaceChrome],
                               ),
-                            ],
-                          ),
-                          child: Icon(
-                            LucideIcons.terminal,
-                            color: c.accentPrimary,
-                            size: 22,
+                              border: Border.all(color: c.accentPrimaryRing),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: c.accentPrimary.withValues(
+                                    alpha: 0.14,
+                                  ),
+                                  blurRadius: 12,
+                                  offset: const Offset(0, 5),
+                                ),
+                              ],
+                            ),
+                            child: Icon(
+                              LucideIcons.terminal,
+                              color: c.accentPrimary,
+                              size: 22,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 14),
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                s.t('app.name'),
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.titleLarge?.copyWith(fontSize: 22),
-                              ),
-                              Text(
-                                s.t('welcome.subtitle'),
-                                style: TextStyle(
-                                  color: c.textMuted,
-                                  fontSize: 12.5,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  s.t('app.name'),
+                                  style: Theme.of(context).textTheme.titleLarge
+                                      ?.copyWith(fontSize: 22),
                                 ),
-                              ),
-                            ],
+                                Text(
+                                  s.t('welcome.subtitle'),
+                                  style: TextStyle(
+                                    color: c.textMuted,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ],
                     ),
                   // Quick Connect Bar
                   Container(
+                    key: const ValueKey('welcome-quick-connect'),
                     padding: compact
                         ? const EdgeInsets.fromLTRB(12, 4, 12, 14)
                         : const EdgeInsets.all(14),
@@ -196,9 +231,23 @@ class _WorkspaceWelcomeViewState extends State<WorkspaceWelcomeView> {
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
-                              SizedBox(
-                                width: (titleInset - 12).clamp(0.0, petSpace),
-                                height: SwordCat.height,
+                              TweenAnimationBuilder<double>(
+                                tween: Tween(end: _catExpanded ? 1.0 : 0.0),
+                                duration: catToggleDuration,
+                                curve: SwordCat.toggleCurve,
+                                builder: (context, reveal, _) {
+                                  final petSpace =
+                                      SwordCat.widthForReveal(reveal) + catGap;
+                                  final compactInset =
+                                      (petSpace - margin - 12).clamp(
+                                        0.0,
+                                        SwordCat.expandedWidth + catGap,
+                                      );
+                                  return SizedBox(
+                                    width: compactInset,
+                                    height: SwordCat.height,
+                                  );
+                                },
                               ),
                               Expanded(
                                 child: Padding(
@@ -541,11 +590,13 @@ class _WelcomeScrollView extends StatelessWidget {
     keyboardDismissBehavior: compact
         ? ScrollViewKeyboardDismissBehavior.onDrag
         : ScrollViewKeyboardDismissBehavior.manual,
-    padding: EdgeInsets.symmetric(vertical: compact ? 14 : 32),
+    padding: compact
+        ? const EdgeInsets.symmetric(vertical: 14)
+        : const EdgeInsets.fromLTRB(0, 14, 0, 32),
     child: Stack(
       children: [
         child,
-        Positioned(left: 0, top: compact ? 5 : 10, child: cat),
+        Positioned(left: 0, top: compact ? 5 : 0, child: cat),
       ],
     ),
   );

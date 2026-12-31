@@ -2019,6 +2019,126 @@ void main() {
     expect(tester.binding.hasScheduledFrame, isFalse);
   });
 
+  testWidgets(
+    'Desktop welcome title aligns with quick connect bar while sword cat peeks and yields only on expand',
+    (tester) async {
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = WorkbenchController(_FakeOrbitBridge());
+      addTearDown(controller.dispose);
+
+      Future<void> pumpAt(Size size) async {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildOrbitTheme(highContrast: false),
+            home: Scaffold(
+              body: WorkspaceWelcomeView(
+                key: ValueKey('welcome-${size.width}'),
+                controller: controller,
+                onNewHost: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final cat = find.byType(SwordCat);
+      final brandIcon = find.byKey(const ValueKey('welcome-brand-icon'));
+      final quickConnect = find.byKey(const ValueKey('welcome-quick-connect'));
+
+      for (final size in const [
+        Size(664, 620), // 960px min window with rail + sidebar
+        Size(1044, 762), // 1340px default window with rail + sidebar
+        Size(1200, 762), // wide desktop window
+      ]) {
+        await pumpAt(size);
+
+        final peekingCatRect = tester.getRect(cat);
+        final peekingBrandRect = tester.getRect(brandIcon);
+        final quickRect = tester.getRect(quickConnect);
+
+        expect(peekingCatRect.left, 0);
+        expect(peekingCatRect.width, SwordCat.collapsedWidth);
+        expect(peekingBrandRect.left, quickRect.left);
+        expect(peekingBrandRect.left, greaterThanOrEqualTo(peekingCatRect.right + 8));
+        expect(peekingCatRect.bottom, lessThanOrEqualTo(quickRect.top));
+
+        // Expand cat: title shifts only when the expanded cat needs the space,
+        // and never overlaps the cat or moves the quick connect bar.
+        await tester.tap(cat);
+        await tester.pumpAndSettle();
+        final expandedCatRect = tester.getRect(cat);
+        final expandedBrandRect = tester.getRect(brandIcon);
+        expect(expandedCatRect.width, SwordCat.expandedWidth);
+        expect(tester.getRect(quickConnect).left, quickRect.left);
+        expect(expandedBrandRect.left, greaterThanOrEqualTo(expandedCatRect.right + 8));
+        expect(expandedCatRect.bottom, lessThanOrEqualTo(quickRect.top));
+        if (size.width >= 1200) {
+          expect(expandedBrandRect.left, quickRect.left);
+        } else {
+          expect(expandedBrandRect.left, greaterThan(quickRect.left));
+        }
+
+        // Collapse cat: title returns to exact alignment with the quick connect bar.
+        await tester.tap(cat);
+        await tester.pumpAndSettle();
+        expect(tester.getRect(cat).width, SwordCat.collapsedWidth);
+        expect(tester.getRect(brandIcon).left, quickRect.left);
+      }
+    },
+  );
+
+  testWidgets('Sword cat looks right toward the quick connect field while typing', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final controller = WorkbenchController(_FakeOrbitBridge());
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: Scaffold(
+            body: WorkspaceWelcomeView(controller: controller, onNewHost: () {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final cat = find.byType(SwordCat);
+    Future<double> eyeCenter() async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.descendant(of: cat, matching: find.byType(RepaintBoundary)),
+      );
+      final center = await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        try {
+          final rgba = (await image.toByteData())!;
+          final ink = <int>[];
+          for (var y = 27; y < 37; y++) {
+            for (var x = 2; x < 24; x++) {
+              final index = 4 * (y * image.width + x);
+              if (rgba.getUint8(index + 3) > 200 && rgba.getUint8(index) < 100) {
+                ink.add(x);
+              }
+            }
+          }
+          return ink.reduce((a, b) => a + b) / ink.length;
+        } finally {
+          image.dispose();
+        }
+      });
+      return center!;
+    }
+
+    final restingEye = await eyeCenter();
+    await tester.enterText(find.byType(TextField), 'root@example.com');
+    await tester.pumpAndSettle();
+    expect(await eyeCenter(), greaterThan(restingEye + 1));
+  });
+
   testWidgets('Phone quick connect supports large text, validation and the keyboard', (tester) async {
     _mockSupportDirectory();
     await tester.binding.setSurfaceSize(const Size(320, 640));
@@ -2030,11 +2150,17 @@ void main() {
     await tester.pumpAndSettle();
     await controller.updatePreferences(controller.preferences.copyWith(locale: 'en-US'));
     await tester.pumpAndSettle();
-    expect(find.text('Quick connect'), findsOneWidget);
-    expect(tester.getSize(find.byType(SwordCat)).width, 48);
+    final quickTitle = find.text('Quick connect');
+    expect(quickTitle, findsOneWidget);
+    final peekingCat = tester.getRect(find.byType(SwordCat));
+    expect(peekingCat.width, 48);
+    expect(tester.getRect(quickTitle).left, greaterThanOrEqualTo(peekingCat.right + 8));
+    expect(tester.getRect(quickTitle).left, lessThan(80));
     await tester.tap(find.byType(SwordCat));
     await tester.pumpAndSettle();
-    expect(tester.getSize(find.byType(SwordCat)).width, 128);
+    final expandedCat = tester.getRect(find.byType(SwordCat));
+    expect(expandedCat.width, 128);
+    expect(tester.getRect(quickTitle).left, greaterThanOrEqualTo(expandedCat.right + 8));
     final field = find.byType(TextField);
     await tester.enterText(field, 'invalid');
     tester.view.viewInsets = FakeViewPadding(bottom: 240 * tester.view.devicePixelRatio);

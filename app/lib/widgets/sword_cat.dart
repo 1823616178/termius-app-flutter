@@ -7,21 +7,29 @@ import 'orbit_ui.dart';
 
 /// The cat watches the address field and reacts to a tap or a format error.
 class SwordCat extends StatefulWidget {
+  static const double collapsedWidth = 48;
   static const double expandedWidth = 128;
   static const double height = 90;
+  static const Duration toggleDuration = Duration(milliseconds: 380);
+  static const Curve toggleCurve = Curves.easeInOutCubic;
 
-  static double _width(double reveal) => 48 + (expandedWidth - 48) * reveal;
+  static double widthForReveal(double reveal) =>
+      collapsedWidth + (expandedWidth - collapsedWidth) * reveal;
 
   const SwordCat({
     super.key,
     required this.label,
     required this.typing,
     required this.invalid,
+    this.initialExpanded = false,
+    this.onExpandedChanged,
   });
 
   final String label;
   final bool typing;
   final bool invalid;
+  final bool initialExpanded;
+  final ValueChanged<bool>? onExpandedChanged;
 
   @override
   State<SwordCat> createState() => _SwordCatState();
@@ -43,8 +51,10 @@ class _SwordCatState extends State<SwordCat>
   bool _expanded = false;
 
   void _toggle() {
-    setState(() => _expanded = !_expanded);
-    if (_enabled && _expanded) {
+    final next = !_expanded;
+    setState(() => _expanded = next);
+    widget.onExpandedChanged?.call(next);
+    if (_enabled && next) {
       _hop.forward(from: 0);
     } else {
       _hop.reset();
@@ -54,6 +64,7 @@ class _SwordCatState extends State<SwordCat>
   @override
   void initState() {
     super.initState();
+    _expanded = widget.initialExpanded;
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -133,16 +144,14 @@ class _SwordCatState extends State<SwordCat>
             onTap: _toggle,
             child: TweenAnimationBuilder<double>(
               tween: Tween(end: _expanded ? 1.0 : 0.0),
-              duration: _enabled
-                  ? const Duration(milliseconds: 380)
-                  : Duration.zero,
-              curve: Curves.easeInOutCubic,
+              duration: _enabled ? SwordCat.toggleDuration : Duration.zero,
+              curve: SwordCat.toggleCurve,
               builder: (context, reveal, _) => TweenAnimationBuilder<Offset>(
                 tween: Tween(end: _look),
                 duration: _enabled ? OrbitMotion.fast : Duration.zero,
                 curve: Curves.easeOut,
                 builder: (context, look, _) => CustomPaint(
-                  size: Size(SwordCat._width(reveal), SwordCat.height),
+                  size: Size(SwordCat.widthForReveal(reveal), SwordCat.height),
                   painter: _SwordCatPainter(
                     reveal: reveal,
                     hop: _hop,
@@ -190,7 +199,7 @@ class _SwordCatPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final scale = math.min(
-      size.width / SwordCat._width(reveal),
+      size.width / SwordCat.widthForReveal(reveal),
       size.height / SwordCat.height,
     );
     final hidden = 1 - reveal;
@@ -198,7 +207,7 @@ class _SwordCatPainter extends CustomPainter {
     final phase = idle.value * math.pi * 2;
     final breath = (1 - math.cos(phase)) / 2;
     final blink = (1 - (idle.value - .42).abs() / .055).clamp(0.0, 1.0);
-    final target = typing ? const Offset(-.75, .8) : look;
+    final target = typing ? const Offset(.75, .8) : look;
     final tilt = hidden * math.pi / 2;
     final gaze = Offset.fromDirection(target.direction - tilt, target.distance);
     final jade = colors.accentSecondary;
