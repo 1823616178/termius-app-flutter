@@ -6,7 +6,7 @@ readonly APP_ID="com.graphite.orbit.graphite_orbit"
 readonly RUST_TARGET="x86_64-unknown-linux-gnu"
 readonly DEB_ARCH="amd64"
 readonly INSTALL_DIR="/opt/graphite-orbit"
-readonly FLUTTER_INSTALL_VERSION="3.50.1"
+readonly FLUTTER_INSTALL_VERSION="3.50.4"
 readonly FLUTTER_INSTALL_CHANNEL="stable"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -36,7 +36,7 @@ Options:
   --version major.minor.patch  Override the version from pubspec.yaml
   --flutter-sdk PATH          Use or install a native Linux Flutter SDK at PATH
   --update-repo OWNER/REPO    Override ORBIT_UPDATE_REPO for in-app updates
-  --install-flutter           Install Flutter 3.50.1 stable if the SDK is missing
+  --install-flutter           Install Flutter 3.50.4 stable if the SDK is missing
   -h, --help                  Show this help
 EOF
 }
@@ -152,6 +152,7 @@ if [[ -x "$HOME/.cargo/bin/cargo" ]]; then
 fi
 
 require_command readlink
+require_command dpkg
 
 if [[ -z "$flutter_sdk" && -x "$HOME/.local/opt/flutter/bin/flutter" ]]; then
   flutter_sdk="$HOME/.local/opt/flutter"
@@ -202,6 +203,9 @@ fi
 [[ "$flutter_version_output" =~ Flutter[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+) ]] || \
   die "could not determine the Flutter version for: $flutter_sdk"
 flutter_version="${BASH_REMATCH[1]}"
+if ! dpkg --compare-versions "$flutter_version" ge "$FLUTTER_INSTALL_VERSION"; then
+  die "Flutter $FLUTTER_INSTALL_VERSION or newer is required for Linux Wayland rendering fixes (found $flutter_version)"
+fi
 if ! dart_version_output="$("$dart_executable" --version 2>&1)"; then
   printf '%s\n' "$dart_version_output" >&2
   die "Dart SDK could not run on this Linux host: $dart_executable"
