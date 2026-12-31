@@ -272,6 +272,10 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
             );
             _selected.clear();
             _lastSelected = '';
+            if (_filter.isNotEmpty) {
+              _filter = '';
+              _filterCtrl.clear();
+            }
           }
           _currentPath = resolved;
           _entries = list;
@@ -798,9 +802,26 @@ class SftpLocalExplorerPaneState extends State<SftpLocalExplorerPane> {
                       ? const Center(child: Orbit3dLoadingIndicator(size: 104))
                       : visible.isEmpty
                           ? Center(
-                              child: Text(
-                                '本机目录为空',
-                                style: TextStyle(color: c.textMuted, fontSize: 12),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _filter.trim().isNotEmpty
+                                        ? '没有符合筛选条件的条目'
+                                        : '本机目录为空',
+                                    style: TextStyle(color: c.textMuted, fontSize: 12),
+                                  ),
+                                  if (_filter.trim().isNotEmpty) ...[
+                                    const SizedBox(height: 6),
+                                    TextButton(
+                                      onPressed: () {
+                                        _filterCtrl.clear();
+                                        setState(() => _filter = '');
+                                      },
+                                      child: const Text('清除筛选'),
+                                    ),
+                                  ],
+                                ],
                               ),
                             )
                           : CustomScrollView(

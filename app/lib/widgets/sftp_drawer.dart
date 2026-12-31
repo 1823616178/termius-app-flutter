@@ -543,6 +543,12 @@ class _SftpDrawerState extends State<SftpDrawer> {
       _lastSelectedPath = '';
       _editingPath = false;
     }
+    if (_filterCtrl.text != ctrl.sftpFilter) {
+      _filterCtrl.value = TextEditingValue(
+        text: ctrl.sftpFilter,
+        selection: TextSelection.collapsed(offset: ctrl.sftpFilter.length),
+      );
+    }
 
     final bmKey = ctrl.drawerBookmarkGroupKey;
     final bookmarks = ctrl.bookmarksForKey(bmKey);
@@ -1066,7 +1072,9 @@ class _SftpDrawerState extends State<SftpDrawer> {
                                           label: '正在加载目录...',
                                         ),
                                       )
-                                    : entries.isEmpty && ctrl.sftpError != null
+                                    : entries.isEmpty &&
+                                            ctrl.sftpError != null &&
+                                            ctrl.sftpFilter.trim().isEmpty
                                         ? Center(
                                             child: Padding(
                                               padding: const EdgeInsets.all(20),
@@ -1103,7 +1111,38 @@ class _SftpDrawerState extends State<SftpDrawer> {
                                         : Focus(
                                 focusNode: _listFocusNode,
                                 onKeyEvent: (n, ev) => _handleKeyEvent(n, ev, entries),
-                                child: CustomScrollView(
+                                child: entries.isEmpty
+                                    ? Center(
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(20),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                ctrl.sftpFilter.trim().isNotEmpty
+                                                    ? s.t('filesPage.emptyFilter')
+                                                    : s.t('filesPage.emptyDir'),
+                                                textAlign: TextAlign.center,
+                                                style: TextStyle(
+                                                  color: c.textMuted,
+                                                  fontSize: 12,
+                                                ),
+                                              ),
+                                              if (ctrl.sftpFilter.trim().isNotEmpty) ...[
+                                                const SizedBox(height: 8),
+                                                TextButton(
+                                                  onPressed: () {
+                                                    _filterCtrl.clear();
+                                                    ctrl.setSftpFilter('');
+                                                  },
+                                                  child: Text(s.t('mobile.reset')),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                        ),
+                                      )
+                                    : CustomScrollView(
                                   key: ValueKey(contextKey),
                                   slivers: [
                                     SliverFixedExtentList(

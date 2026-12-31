@@ -2615,10 +2615,17 @@ class WorkbenchController extends ChangeNotifier {
     showNotice('请从左侧主机栏选择已保存主机或本地终端进行分屏');
   }
 
+  void _setDrawerTab(SftpTabState? next) {
+    if (!identical(_drawerTab, next)) {
+      _drawerTab = next;
+      sftpFilter = '';
+    }
+  }
+
   bool _endTerminalSftp(String sshSessionId) {
     final clearedDrawer = activeSftpSshSessionId == sshSessionId;
     if (clearedDrawer) {
-      _drawerTab = null;
+      _setDrawerTab(null);
       _waitingDrawerPane = null;
     }
     final tab = _findSftpTabBySshSessionId(sshSessionId);
@@ -3215,7 +3222,7 @@ class WorkbenchController extends ChangeNotifier {
     if (pane != null && !pane.isLocal && pane.state == 'running') {
       await attachSftpToSshSession(pane.sessionId, pane.title);
     } else {
-      _drawerTab = null;
+      _setDrawerTab(null);
       _waitingDrawerPane = (pane != null && pane.isLocal) ? null : pane;
       notifyListeners();
     }
@@ -3251,7 +3258,7 @@ class WorkbenchController extends ChangeNotifier {
     _waitingDrawerPane = null;
     final existing = _findSftpTabBySshSessionId(sshSessionId);
     if (existing != null) {
-      _drawerTab = existing;
+      _setDrawerTab(existing);
       notifyListeners();
       if (existing.state == 'error' && existing.sftpSessionId == null) {
         await reconnectSftpTab(existing.tabId);
@@ -3260,7 +3267,7 @@ class WorkbenchController extends ChangeNotifier {
     }
     final pane = _findPaneBySessionId(sshSessionId);
     final tab = _terminalSftpTab(sshSessionId, title, pane);
-    _drawerTab = tab;
+    _setDrawerTab(tab);
     notifyListeners();
     await _attachSftpChannelToTab(tab, ++tab.connectSeq);
   }
@@ -3281,7 +3288,7 @@ class WorkbenchController extends ChangeNotifier {
       page = OrbitPage.workspace;
       sftpDrawerOpen = true;
       _waitingDrawerPane = null;
-      _drawerTab = existing;
+      _setDrawerTab(existing);
       notifyListeners();
       return;
     }
@@ -3304,7 +3311,7 @@ class WorkbenchController extends ChangeNotifier {
     sftpDrawerOpen = true;
     final tab = _hostSftpTab(host, '~');
     _waitingDrawerPane = null;
-    _drawerTab = tab;
+    _setDrawerTab(tab);
     await _connectSftpTab(tab, passwordOverride: passwordOverride);
   }
 
@@ -3895,7 +3902,7 @@ class WorkbenchController extends ChangeNotifier {
     if (idx < 0) return;
     final tab = sftpTabs.removeAt(idx);
     _passwordQueue.removeWhere((r) => r.retrySftpTabId == tabId);
-    if (_drawerTab == tab) _drawerTab = null;
+    if (_drawerTab == tab) _setDrawerTab(null);
     ++tab.connectSeq;
     ++tab.listSeq;
     _removeTrust(tab.sshSessionId);
@@ -3977,6 +3984,9 @@ class WorkbenchController extends ChangeNotifier {
       }
       if (tab.tabId == activeSftpTabId && res.path != previousPath) {
         sftpPageFilter = '';
+      }
+      if (tab == _drawerTab && res.path != previousPath) {
+        sftpFilter = '';
       }
       tab.currentPath = res.path;
       tab.parentPath = res.parentPath;
