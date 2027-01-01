@@ -1275,12 +1275,7 @@ class WorkbenchController extends ChangeNotifier {
   /// Clipboard history can hold secrets copied out of a password manager, so
   /// the file is kept owner-readable only on POSIX systems.
   static void _restrictToOwnerSync(File file) {
-    if (Platform.isWindows) return;
-    try {
-      Process.runSync('chmod', ['600', file.path]);
-    } catch (_) {
-      // Best-effort hardening; the history still works without it.
-    }
+    restrictFileToOwnerSync(file.path);
   }
 
   void _writeClipboardHistorySync() {
@@ -1518,6 +1513,7 @@ class WorkbenchController extends ChangeNotifier {
             } else if (state == 'error' || state == 'exited') {
               ++sftpTab.connectSeq;
               ++sftpTab.listSeq;
+              _releaseExternalEditWatchesFor(sftpTab.sftpSessionId);
               sftpTab.state = state;
               sftpTab.loading = false;
               sftpTab.statusMessage = '';
@@ -3764,6 +3760,7 @@ class WorkbenchController extends ChangeNotifier {
     tab.statusMessage = '正在连接 ${formatHostPort(tab.address, tab.port)}...';
     tab.loading = true;
     tab.error = null;
+    _releaseExternalEditWatchesFor(tab.sftpSessionId);
     tab.sftpSessionId = null;
     notifyListeners();
 
@@ -3835,7 +3832,11 @@ class WorkbenchController extends ChangeNotifier {
             .catchError((_) {});
         return;
       }
-      tab.sftpSessionId = res['sftpSessionId'] as String;
+      final nextSftpId = res['sftpSessionId'] as String;
+      if (tab.sftpSessionId != null && tab.sftpSessionId != nextSftpId) {
+        _releaseExternalEditWatchesFor(tab.sftpSessionId);
+      }
+      tab.sftpSessionId = nextSftpId;
       tab.state = 'running';
       tab.statusMessage = '';
       final resolvedHome = res['home'] as String? ?? '/';
@@ -3873,6 +3874,7 @@ class WorkbenchController extends ChangeNotifier {
   }) async {
     final tab = _findSftpTabById(tabId);
     if (tab == null) return;
+    _releaseExternalEditWatchesFor(tab.sftpSessionId);
     if (tab.ownsSshSession) {
       final oldSshId = tab.sshSessionId;
       _removeTrust(oldSshId);
@@ -4420,6 +4422,38 @@ class WorkbenchController extends ChangeNotifier {
         }
       });
     });
+    final duplicates = _externalEditWatches
+        .where(
+          (w) =>
+              w.sftpSessionId == sftpSessionId &&
+              w.localFile.path == targetFile.path,
+        )
+        .toList(growable: false);
+    for (final w in duplicates) {
+      _externalEditWatches.remove(w);
+      unawaited(w.dispose());
+    }
+    _externalEditWatches.add(watch);
+  }
+
+  /// Active external-edit watcher count (exposed for lifecycle tests).
+  int get activeExternalEditWatchCount => _externalEditWatches.length;
+
+  /// Registers a test external-edit watch bound to [sftpSessionId] without
+  /// launching an external OS editor process.
+  @visibleForTesting
+  void attachExternalEditWatchForTest(
+    String sftpSessionId,
+    String remotePath,
+    File targetFile,
+  ) {
+    final watch = _ExternalEditWatch(
+      sftpSessionId: sftpSessionId,
+      remotePath: remotePath,
+      localFile: targetFile,
+      lastUploadedMtimeMs: 0,
+      lastUploadedSize: 0,
+    );
     _externalEditWatches.add(watch);
   }
 

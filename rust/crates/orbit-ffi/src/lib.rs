@@ -3333,14 +3333,6 @@ fn replay_vt(replays: &HashMap<String, ReplaySession>, id: &str) -> Option<Arc<H
     replays.get(id).map(|replay| Arc::clone(&replay.vt))
 }
 
-fn get_replay_vt(core: &CoreState, id: &str) -> Result<Arc<HeadlessTerminal>> {
-    core.replays
-        .lock()
-        .get(id)
-        .map(|replay| Arc::clone(&replay.vt))
-        .ok_or_else(|| anyhow!("回放会话不存在或已关闭"))
-}
-
 /// Moves a replay to `target` seconds. Forward motion only feeds the events in
 /// between; moving backwards rebuilds a blank terminal, because `.cast` holds an
 /// incremental byte stream where every frame depends on all earlier output.

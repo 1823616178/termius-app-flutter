@@ -519,6 +519,53 @@ final _getLogicalDrives = DynamicLibrary.open(
   'kernel32.dll',
 ).lookupFunction<Uint32 Function(), int Function()>('GetLogicalDrives');
 
+typedef _PosixChmod32Native = Int32 Function(Pointer<Utf8>, Uint32);
+typedef _PosixChmod16Native = Int32 Function(Pointer<Utf8>, Uint16);
+typedef _PosixChmodDart = int Function(Pointer<Utf8>, int);
+
+_PosixChmodDart? _posixChmodFn;
+bool _posixChmodResolved = false;
+
+_PosixChmodDart? _resolvePosixChmod() {
+  if (_posixChmodResolved) return _posixChmodFn;
+  _posixChmodResolved = true;
+  try {
+    final lib = DynamicLibrary.process();
+    if (Platform.isMacOS || Platform.isIOS) {
+      _posixChmodFn = lib.lookupFunction<_PosixChmod16Native, _PosixChmodDart>(
+        'chmod',
+      );
+    } else {
+      _posixChmodFn = lib.lookupFunction<_PosixChmod32Native, _PosixChmodDart>(
+        'chmod',
+      );
+    }
+  } catch (_) {
+    _posixChmodFn = null;
+  }
+  return _posixChmodFn;
+}
+
+/// Restricts [filePath] to owner read/write (`0600`) on POSIX systems using a
+/// direct `chmod(2)` syscall so UI-thread saves avoid spawning a subprocess.
+bool restrictFileToOwnerSync(String filePath) {
+  if (Platform.isWindows || filePath.isEmpty) return false;
+  final chmod = _resolvePosixChmod();
+  if (chmod != null) {
+    final ptr = filePath.toNativeUtf8();
+    try {
+      return chmod(ptr, 0x180) == 0;
+    } finally {
+      calloc.free(ptr);
+    }
+  }
+  try {
+    return Process.runSync('chmod', ['600', filePath]).exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
 /// Common quick-jump directories shown in the POSIX local file explorer.
 List<({String label, String path})> posixQuickJumpRoots() {
   if (Platform.isWindows || !isDesktopPlatform) return const [];

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:graphite_orbit/bridge/orbit_bridge.dart';
 import 'package:graphite_orbit/models/orbit_models.dart';
@@ -13,12 +14,15 @@ import 'package:path/path.dart' as p;
 
 class _SftpFilterBridge implements OrbitBridge {
   final _events = StreamController<Map<String, dynamic>>.broadcast();
+  int _sftpSeq = 0;
 
   @override
   void Function(String sessionId, int generation)? onFrameDirty;
 
   @override
   Stream<Map<String, dynamic>> get events => _events.stream;
+
+  void emit(Map<String, dynamic> event) => _events.add(event);
 
   @override
   Future<BootstrapModel> initialize(String appDataDir) async =>
@@ -27,10 +31,15 @@ class _SftpFilterBridge implements OrbitBridge {
   @override
   Future<dynamic> invoke(String method, Map<String, dynamic> payload) async {
     switch (method) {
+      case 'listHosts':
+      case 'listGroups':
+      case 'listTunnels':
+      case 'listKnownHosts':
+        return const <dynamic>[];
       case 'openSshSession':
         return {'id': payload['sessionId']};
       case 'openSftp':
-        return {'sftpSessionId': 'sftp-1', 'home': '/srv'};
+        return {'sftpSessionId': 'sftp-${++_sftpSeq}', 'home': '/srv'};
       case 'sftpStatFs':
         return {'supported': false};
       case 'sftpList':
@@ -236,6 +245,68 @@ void main() {
 
       expect(tester.widget<TextField>(filterField).controller?.text, isEmpty);
       expect(find.text('inner.txt'), findsOneWidget);
+    },
+  );
+
+  test(
+    'SFTP reconnect and SSH disconnect events release external-edit watchers',
+    () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tempDir = Directory.systemTemp.createTempSync('orbit-sftp-watch-');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        pathProvider,
+        (call) async => tempDir.path,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
+
+      final bridge = _SftpFilterBridge();
+      final controller = WorkbenchController(bridge);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      await controller.openQuickConnect(username: 'root', address: '127.0.0.1');
+      final pane = controller.focusedPane!..state = 'running';
+      await controller.toggleSftpDrawer(pane: pane);
+
+      final tab = controller.activeSftpTab!;
+      final firstSftpId = tab.sftpSessionId!;
+      final dummyFile = File(p.join(Directory.systemTemp.path, 'orbit_watch_dummy.txt'));
+
+      controller.attachExternalEditWatchForTest(
+        firstSftpId,
+        '/srv/config.yaml',
+        dummyFile,
+      );
+      expect(controller.activeExternalEditWatchCount, 1);
+
+      // Reconnecting the SFTP tab replaces the SFTP session and must release old watches.
+      await controller.reconnectSftpTab(tab.tabId);
+      expect(controller.activeExternalEditWatchCount, 0);
+      final secondSftpId = tab.sftpSessionId!;
+      expect(secondSftpId, isNot(firstSftpId));
+
+      // Re-attach a watch to the new session and simulate an unexpected SSH exit event.
+      controller.attachExternalEditWatchForTest(
+        secondSftpId,
+        '/srv/config.yaml',
+        dummyFile,
+      );
+      expect(controller.activeExternalEditWatchCount, 1);
+
+      bridge.emit({
+        'type': 'sessionState',
+        'sessionId': pane.sessionId,
+        'state': 'exited',
+        'message': 'connection lost',
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.activeExternalEditWatchCount, 0);
     },
   );
 }

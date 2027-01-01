@@ -656,7 +656,7 @@ class OrbitStrings {
     'sync.noticeTitle': '同步提示',
     'sync.noticeTooltip': '关闭提示',
     'sync.readOnlyBannerTitle': '只读保护模式',
-    'sync.highSchemaBannerBody': '} 高于当前客户端支持版本，已暂停写入以防止覆盖高版本数据。',
+    'sync.highSchemaBannerBody': '云端同步文档版本 v{version} 高于当前客户端支持版本，已暂停写入以防止覆盖高版本数据。',
     'sync.recoveryKeyBannerTitle': '请立即离线保存您的保管库恢复密钥（仅显示一次）',
     'sync.recoveryKeyBannerBody': '如果忘记保管库主密码，这是恢复端到端加密云端主机与密码的唯一凭证。服务器不保存明文主密码或恢复密钥。',
     'sync.copyKey': '复制密钥',

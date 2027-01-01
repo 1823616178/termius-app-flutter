@@ -363,6 +363,136 @@ void main() {
         ),
       );
     });
+
+    test('validates redirects and refuses plain-HTTP downgrade hops', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final payloadBytes = utf8.encode('REDIRECTED_MSI_PAYLOAD_v1_3_0');
+        final payloadSha = sha256Hex(payloadBytes);
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((HttpRequest req) async {
+          if (req.uri.path == '/downgrade.msi') {
+            req.response.statusCode = HttpStatus.found;
+            req.response.headers.set(
+              HttpHeaders.locationHeader,
+              'http://example.com/Graphite-Orbit-1.3.0-x64.msi',
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/downgrade.sha256') {
+            req.response.statusCode = HttpStatus.found;
+            req.response.headers.set(
+              HttpHeaders.locationHeader,
+              'http://example.com/Graphite-Orbit-1.3.0-x64.msi.sha256',
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/ok-redirect.msi') {
+            req.response.statusCode = HttpStatus.found;
+            req.response.headers.set(HttpHeaders.locationHeader, '/actual.msi');
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/actual.msi') {
+            req.response.headers.contentLength = payloadBytes.length;
+            req.response.add(payloadBytes);
+            await req.response.close();
+            return;
+          }
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+        });
+
+        final baseUrl = 'http://127.0.0.1:${server.port}';
+        final tempDir = Directory.systemTemp.createTempSync(
+          'orbit-update-redirect-',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+        final service = AppUpdateService(
+          currentVersion: '1.0.0',
+          operatingSystem: 'windows',
+          updatesDirResolver: () async => tempDir,
+        );
+
+        // Installer redirecting to a non-loopback plain HTTP host must be rejected.
+        final downgradeInstaller = AppReleaseInfo(
+          tagName: 'v1.3.0',
+          version: '1.3.0',
+          title: 'v1.3.0',
+          notes: '',
+          htmlUrl: 'https://example.com/releases/tag/v1.3.0',
+          publishedAt: '2026-12-03T08:00:00Z',
+          installerAsset: AppReleaseAsset(
+            name: 'Graphite-Orbit-1.3.0-x64.msi',
+            downloadUrl: '$baseUrl/downgrade.msi',
+            size: payloadBytes.length,
+            sha256: payloadSha,
+          ),
+        );
+        await expectLater(
+          service.downloadInstaller(downgradeInstaller),
+          throwsA(
+            isA<AppUpdateException>().having(
+              (e) => e.message,
+              'message',
+              contains('HTTPS'),
+            ),
+          ),
+        );
+
+        // Checksum file redirecting to plain HTTP must be ignored so install is refused.
+        final downgradeChecksum = AppReleaseInfo(
+          tagName: 'v1.3.0',
+          version: '1.3.0',
+          title: 'v1.3.0',
+          notes: '',
+          htmlUrl: 'https://example.com/releases/tag/v1.3.0',
+          publishedAt: '2026-12-03T08:00:00Z',
+          installerAsset: AppReleaseAsset(
+            name: 'Graphite-Orbit-1.3.0-x64.msi',
+            downloadUrl: '$baseUrl/actual.msi',
+            size: payloadBytes.length,
+          ),
+          checksumAsset: AppReleaseAsset(
+            name: 'Graphite-Orbit-1.3.0-x64.msi.sha256',
+            downloadUrl: '$baseUrl/downgrade.sha256',
+            size: 100,
+          ),
+        );
+        await expectLater(
+          service.downloadInstaller(downgradeChecksum),
+          throwsA(
+            isA<AppUpdateException>().having(
+              (e) => e.message,
+              'message',
+              contains('SHA-256'),
+            ),
+          ),
+        );
+
+        // Legitimate relative redirect on an allowed host succeeds with SHA-256 verification.
+        final validRedirect = AppReleaseInfo(
+          tagName: 'v1.3.0',
+          version: '1.3.0',
+          title: 'v1.3.0',
+          notes: '',
+          htmlUrl: 'https://example.com/releases/tag/v1.3.0',
+          publishedAt: '2026-12-03T08:00:00Z',
+          installerAsset: AppReleaseAsset(
+            name: 'Graphite-Orbit-1.3.0-x64.msi',
+            downloadUrl: '$baseUrl/ok-redirect.msi',
+            size: payloadBytes.length,
+            sha256: payloadSha,
+          ),
+        );
+        final saved = await service.downloadInstaller(validRedirect);
+        expect(File(saved).readAsBytesSync(), payloadBytes);
+      }, _DirectHttpOverrides());
+    });
   });
 
   group('SettingsPage, AppUpdateDialog & startup update badge UI', () {

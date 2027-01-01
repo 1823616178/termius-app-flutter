@@ -688,19 +688,70 @@ class AppUpdateService {
 
   String get releasesPageUrl => 'https://github.com/$repo/releases';
 
-  Future<AppReleaseInfo?> fetchLatestRelease() async {
-    final client = _httpClientFactory();
-    client.connectionTimeout = const Duration(seconds: 15);
-    try {
-      final req = await client
-          .getUrl(latestReleaseApiUri)
-          .timeout(const Duration(seconds: 15));
-      req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+  static const int _maxRedirects = 5;
+
+  /// Performs a GET request while manually validating every redirect hop so an
+  /// `https://` release or checksum URL can never silently downgrade to plain
+  /// HTTP on a non-loopback host.
+  Future<HttpClientResponse> _getFollowingSecureRedirects(
+    HttpClient client,
+    Uri initialUri, {
+    required Duration requestTimeout,
+    required Duration responseTimeout,
+    Map<String, String>? headers,
+  }) async {
+    var currentUri = initialUri;
+    for (var hop = 0; hop <= _maxRedirects; hop++) {
+      if (!_isSecureDownloadUri(currentUri)) {
+        throw const AppUpdateException('安装包下载地址无效：仅支持 HTTPS 下载');
+      }
+      final req = await client.getUrl(currentUri).timeout(requestTimeout);
+      req.followRedirects = false;
       req.headers.set(
         HttpHeaders.userAgentHeader,
         'JianLai-Orbit/$currentVersion',
       );
-      final res = await req.close().timeout(const Duration(seconds: 15));
+      headers?.forEach(req.headers.set);
+      final res = await req.close().timeout(responseTimeout);
+      final isRedirect =
+          res.statusCode == HttpStatus.movedPermanently ||
+          res.statusCode == HttpStatus.found ||
+          res.statusCode == HttpStatus.seeOther ||
+          res.statusCode == HttpStatus.temporaryRedirect ||
+          res.statusCode == HttpStatus.permanentRedirect;
+      if (!isRedirect) {
+        return res;
+      }
+      final location = res.headers.value(HttpHeaders.locationHeader);
+      await res.drain<void>().catchError((_) {});
+      if (location == null || location.trim().isEmpty) {
+        throw AppUpdateException('下载重定向缺少目标地址（HTTP ${res.statusCode}）');
+      }
+      if (hop == _maxRedirects) {
+        throw const AppUpdateException('下载重定向次数过多');
+      }
+      final nextUri = currentUri.resolve(location.trim());
+      if (!_isSecureDownloadUri(nextUri)) {
+        throw const AppUpdateException('下载重定向到不安全的非 HTTPS 地址，已拒绝');
+      }
+      currentUri = nextUri;
+    }
+    throw const AppUpdateException('下载重定向次数过多');
+  }
+
+  Future<AppReleaseInfo?> fetchLatestRelease() async {
+    final client = _httpClientFactory();
+    client.connectionTimeout = const Duration(seconds: 15);
+    try {
+      final res = await _getFollowingSecureRedirects(
+        client,
+        latestReleaseApiUri,
+        requestTimeout: const Duration(seconds: 15),
+        responseTimeout: const Duration(seconds: 15),
+        headers: const {
+          HttpHeaders.acceptHeader: 'application/vnd.github+json',
+        },
+      );
       final body = await utf8
           .decodeStream(res)
           .timeout(const Duration(seconds: 15));
@@ -792,12 +843,12 @@ class AppUpdateService {
     final client = _httpClientFactory();
     client.connectionTimeout = const Duration(seconds: 12);
     try {
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 12));
-      req.headers.set(
-        HttpHeaders.userAgentHeader,
-        'JianLai-Orbit/$currentVersion',
+      final res = await _getFollowingSecureRedirects(
+        client,
+        uri,
+        requestTimeout: const Duration(seconds: 12),
+        responseTimeout: const Duration(seconds: 12),
       );
-      final res = await req.close().timeout(const Duration(seconds: 12));
       if (res.statusCode < 200 || res.statusCode >= 300) return null;
       return await utf8.decodeStream(res).timeout(const Duration(seconds: 12));
     } catch (_) {
@@ -853,12 +904,12 @@ class AppUpdateService {
 
     IOSink? sink;
     try {
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 20));
-      req.headers.set(
-        HttpHeaders.userAgentHeader,
-        'JianLai-Orbit/$currentVersion',
+      final res = await _getFollowingSecureRedirects(
+        client,
+        uri,
+        requestTimeout: const Duration(seconds: 20),
+        responseTimeout: const Duration(seconds: 30),
       );
-      final res = await req.close().timeout(const Duration(seconds: 30));
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw AppUpdateException('下载安装包失败（HTTP ${res.statusCode}）');
       }

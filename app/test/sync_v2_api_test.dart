@@ -400,4 +400,103 @@ void main() {
 
     ctrl.dispose();
   });
+
+  testWidgets(
+    'SyncPage renders full high-schema read-only banner with version in zh-CN and en-US',
+    (tester) async {
+      _mockPathProvider();
+      await tester.binding.setSurfaceSize(const Size(1280, 960));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = _MockSyncBridge();
+      bridge.handler = (method, payload) async {
+        switch (method) {
+          case 'syncGetStatus':
+            return <String, dynamic>{
+              'phase': 'read_only',
+              'signedIn': true,
+              'vaultConfigured': true,
+              'vaultUnlocked': true,
+              'vaultId': 'vault-v3-id',
+              'keyVersion': 1,
+              'email': 'ops@example.com',
+              'serverUrl': 'https://sync.example.com',
+              'deviceId': 'dev-1',
+              'deviceName': 'Workstation',
+              'readOnlyRemoteSchema': true,
+              'remoteSchemaVersion': 3,
+              'capabilities': <String, dynamic>{
+                'passwordSyncSupported': true,
+                'privateKeySyncSupported': false,
+                'hostGroupSyncSupported': true,
+                'supportedSchemaVersion': 2,
+              },
+            };
+          case 'syncGetDefaults':
+            return <String, dynamic>{
+              'serverUrl': 'https://sync.example.com',
+              'email': 'ops@example.com',
+              'rememberEmail': true,
+              'keepSignedIn': true,
+              'encryptionAvailable': true,
+            };
+          case 'syncGetServerMeta':
+            return <String, dynamic>{};
+          case 'syncListDevices':
+            return <dynamic>[];
+          case 'syncListRevisions':
+            return <String, dynamic>{
+              'items': <dynamic>[],
+              'pagination': <String, dynamic>{
+                'limit': 20,
+                'hasMore': false,
+                'nextBeforeRevision': null,
+              },
+            };
+          case 'listHosts':
+          case 'listGroups':
+          case 'listTunnels':
+          case 'listKnownHosts':
+            return const <dynamic>[];
+          default:
+            return <String, dynamic>{};
+        }
+      };
+
+      final ctrl = WorkbenchController(bridge);
+      await ctrl.initialize();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildOrbitTheme(highContrast: false),
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: ctrl,
+              builder: (_, _) => SyncPage(controller: ctrl),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          '云端同步文档版本 v3 高于当前客户端支持版本，已暂停写入以防止覆盖高版本数据。',
+        ),
+        findsOneWidget,
+      );
+
+      await ctrl.updatePreferences(ctrl.preferences.copyWith(locale: 'en-US'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text(
+          'The cloud sync document version v3 is newer than this client supports, so writes are paused to protect the newer data.',
+        ),
+        findsOneWidget,
+      );
+
+      ctrl.dispose();
+    },
+  );
 }

@@ -76,25 +76,27 @@ fn scrub_secrets(input: &str) -> String {
 }
 
 static URL_USERINFO_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s/@]+)@").expect("valid url userinfo regex")
+    Regex::new(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s/,;]+)@")
+        .expect("valid url userinfo regex")
 });
 
 static AUTH_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"(?i)(?P<prefix>(?:authorization|proxy-authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?)\S+",
+        r#"(?i)(?P<prefix>["']?(?:authorization|proxy-authorization)["']?\s*[:=]\s*)(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic|token)\s+[^\s,;&"'\}\]\)]+|[^\s,;&"'\}\]\)]+)"#,
     )
     .expect("valid auth header regex")
 });
 
 static SECRET_ASSIGN_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(?P<key>[\w.\-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|credential|authorization|cookie|session[_-]?id)[\w.\-]*\s*)(?P<sep>[:=]\s*)(?P<value>"[^"]*"|'[^']*'|(?:bearer|basic|token)\s+\S+|[^\s,;&]+)"#,
+        r#"(?i)(?P<key>["']?[\w.\-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|recovery[_-]?key|vault[_-]?key|credential|authorization|cookie|session[_-]?id)[\w.\-]*["']?\s*)(?P<sep>[:=]\s*)(?P<value>\[REDACTED(?: PRIVATE KEY)?\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer|basic|token)\s+[^\s,;&"'\}\]\)]+|[^\s,;&"'\}\]\)]+)"#,
     )
     .expect("valid secret assignment regex")
 });
 
 static SSHPASS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?P<prefix>sshpass\s+-p\s*)\S+").expect("valid sshpass regex")
+    Regex::new(r#"(?i)(?P<prefix>sshpass\s+-p\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"#)
+        .expect("valid sshpass regex")
 });
 
 static PEM_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
@@ -124,6 +126,39 @@ mod tests {
         assert!(!scrubbed.contains("abc.def.ghi"), "got: {scrubbed}");
         assert!(scrubbed.contains("https://[REDACTED]@sync.example.com"), "got: {scrubbed}");
         assert!(scrubbed.contains("Authorization: [REDACTED]"), "got: {scrubbed}");
+        assert!(!scrubbed.contains("[REDACTED]]"), "got: {scrubbed}");
+
+        let at_in_pw = scrub_secrets(
+            "https://alice:p@ss@sync.example.com/api?email=bob@example.com",
+        );
+        assert!(!at_in_pw.contains("p@ss"), "got: {at_in_pw}");
+        assert!(
+            at_in_pw.contains("https://[REDACTED]@sync.example.com/api?email=bob@example.com"),
+            "got: {at_in_pw}"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_redacts_json_credentials_and_quoted_sshpass() {
+        let json_line = r#"response {"password":"my \"secret\" pass","access_token": "eyJ.payload.sig", "Authorization": "Bearer tok_999", "recovery_key": "SPM1-ABCD", "user": "alice"}"#;
+        let scrubbed = scrub_secrets(json_line);
+        assert!(!scrubbed.contains("secret"), "got: {scrubbed}");
+        assert!(!scrubbed.contains("eyJ.payload.sig"), "got: {scrubbed}");
+        assert!(!scrubbed.contains("tok_999"), "got: {scrubbed}");
+        assert!(!scrubbed.contains("SPM1-ABCD"), "got: {scrubbed}");
+        assert!(scrubbed.contains(r#""password":[REDACTED]"#), "got: {scrubbed}");
+        assert!(scrubbed.contains(r#""access_token": [REDACTED]"#), "got: {scrubbed}");
+        assert!(scrubbed.contains(r#""Authorization": [REDACTED]"#), "got: {scrubbed}");
+        assert!(scrubbed.contains(r#""user": "alice""#), "got: {scrubbed}");
+
+        let sshpass_line = r#"exec sshpass -p "multi word secret" ssh root@10.0.0.1"#;
+        let scrubbed_sshpass = scrub_secrets(sshpass_line);
+        assert!(!scrubbed_sshpass.contains("multi"), "got: {scrubbed_sshpass}");
+        assert!(!scrubbed_sshpass.contains("secret"), "got: {scrubbed_sshpass}");
+        assert!(
+            scrubbed_sshpass.contains("sshpass -p [REDACTED] ssh root@10.0.0.1"),
+            "got: {scrubbed_sshpass}"
+        );
     }
 
     #[test]
@@ -134,6 +169,13 @@ mod tests {
         assert!(!scrubbed.contains("b3BlbnNzaA=="), "got: {scrubbed}");
         assert!(!scrubbed.contains('\n'), "got: {scrubbed}");
         assert!(scrubbed.contains("[REDACTED PRIVATE KEY]"), "got: {scrubbed}");
+
+        let long_pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+            "A".repeat(3000)
+        );
+        let scrubbed_long = scrub_secrets(&long_pem);
+        assert_eq!(scrubbed_long, "[REDACTED PRIVATE KEY]");
     }
 
     #[test]
