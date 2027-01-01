@@ -63,6 +63,8 @@ Unix PTY 读取遇到 `EINTR` 会重试，不再因宿主进程信号把健康�
 
 ## 验证结果
 
-- `cargo test --workspace --lib`：全部通过，包含 10 个 `orbit-core`、3 个 `orbit-ffi`、4 个 `orbit-local`、18 个 `orbit-sftp`、11 个 `orbit-ssh`、11 个 `orbit-sync` 和 31 个 `orbit-vt` 测试。
+> 下列数字为某次本地验证的记录快照，会随测试增删变化；以 `cargo test --workspace --lib` 与 `flutter test` 的实际输出为准。
+
+- `cargo test --workspace --lib`：全部通过，包含 26 个 `orbit-core`、3 个 `orbit-ffi`、4 个 `orbit-local`、18 个 `orbit-sftp`、18 个 `orbit-ssh`、13 个 `orbit-sync` 和 44 个 `orbit-vt` 测试。
 - `flutter analyze`：通过，无问题。
-- `flutter test`：通过，`163` 项完成，项目原有的 `2` 项跳过保持不变。
+- `flutter test`：通过，`206` 项完成、`1` 项按平台跳过。

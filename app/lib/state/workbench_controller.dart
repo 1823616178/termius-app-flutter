@@ -1272,6 +1272,17 @@ class WorkbenchController extends ChangeNotifier {
     });
   }
 
+  /// Clipboard history can hold secrets copied out of a password manager, so
+  /// the file is kept owner-readable only on POSIX systems.
+  static void _restrictToOwnerSync(File file) {
+    if (Platform.isWindows) return;
+    try {
+      Process.runSync('chmod', ['600', file.path]);
+    } catch (_) {
+      // Best-effort hardening; the history still works without it.
+    }
+  }
+
   void _writeClipboardHistorySync() {
     final file = _clipboardHistoryFile;
     if (file == null) return;
@@ -1283,6 +1294,7 @@ class WorkbenchController extends ChangeNotifier {
       );
       final tmp = File('${file.path}.tmp');
       tmp.writeAsStringSync(payload, flush: true);
+      _restrictToOwnerSync(tmp);
       try {
         tmp.renameSync(file.path);
       } catch (_) {
@@ -2632,6 +2644,7 @@ class WorkbenchController extends ChangeNotifier {
     if (tab == null || tab.ownsSshSession) return clearedDrawer;
     ++tab.connectSeq;
     ++tab.listSeq;
+    _releaseExternalEditWatchesFor(tab.sftpSessionId);
     tab.state = 'exited';
     tab.sftpSessionId = null;
     tab.loading = false;
@@ -3913,6 +3926,7 @@ class WorkbenchController extends ChangeNotifier {
     }
 
     final sftpId = tab.sftpSessionId;
+    _releaseExternalEditWatchesFor(sftpId);
     if (sftpId != null) {
       for (final item in transfers.values) {
         if (item.sessionId == sftpId && item.isActive) {
@@ -4407,6 +4421,26 @@ class WorkbenchController extends ChangeNotifier {
       });
     });
     _externalEditWatches.add(watch);
+  }
+
+  /// Cancels watchers and pending auto-uploads bound to [sftpSessionId].
+  void _releaseExternalEditWatchesFor(String? sftpSessionId) {
+    if (sftpSessionId == null || _externalEditWatches.isEmpty) return;
+    final doomed = _externalEditWatches
+        .where((w) => w.sftpSessionId == sftpSessionId)
+        .toList(growable: false);
+    for (final w in doomed) {
+      _externalEditWatches.remove(w);
+      unawaited(w.dispose());
+    }
+  }
+
+  /// Cancels every external-edit watcher (used on dispose).
+  void _releaseAllExternalEditWatches() {
+    for (final w in _externalEditWatches) {
+      unawaited(w.dispose());
+    }
+    _externalEditWatches.clear();
   }
 
   Future<void> cdFocusedTerminalTo(String remotePath) async {
@@ -6705,10 +6739,7 @@ class WorkbenchController extends ChangeNotifier {
       timer.cancel();
     }
     _uploadRefreshTimers.clear();
-    for (final w in _externalEditWatches) {
-      unawaited(w.dispose());
-    }
-    _externalEditWatches.clear();
+    _releaseAllExternalEditWatches();
     _transferNotifyTimer?.cancel();
     _transferUpdates.dispose();
     _activeTransferCount.dispose();

@@ -8,7 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'platform_file_io.dart';
 
-const String kDefaultAppVersion = '2.1.3';
+const String kDefaultAppVersion = '2.2.3';
 const String kAppVersion = String.fromEnvironment(
   'ORBIT_APP_VERSION',
   defaultValue: kDefaultAppVersion,
@@ -386,11 +386,33 @@ AppReleaseAsset? selectPlatformReleaseAsset(
   return null;
 }
 
+bool _isLoopbackHost(String host) {
+  final h = host.toLowerCase();
+  if (h == 'localhost' || h == '::1' || h == '[::1]') return true;
+  final addr = InternetAddress.tryParse(h);
+  return addr != null && addr.isLoopback;
+}
+
+/// Only `https://` is accepted; plain HTTP is limited to loopback hosts so
+/// local test servers still work without weakening the real update channel.
+bool _isSecureDownloadUri(Uri? uri) {
+  if (uri == null || !uri.hasScheme) return false;
+  final scheme = uri.scheme.toLowerCase();
+  if (scheme == 'https') return true;
+  if (scheme != 'http') return false;
+  return _isLoopbackHost(uri.host);
+}
+
 /// Extracts a 64-character lowercase SHA-256 hex digest from checksum file text.
+///
+/// When [expectedFileName] is given, only a matching file name is accepted;
+/// a single unnamed digest (for example `sha256sum` output without a file
+/// name) is also accepted. Other entries' digests are never returned.
 String? parseSha256Checksum(String raw, {String? expectedFileName}) {
   final target = expectedFileName?.trim().toLowerCase();
   final hexRegex = RegExp(r'^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$');
-  String? fallback;
+  String? unnamed;
+  String? first;
   for (final rawLine in raw.split(RegExp(r'\r?\n'))) {
     final line = rawLine.trim();
     if (line.isEmpty) continue;
@@ -398,15 +420,20 @@ String? parseSha256Checksum(String raw, {String? expectedFileName}) {
     if (match == null) continue;
     final hash = match.group(1)!.toLowerCase();
     final name = match.group(2)?.trim().toLowerCase();
-    if (target != null && name != null) {
-      final base = name.split(RegExp(r'[/\\]')).last;
-      if (base == target || name == target) {
-        return hash;
-      }
+    if (name == null || name.isEmpty) {
+      unnamed ??= hash;
+      first ??= hash;
+      continue;
     }
-    fallback ??= hash;
+    first ??= hash;
+    if (target == null) continue;
+    final base = name.split(RegExp(r'[/\\]')).last;
+    if (base == target || name == target) {
+      return hash;
+    }
   }
-  return target == null ? fallback : (fallback);
+  if (target == null) return first;
+  return unnamed;
 }
 
 /// Computes the lowercase hex SHA-256 digest of [bytes] (FIPS 180-4, zero external deps).
@@ -759,7 +786,7 @@ class AppUpdateService {
 
   Future<String?> _fetchSmallText(String url) async {
     final uri = Uri.tryParse(url);
-    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+    if (uri == null || !_isSecureDownloadUri(uri)) {
       return null;
     }
     final client = _httpClientFactory();
@@ -790,11 +817,16 @@ class AppUpdateService {
       throw const AppUpdateException('当前平台暂无可自动下载的安装包，请前往发布页手动下载');
     }
     final uri = Uri.tryParse(asset.downloadUrl);
-    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
-      throw const AppUpdateException('安装包下载地址无效');
+    if (uri == null || !_isSecureDownloadUri(uri)) {
+      throw const AppUpdateException('安装包下载地址无效：仅支持 HTTPS 下载');
     }
 
     final expectedSha256 = await _resolveExpectedSha256(release);
+    if (expectedSha256 == null) {
+      throw const AppUpdateException(
+        '未找到安装包的 SHA-256 校验值，已拒绝自动安装，请前往发布页手动下载',
+      );
+    }
     if (cancelToken?.isCancelled == true) {
       throw const AppUpdateException('已取消下载更新');
     }
@@ -806,7 +838,7 @@ class AppUpdateService {
     final partFile = File('${finalFile.path}.part');
 
     // Reuse an already-downloaded file when its SHA-256 matches the release checksum.
-    if (expectedSha256 != null && await finalFile.exists()) {
+    if (await finalFile.exists()) {
       final existingHash = await computeFileSha256(finalFile);
       if (existingHash == expectedSha256) {
         final len = await finalFile.length();
@@ -854,11 +886,9 @@ class AppUpdateService {
         throw const AppUpdateException('已取消下载更新');
       }
 
-      if (expectedSha256 != null) {
-        final actualHash = hasher.finalizeHex();
-        if (actualHash != expectedSha256) {
-          throw const AppUpdateException('安装包 SHA-256 校验失败，文件可能已损坏，已终止安装');
-        }
+      final actualHash = hasher.finalizeHex();
+      if (actualHash != expectedSha256) {
+        throw const AppUpdateException('安装包 SHA-256 校验失败，文件可能已损坏，已终止安装');
       }
 
       if (await finalFile.exists()) {

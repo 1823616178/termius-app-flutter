@@ -20,6 +20,10 @@ VERSION_RE = re.compile(
     re.MULTILINE,
 )
 
+DEFAULT_VERSION_RE = re.compile(
+    r"(const String kDefaultAppVersion = ')(\d+\.\d+\.\d+)(';)"
+)
+
 
 def locate_version(contents: str) -> re.Match[str]:
     match = VERSION_RE.search(contents)
@@ -51,6 +55,24 @@ def write_version(pubspec: Path, parts: tuple[int, int, int, int]) -> None:
     replacement = f"{match.group(1)}{format_version(parts)}{match.group(6)}"
     updated = contents[: match.start()] + replacement + contents[match.end() :]
     with pubspec.open("w", encoding="utf-8", newline="") as stream:
+        stream.write(updated)
+
+
+def sync_default_app_version(app_dir: Path, version: str) -> None:
+    """Keep the in-app fallback version in sync with pubspec so packaged builds
+    never report an older version than the one they ship."""
+    service = app_dir / "lib" / "utils" / "app_update_service.dart"
+    if not service.exists():
+        return
+    with service.open("r", encoding="utf-8", newline="") as stream:
+        contents = stream.read()
+    match = DEFAULT_VERSION_RE.search(contents)
+    if match is None or match.group(2) == version:
+        return
+    updated = (
+        contents[: match.start(2)] + version + contents[match.end(2) :]
+    )
+    with service.open("w", encoding="utf-8", newline="") as stream:
         stream.write(updated)
 
 
@@ -95,6 +117,9 @@ def main() -> int:
         selected = current if args.current else next_version(*current)
         if args.apply and not args.current:
             write_version(args.pubspec, selected)
+            sync_default_app_version(
+                args.pubspec.resolve().parent, f"{selected[0]}.{selected[1]}.{selected[2]}"
+            )
         emit_outputs(selected, args.github_output)
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)

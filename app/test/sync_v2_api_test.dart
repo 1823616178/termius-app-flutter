@@ -310,4 +310,94 @@ void main() {
 
     ctrl.dispose();
   });
+
+  testWidgets('SyncPage renders English copy when locale is en-US', (
+    tester,
+  ) async {
+    _mockPathProvider();
+    await tester.binding.setSurfaceSize(const Size(1280, 960));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final bridge = _MockSyncBridge();
+    bridge.handler = (method, payload) async {
+      switch (method) {
+        case 'syncGetStatus':
+          return <String, dynamic>{
+            'phase': 'synced',
+            'signedIn': true,
+            'vaultConfigured': true,
+            'vaultUnlocked': true,
+            'vaultId': 'vault-v2-id',
+            'keyVersion': 1,
+            'email': 'ops@example.com',
+            'serverUrl': 'https://sync.example.com',
+            'deviceId': 'dev-1',
+            'deviceName': 'Workstation',
+            'capabilities': <String, dynamic>{
+              'passwordSyncSupported': true,
+              'privateKeySyncSupported': false,
+              'hostGroupSyncSupported': true,
+              'supportedSchemaVersion': 2,
+            },
+          };
+        case 'syncGetDefaults':
+          return <String, dynamic>{
+            'serverUrl': 'https://sync.example.com',
+            'email': 'ops@example.com',
+            'rememberEmail': true,
+            'keepSignedIn': true,
+            'encryptionAvailable': true,
+          };
+        case 'syncGetServerMeta':
+          return <String, dynamic>{
+            'maintenanceMode': true,
+            'clientAnnouncement': 'Planned maintenance tonight 02:00 UTC',
+            'registrationEnabled': false,
+            'invitationRequired': true,
+          };
+        case 'syncListDevices':
+          return <dynamic>[];
+        case 'syncListRevisions':
+          return <String, dynamic>{
+            'items': <dynamic>[],
+            'pagination': <String, dynamic>{
+              'limit': 20,
+              'hasMore': false,
+              'nextBeforeRevision': null,
+            },
+          };
+        case 'listHosts':
+        case 'listGroups':
+        case 'listTunnels':
+        case 'listKnownHosts':
+          return const <dynamic>[];
+        default:
+          return <String, dynamic>{};
+      }
+    };
+
+    final ctrl = WorkbenchController(bridge);
+    await ctrl.initialize();
+    await ctrl.updatePreferences(ctrl.preferences.copyWith(locale: 'en-US'));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildOrbitTheme(highContrast: false),
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: ctrl,
+            builder: (_, _) => SyncPage(controller: ctrl),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sync server under maintenance'), findsOneWidget);
+    expect(find.text('同步服务器维护中'), findsNothing);
+    expect(find.text('Sign out all devices'), findsOneWidget);
+    expect(find.text('退出全部设备'), findsNothing);
+
+    ctrl.dispose();
+  });
 }

@@ -8,7 +8,6 @@ dirs.workspace = true
 orbit-core = { path = "../orbit-core" }
 orbit-vt = { path = "../orbit-vt" }
 parking_lot.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

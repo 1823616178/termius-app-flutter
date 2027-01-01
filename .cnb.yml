@@ -37,6 +37,12 @@
       - /root/.cargo/registry
       - ./rust/target
 
+# In-app updater source. Releases are published by the GitHub mirror, so CNB
+# builds must point updates there explicitly instead of relying on the Dart
+# fallback constant.
+.update-env: &update-env
+  ORBIT_UPDATE_REPO: 1823616178/termius-app-flutter
+
 .resolve-version: &resolve-version
   name: resolve-version
   script: bash .cnb/scripts/version.sh
@@ -168,18 +174,24 @@
   web_trigger_package:
     - name: android-manual
       <<: *docker-env
+      env:
+        <<: *update-env
       stages:
         - *resolve-version
         - *build-android
         - *upload-android-commit
     - name: linux-manual
       <<: *docker-env
+      env:
+        <<: *update-env
       stages:
         - *resolve-version
         - *build-linux
         - *upload-linux-commit
     - name: windows-manual
       <<: *windows-runner
+      env:
+        <<: *update-env
       stages:
         - *windows-build
         - *windows-upload-commit
@@ -195,6 +207,8 @@ main:
         - *verify-flutter-test
     - name: android
       <<: *docker-env
+      env:
+        <<: *update-env
       ifModify: *paths
       stages:
         - *resolve-version
@@ -202,6 +216,8 @@ main:
         - *upload-android-commit
     - name: linux
       <<: *docker-env
+      env:
+        <<: *update-env
       ifModify: *paths
       stages:
         - *resolve-version
@@ -212,6 +228,8 @@ v*:
   tag_push:
     - name: android-release
       <<: *docker-env
+      env:
+        <<: *update-env
       stages:
         - *resolve-version
         - *build-android
@@ -219,6 +237,8 @@ v*:
         - *upload-android-release
     - name: linux-release
       <<: *docker-env
+      env:
+        <<: *update-env
       stages:
         - *resolve-version
         - *build-linux
@@ -226,6 +246,8 @@ v*:
         - *upload-linux-release
     - name: windows-release
       <<: *windows-runner
+      env:
+        <<: *update-env
       stages:
         - *windows-build
         - *windows-upload-release

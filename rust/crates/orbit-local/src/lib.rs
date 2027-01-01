@@ -536,9 +536,10 @@ mod tests {
 
         // Verify SIGPIPE terminates upstream writer cleanly and no extra /dev/pts/* fd leaks.
         // Split marker literals so local PTY command echo does not satisfy the wait loop.
+        // fd 255 is skipped: bash keeps its own script descriptor there when /bin/sh is bash.
         session
             .send_input(
-                b"yes x | head -n 2 >/dev/null; printf 'PTS''_CNT=%s\\nSIG''_IGN=%s\\n' \"$(ls -l /proc/$$/fd 2>/dev/null | grep -c /dev/pts/)\" \"$(awk '/SigIgn/{print $2}' /proc/$$/status)\"\r\n"
+                b"yes x | head -n 2 >/dev/null; printf 'PTS''_CNT=%s\\nSIG''_IGN=%s\\n' \"$(ls -l /proc/$$/fd 2>/dev/null | grep /dev/pts/ | grep -vc ' 255 ->')\" \"$(awk '/SigIgn/{print $2}' /proc/$$/status)\"\r\n"
                     .to_vec(),
             )
             .await

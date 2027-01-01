@@ -8,8 +8,8 @@ $pubspec = Join-Path $repoRoot 'app\pubspec.yaml'
 $builder = Join-Path $repoRoot 'app\scripts\build_windows_msi.ps1'
 if (-not (Test-Path -LiteralPath $builder)) { throw "Missing $builder" }
 
-$version = $null
-if ($env:CNB_IS_TAG -eq 'true' -and $env:CNB_BRANCH) {
+$version = $env:BUILD_VERSION
+if (-not $version -and $env:CNB_IS_TAG -eq 'true' -and $env:CNB_BRANCH) {
     $tag = $env:CNB_BRANCH.Trim()
     if ($tag.StartsWith('v')) { $tag = $tag.Substring(1) }
     if ($tag -match '^\d+\.\d+\.\d+$') { $version = $tag }
@@ -20,8 +20,13 @@ if (-not $version) {
 }
 if (-not $version) { throw "Cannot resolve version from $pubspec" }
 
-Write-Host "Building Windows MSI for version $version"
-& $builder -Version $version
+# The in-app updater talks to GitHub Releases, so keep pointing packaged builds
+# at the repository that actually publishes them.
+$updateRepo = $env:ORBIT_UPDATE_REPO
+if (-not $updateRepo) { $updateRepo = '1823616178/termius-app-flutter' }
+
+Write-Host "Building Windows MSI for version $version (updates from $updateRepo)"
+& $builder -Version $version -UpdateRepo $updateRepo
 if ($LASTEXITCODE -ne 0) { throw "build_windows_msi.ps1 failed with exit code $LASTEXITCODE" }
 
 $msi = Join-Path $repoRoot "app\build\installers\Graphite-Orbit-$version-x64.msi"
