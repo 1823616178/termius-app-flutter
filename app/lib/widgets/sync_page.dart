@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../l10n/strings.dart';
 import '../theme/flutter_material.dart';
 import '../models/orbit_models.dart';
 import '../state/workbench_controller.dart';
@@ -20,6 +21,8 @@ class SyncPage extends StatefulWidget {
 }
 
 class _SyncPageState extends State<SyncPage> {
+  OrbitStrings get _s => widget.controller.strings;
+
   // Auth form state
   String _authMode = 'login'; // 'login' | 'register'
   final _serverUrlCtrl = TextEditingController();
@@ -109,23 +112,23 @@ class _SyncPageState extends State<SyncPage> {
   String _phaseLabel(String phase) {
     switch (phase) {
       case 'synced':
-        return '已同步';
+        return _s.t('sync.phase.synced');
       case 'syncing':
-        return '同步中...';
+        return _s.t('sync.phase.syncing');
       case 'vault-locked':
-        return '保管库未解锁';
+        return _s.t('sync.phase.vaultLocked');
       case 'signed-out':
-        return '未登录';
+        return _s.t('sync.phase.signedOut');
       case 'conflict':
-        return '存在冲突';
+        return _s.t('sync.phase.conflict');
       case 'offline':
-        return '离线模式';
+        return _s.t('sync.phase.offline');
       case 'read-only-schema':
-        return '只读保护';
+        return _s.t('sync.phase.readOnly');
       case 'error':
-        return '同步异常';
+        return _s.t('sync.phase.error');
       default:
-        return '未配置';
+        return _s.t('sync.phase.unconfigured');
     }
   }
 
@@ -177,12 +180,12 @@ class _SyncPageState extends State<SyncPage> {
     final pw = _masterPasswordCtrl.text;
     final confirm = _confirmMasterPasswordCtrl.text;
     if (pw.length < 8) {
-      widget.controller.syncActionError = '保管库主密码至少需要 8 位';
+      widget.controller.syncActionError = _s.t('sync.errVaultPasswordTooShort');
       setState(() {});
       return;
     }
     if (pw != confirm) {
-      widget.controller.syncActionError = '两次输入的主密码不一致';
+      widget.controller.syncActionError = _s.t('sync.errVaultPasswordMismatch');
       setState(() {});
       return;
     }
@@ -237,7 +240,7 @@ class _SyncPageState extends State<SyncPage> {
 
   Future<void> _copyRecoveryKey(String key) async {
     await Clipboard.setData(ClipboardData(text: key));
-    widget.controller.showNotice('恢复密钥已复制到剪贴板，请离线妥善保存');
+    widget.controller.showNotice(_s.t('sync.recoveryKeyCopied'));
   }
 
   Future<void> _probeServerMeta() async {
@@ -261,7 +264,7 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.pencil,
-              title: '重命名设备',
+              title: _s.t('sync.renameDevice'),
               subtitle: '${dev.platform} · v${dev.appVersion}',
               maxWidth: 420,
               onClose: () => Navigator.of(ctx).pop(),
@@ -270,9 +273,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '设备名称',
+                    label: _s.t('sync.deviceName'),
                     controller: nameCtrl,
-                    hint: '例如：办公室 Windows 工作站',
+                    hint: _s.t('sync.deviceNameHint'),
                     prefixIcon: LucideIcons.laptop,
                     autofocus: true,
                     required: true,
@@ -286,13 +289,13 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   onPressed: () async {
                     final next = nameCtrl.text.trim();
                     if (next.isEmpty) {
-                      setDialogState(() => err = '设备名称不能为空');
+                      setDialogState(() => err = _s.t('sync.errDeviceNameEmpty'));
                       return;
                     }
                     final ok = await widget.controller.syncRenameDevice(dev.id, next);
@@ -302,7 +305,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('保存名称'),
+                  child: Text(_s.t('sync.saveName')),
                 ),
               ],
             );
@@ -327,8 +330,8 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.keyRound,
-              title: '修改账号登录密码',
-              subtitle: '修改后将撤销所有设备登录会话，需重新登录（不影响保管库主密码）',
+              title: _s.t('sync.changePasswordTitle'),
+              subtitle: _s.t('sync.changePasswordSubtitle'),
               maxWidth: 440,
               onClose: () => Navigator.of(ctx).pop(),
               body: Column(
@@ -336,9 +339,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '当前登录密码',
+                    label: _s.t('sync.currentPassword'),
                     controller: curCtrl,
-                    hint: '输入当前账号密码',
+                    hint: _s.t('sync.currentPasswordHint'),
                     prefixIcon: LucideIcons.lock,
                     obscure: true,
                     autofocus: true,
@@ -346,18 +349,18 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '新登录密码（至少 10 位）',
+                    label: _s.t('sync.newPasswordLabel'),
                     controller: nextCtrl,
-                    hint: '输入新登录密码',
+                    hint: _s.t('sync.newPasswordHint'),
                     prefixIcon: LucideIcons.shield,
                     obscure: true,
                     required: true,
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '确认新登录密码',
+                    label: _s.t('sync.confirmPasswordLabel'),
                     controller: confirmCtrl,
-                    hint: '再次输入新登录密码',
+                    hint: _s.t('sync.confirmPasswordHint'),
                     prefixIcon: LucideIcons.shieldCheck,
                     obscure: true,
                     required: true,
@@ -371,20 +374,20 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   onPressed: () async {
                     if (curCtrl.text.isEmpty) {
-                      setDialogState(() => err = '请输入当前登录密码');
+                      setDialogState(() => err = _s.t('sync.errCurrentPasswordRequired'));
                       return;
                     }
                     if (nextCtrl.text.length < 10) {
-                      setDialogState(() => err = '新登录密码至少需要 10 位');
+                      setDialogState(() => err = _s.t('sync.errNewPasswordTooShort'));
                       return;
                     }
                     if (nextCtrl.text != confirmCtrl.text) {
-                      setDialogState(() => err = '两次输入的新密码不一致');
+                      setDialogState(() => err = _s.t('sync.errNewPasswordMismatch'));
                       return;
                     }
                     final ok = await widget.controller.syncChangePassword(
@@ -397,7 +400,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('确认修改'),
+                  child: Text(_s.t('sync.confirmChange')),
                 ),
               ],
             );
@@ -415,18 +418,16 @@ class _SyncPageState extends State<SyncPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('退出所有设备？'),
-        content: const Text(
-          '将立即吊销该账号下所有设备的会话与刷新令牌（包含当前设备），本地已保存的主机数据不受影响。',
-        ),
+        title: Text(_s.t('sync.logoutAllTitle')),
+        content: Text(_s.t('sync.logoutAllBody')),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
+            child: Text(_s.t('sync.cancel')),
           ),
           ElevatedButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认退出全部设备'),
+            child: Text(_s.t('sync.confirmLogoutAll')),
           ),
         ],
       ),
@@ -448,8 +449,8 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.trash2,
-              title: '永久注销同步账号',
-              subtitle: '将不可恢复地删除云端账号、保管库与所有历史快照（本机主机数据保留）',
+              title: _s.t('sync.deleteAccountTitle'),
+              subtitle: _s.t('sync.deleteAccountSubtitle'),
               maxWidth: 440,
               onClose: () => Navigator.of(ctx).pop(),
               body: Column(
@@ -457,9 +458,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '当前账号登录密码',
+                    label: _s.t('sync.accountPassword'),
                     controller: pwCtrl,
-                    hint: '输入账号密码验证身份',
+                    hint: _s.t('sync.accountPasswordHint'),
                     prefixIcon: LucideIcons.lock,
                     obscure: true,
                     autofocus: true,
@@ -467,7 +468,7 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '确认词（请输入大写 DELETE）',
+                    label: _s.t('sync.deleteConfirmWordLabel'),
                     controller: confirmCtrl,
                     hint: 'DELETE',
                     prefixIcon: LucideIcons.triangleAlert,
@@ -483,7 +484,7 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
@@ -492,11 +493,11 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   onPressed: () async {
                     if (pwCtrl.text.isEmpty) {
-                      setDialogState(() => err = '请输入当前账号登录密码');
+                      setDialogState(() => err = _s.t('sync.errAccountPasswordRequired'));
                       return;
                     }
                     if (confirmCtrl.text.trim() != 'DELETE') {
-                      setDialogState(() => err = '请准确输入大写 DELETE');
+                      setDialogState(() => err = _s.t('sync.errDeleteConfirmWord'));
                       return;
                     }
                     final ok = await widget.controller.syncDeleteAccount(
@@ -509,7 +510,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('确认永久注销'),
+                  child: Text(_s.t('sync.confirmDeleteAccount')),
                 ),
               ],
             );
@@ -535,8 +536,8 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.shield,
-              title: '修改保管库主密码',
-              subtitle: '用新主密码重新包裹当前 Vault Key，不改变密钥版本、恢复密钥与历史记录',
+              title: _s.t('sync.changeVaultPasswordTitle'),
+              subtitle: _s.t('sync.changeVaultPasswordSubtitle'),
               maxWidth: 440,
               onClose: () => Navigator.of(ctx).pop(),
               body: Column(
@@ -544,9 +545,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '当前账号登录密码',
+                    label: _s.t('sync.accountPassword'),
                     controller: accountPwCtrl,
-                    hint: '用于服务端身份校验',
+                    hint: _s.t('sync.forServerAuth'),
                     prefixIcon: LucideIcons.lock,
                     obscure: true,
                     autofocus: true,
@@ -554,18 +555,18 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '新保管库主密码（至少 8 位）',
+                    label: _s.t('sync.newVaultPasswordLabel'),
                     controller: masterPwCtrl,
-                    hint: '输入新的保管库主密码',
+                    hint: _s.t('sync.newVaultPasswordHint'),
                     prefixIcon: LucideIcons.shield,
                     obscure: true,
                     required: true,
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '确认新保管库主密码',
+                    label: _s.t('sync.confirmNewVaultPasswordLabel'),
                     controller: confirmCtrl,
-                    hint: '再次输入新主密码',
+                    hint: _s.t('sync.confirmNewVaultPasswordHint'),
                     prefixIcon: LucideIcons.shieldCheck,
                     obscure: true,
                     required: true,
@@ -579,20 +580,20 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   onPressed: () async {
                     if (accountPwCtrl.text.isEmpty) {
-                      setDialogState(() => err = '请输入当前账号登录密码');
+                      setDialogState(() => err = _s.t('sync.errAccountPasswordRequired'));
                       return;
                     }
                     if (masterPwCtrl.text.length < 8) {
-                      setDialogState(() => err = '新保管库主密码至少需要 8 位');
+                      setDialogState(() => err = _s.t('sync.errNewVaultPasswordTooShort'));
                       return;
                     }
                     if (masterPwCtrl.text != confirmCtrl.text) {
-                      setDialogState(() => err = '两次输入的新主密码不一致');
+                      setDialogState(() => err = _s.t('sync.errNewVaultPasswordMismatch'));
                       return;
                     }
                     final ok = await widget.controller.syncChangeVaultPassword(
@@ -605,7 +606,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('更新主密码'),
+                  child: Text(_s.t('sync.updateMasterPassword')),
                 ),
               ],
             );
@@ -632,8 +633,8 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.refreshCcw,
-              title: '轮换保管库密钥 (v${st.keyVersion} → v${st.keyVersion + 1})',
-              subtitle: '生成全新 Vault Key 与恢复密钥并重新加密云端文档，旧历史快照将被清空',
+              title: _s.t('sync.rotateVaultKeyTitle').replaceAll('{from}', '${st.keyVersion}').replaceAll('{to}', '${st.keyVersion + 1}'),
+              subtitle: _s.t('sync.rotateVaultSubtitle'),
               maxWidth: 440,
               onClose: () => Navigator.of(ctx).pop(),
               body: Column(
@@ -641,9 +642,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '当前账号登录密码',
+                    label: _s.t('sync.accountPassword'),
                     controller: accountPwCtrl,
-                    hint: '用于服务端身份校验',
+                    hint: _s.t('sync.forServerAuth'),
                     prefixIcon: LucideIcons.lock,
                     obscure: true,
                     autofocus: true,
@@ -651,9 +652,9 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   const SizedBox(height: 10),
                   OrbitDialogField(
-                    label: '保管库主密码（至少 8 位）',
+                    label: _s.t('sync.vaultPasswordLabel'),
                     controller: masterPwCtrl,
-                    hint: '用于包裹新生成的 Vault Key',
+                    hint: _s.t('sync.wrapNewVaultKeyHint'),
                     prefixIcon: LucideIcons.shield,
                     obscure: true,
                     required: true,
@@ -667,16 +668,16 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   onPressed: () async {
                     if (accountPwCtrl.text.isEmpty) {
-                      setDialogState(() => err = '请输入当前账号登录密码');
+                      setDialogState(() => err = _s.t('sync.errAccountPasswordRequired'));
                       return;
                     }
                     if (masterPwCtrl.text.length < 8) {
-                      setDialogState(() => err = '保管库主密码至少需要 8 位');
+                      setDialogState(() => err = _s.t('sync.errVaultPasswordTooShort'));
                       return;
                     }
                     final ok = await widget.controller.syncRotateVault(
@@ -689,7 +690,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('确认轮换密钥'),
+                  child: Text(_s.t('sync.confirmRotateKey')),
                 ),
               ],
             );
@@ -713,8 +714,8 @@ class _SyncPageState extends State<SyncPage> {
             final c = ctx.orbit;
             return OrbitDialogShell(
               icon: LucideIcons.trash2,
-              title: '删除云端加密保管库',
-              subtitle: '将清空云端所有密文同步文档与历史快照（本机主机、分组与隧道不受影响）',
+              title: _s.t('sync.deleteVaultTitle'),
+              subtitle: _s.t('sync.deleteVaultSubtitle'),
               maxWidth: 440,
               onClose: () => Navigator.of(ctx).pop(),
               body: Column(
@@ -722,9 +723,9 @@ class _SyncPageState extends State<SyncPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   OrbitDialogField(
-                    label: '当前账号登录密码',
+                    label: _s.t('sync.accountPassword'),
                     controller: accountPwCtrl,
-                    hint: '输入账号登录密码以确认删除',
+                    hint: _s.t('sync.deleteVaultConfirmHint'),
                     prefixIcon: LucideIcons.lock,
                     obscure: true,
                     autofocus: true,
@@ -739,7 +740,7 @@ class _SyncPageState extends State<SyncPage> {
               actions: [
                 OutlinedButton(
                   onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('取消'),
+                  child: Text(_s.t('sync.cancel')),
                 ),
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(
@@ -748,7 +749,7 @@ class _SyncPageState extends State<SyncPage> {
                   ),
                   onPressed: () async {
                     if (accountPwCtrl.text.isEmpty) {
-                      setDialogState(() => err = '请输入当前账号登录密码');
+                      setDialogState(() => err = _s.t('sync.errAccountPasswordRequired'));
                       return;
                     }
                     final ok = await widget.controller.syncDeleteVault(
@@ -760,7 +761,7 @@ class _SyncPageState extends State<SyncPage> {
                       setDialogState(() => err = widget.controller.syncActionError);
                     }
                   },
-                  child: const Text('确认删除保管库'),
+                  child: Text(_s.t('sync.confirmDeleteVault')),
                 ),
               ],
             );
@@ -776,18 +777,16 @@ class _SyncPageState extends State<SyncPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('清空所有历史快照？'),
-        content: const Text(
-          '仅清空云端历史版本记录以释放配额，不会影响当前最新的云端同步文档和本机数据。',
-        ),
+        title: Text(_s.t('sync.clearRevisionsTitle')),
+        content: Text(_s.t('sync.clearRevisionsBody')),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
+            child: Text(_s.t('sync.cancel')),
           ),
           ElevatedButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认清空历史'),
+            child: Text(_s.t('sync.confirmClearRevisions')),
           ),
         ],
       ),
@@ -848,7 +847,7 @@ class _SyncPageState extends State<SyncPage> {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  '云同步与加密密码库',
+                                  _s.t('sync.title'),
                                   style: Theme.of(context).textTheme.titleLarge,
                                 ),
                                 AnimatedContainer(
@@ -893,8 +892,8 @@ class _SyncPageState extends State<SyncPage> {
                             const SizedBox(height: 6),
                             Text(
                               st.lastSyncAt != null
-                                  ? '最近同步：${_formatIso(st.lastSyncAt!)} · 版本 rev-${st.lastRevision ?? '0'}${st.pendingChanges ? ' · 有本地待同步更改' : ''}'
-                                  : '所有 SSH 主机、分组与可选密码均在本地通过 AES-256-GCM + Argon2id 加密后再上传，与 Electron / HarmonyOS 端完全兼容。',
+                                  ? _s.t('sync.lastSynced').replaceAll('{at}', _formatIso(st.lastSyncAt!)).replaceAll('{rev}', st.lastRevision?.toString() ?? '0').replaceAll('{pending}', st.pendingChanges ? _s.t('sync.pendingSuffix') : '')
+                                  : _s.t('sync.e2eeDescription'),
                               style: TextStyle(
                                 color: c.textSecondary,
                                 fontSize: 12.5,
@@ -918,7 +917,7 @@ class _SyncPageState extends State<SyncPage> {
                                 )
                               : const Icon(LucideIcons.refreshCw, size: 14),
                           label: Text(
-                            st.phase == 'syncing' ? '同步中...' : '立即同步',
+                            st.phase == 'syncing' ? _s.t('sync.phase.syncing') : _s.t('sync.syncNow'),
                           ),
                         )
                       else if (!st.signedIn &&
@@ -927,7 +926,7 @@ class _SyncPageState extends State<SyncPage> {
                         ElevatedButton.icon(
                           onPressed: busy ? null : ctrl.syncNow,
                           icon: const Icon(LucideIcons.refreshCw, size: 14),
-                          label: const Text('重试连接'),
+                          label: Text(_s.t('sync.retryConnect')),
                         ),
                     ],
                   ),
@@ -938,8 +937,8 @@ class _SyncPageState extends State<SyncPage> {
                     _BannerBox(
                       color: c.warning,
                       icon: LucideIcons.wrench,
-                      title: '同步服务器维护中',
-                      body: '服务端当前处于维护模式，写操作（上传、轮换、回滚、清空历史）暂不可用，请稍后重试。',
+                      title: _s.t('sync.maintenanceTitle'),
+                      body: _s.t('sync.maintenanceBody'),
                     ),
                     const SizedBox(height: 12),
                   ],
@@ -947,7 +946,7 @@ class _SyncPageState extends State<SyncPage> {
                     _BannerBox(
                       color: c.accentSecondary,
                       icon: LucideIcons.megaphone,
-                      title: '服务端公告',
+                      title: _s.t('sync.serverAnnouncement'),
                       body: ctrl.syncServerMeta!.clientAnnouncement.trim(),
                     ),
                     const SizedBox(height: 12),
@@ -958,11 +957,11 @@ class _SyncPageState extends State<SyncPage> {
                     _BannerBox(
                       color: c.error,
                       icon: LucideIcons.shieldAlert,
-                      title: '同步提示',
+                      title: _s.t('sync.noticeTitle'),
                       body: errorMsg,
                       trailing: OrbitIconAction(
                         icon: LucideIcons.x,
-                        tooltip: '关闭提示',
+                        tooltip: _s.t('sync.noticeTooltip'),
                         onTap: ctrl.clearSyncActionError,
                       ),
                     ),
@@ -974,9 +973,9 @@ class _SyncPageState extends State<SyncPage> {
                     _BannerBox(
                       color: c.warning,
                       icon: LucideIcons.triangleAlert,
-                      title: '只读保护模式',
+                      title: _s.t('sync.readOnlyBannerTitle'),
                       body:
-                          '云端同步文档版本 v${st.remoteSchemaVersion ?? '?'} 高于当前客户端支持版本，已暂停写入以防止覆盖高版本数据。',
+                          _s.t('sync.highSchemaBannerBody').replaceAll('{version}', '${st.remoteSchemaVersion ?? '?'}'),
                     ),
                     const SizedBox(height: 12),
                   ],
@@ -1004,7 +1003,7 @@ class _SyncPageState extends State<SyncPage> {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  '请立即离线保存您的保管库恢复密钥（仅显示一次）',
+                                  _s.t('sync.recoveryKeyBannerTitle'),
                                   style: TextStyle(
                                     color: c.accentPrimary,
                                     fontSize: 13.5,
@@ -1016,7 +1015,7 @@ class _SyncPageState extends State<SyncPage> {
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            '如果忘记保管库主密码，这是恢复端到端加密云端主机与密码的唯一凭证。服务器不保存明文主密码或恢复密钥。',
+                            _s.t('sync.recoveryKeyBannerBody'),
                             style: TextStyle(
                               color: c.textSecondary,
                               fontSize: 12,
@@ -1052,11 +1051,11 @@ class _SyncPageState extends State<SyncPage> {
                                 onPressed: () =>
                                     _copyRecoveryKey(ctrl.pendingRecoveryKey!),
                                 icon: const Icon(LucideIcons.copy, size: 14),
-                                label: const Text('复制密钥'),
+                                label: Text(_s.t('sync.copyKey')),
                               ),
                               OutlinedButton(
                                 onPressed: ctrl.dismissRecoveryKey,
-                                child: const Text('我已保存'),
+                                child: Text(_s.t('sync.savedIt')),
                               ),
                             ],
                           ),
@@ -1125,7 +1124,7 @@ class _SyncPageState extends State<SyncPage> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            '当前同步范围（协议 v${st.supportedSchemaVersion}）：${ctrl.hosts.length} 台 SSH 主机（含主机分组归属，其中 $savedPasswordCount 台已保存密码）· ${ctrl.groups.length} 个分组 · ${ctrl.tunnels.length} 条端口转发隧道。其他客户端的私钥与中继隧道字段将在同步时自动无损保留。',
+                            _s.t('sync.scopeSummary').replaceAll('{version}', st.supportedSchemaVersion.toString()).replaceAll('{hosts}', '${ctrl.hosts.length}').replaceAll('{saved}', '$savedPasswordCount').replaceAll('{groups}', '${ctrl.groups.length}').replaceAll('{tunnels}', '${ctrl.tunnels.length}'),
                             style: TextStyle(
                               color: c.textSecondary,
                               fontSize: 12.5,
@@ -1135,7 +1134,7 @@ class _SyncPageState extends State<SyncPage> {
                         const SizedBox(width: 12),
                         OutlinedButton(
                           onPressed: () => ctrl.setPage(OrbitPage.hosts),
-                          child: const Text('主机管理'),
+                          child: Text(_s.t('sync.manageHosts')),
                         ),
                       ],
                     ),
@@ -1156,7 +1155,7 @@ class _SyncPageState extends State<SyncPage> {
 
     return _SyncCard(
       icon: LucideIcons.cloud,
-      title: '同步服务器与账号',
+      title: _s.t('sync.serverAndAccountTitle'),
       child: !st.signedIn
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1164,13 +1163,13 @@ class _SyncPageState extends State<SyncPage> {
                 Row(
                   children: [
                     _SegmentButton(
-                      label: '登录已有账号',
+                      label: _s.t('sync.loginExisting'),
                       active: _authMode == 'login',
                       onTap: () => setState(() => _authMode = 'login'),
                     ),
                     const SizedBox(width: 8),
                     _SegmentButton(
-                      label: '注册新账号',
+                      label: _s.t('sync.registerNew'),
                       active: _authMode == 'register',
                       onTap: () => setState(() => _authMode = 'register'),
                     ),
@@ -1182,7 +1181,7 @@ class _SyncPageState extends State<SyncPage> {
                   children: [
                     Expanded(
                       child: OrbitDialogField(
-                        label: '同步服务器地址',
+                        label: _s.t('sync.serverUrlLabel'),
                         controller: _serverUrlCtrl,
                         hint: 'https://sync.example.com',
                         prefixIcon: LucideIcons.globe,
@@ -1196,7 +1195,7 @@ class _SyncPageState extends State<SyncPage> {
                           ? null
                           : _probeServerMeta,
                       icon: const Icon(LucideIcons.radar, size: 13.5),
-                      label: const Text('检测'),
+                      label: Text(_s.t('sync.probe')),
                     ),
                   ],
                 ),
@@ -1228,7 +1227,7 @@ class _SyncPageState extends State<SyncPage> {
                                     ),
                                     const SizedBox(width: 6),
                                     Text(
-                                      '检测到非本机明文 HTTP 地址',
+                                      _s.t('sync.insecureWarnTitle'),
                                       style: TextStyle(
                                         color: c.warning,
                                         fontSize: 12,
@@ -1239,7 +1238,7 @@ class _SyncPageState extends State<SyncPage> {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '虽然保管库密文是端到端加密的，但明文 HTTP 仍可能暴露登录令牌或遭受中间人攻击。仅建议在受信任内网使用。',
+                                  _s.t('sync.insecureWarnBody'),
                                   style: TextStyle(
                                     color: c.textSecondary,
                                     fontSize: 11.5,
@@ -1257,7 +1256,7 @@ class _SyncPageState extends State<SyncPage> {
                                     controlAffinity:
                                         ListTileControlAffinity.leading,
                                     title: Text(
-                                      '我了解明文 HTTP 风险，允许连接该地址',
+                                      _s.t('sync.insecureAck'),
                                       style: TextStyle(
                                         color: c.textPrimary,
                                         fontSize: 12,
@@ -1273,16 +1272,16 @@ class _SyncPageState extends State<SyncPage> {
                 ),
                 const SizedBox(height: 12),
                 OrbitDialogField(
-                  label: '账号邮箱',
+                  label: _s.t('sync.emailLabel'),
                   controller: _emailCtrl,
                   hint: 'name@example.com',
                   prefixIcon: LucideIcons.mail,
                 ),
                 const SizedBox(height: 12),
                 OrbitDialogField(
-                  label: _authMode == 'register' ? '登录密码（至少 10 位）' : '登录密码',
+                  label: _authMode == 'register' ? _s.t('sync.passwordRegisterLabel') : _s.t('sync.passwordLabel'),
                   controller: _authPasswordCtrl,
-                  hint: '输入账号密码',
+                  hint: _s.t('sync.passwordHint'),
                   prefixIcon: LucideIcons.lock,
                   obscure: true,
                   onSubmitted: (_) => _submitAuth(),
@@ -1302,19 +1301,19 @@ class _SyncPageState extends State<SyncPage> {
                                 _BannerBox(
                                   color: c.warning,
                                   icon: LucideIcons.ban,
-                                  title: '服务端未开放注册',
-                                  body: '当前同步服务器已关闭新账号注册，请使用已有账号登录或联系管理员。',
+                                  title: _s.t('sync.registerClosedTitle'),
+                                  body: _s.t('sync.registerClosedBody'),
                                 ),
                                 const SizedBox(height: 10),
                               ],
                               OrbitDialogField(
                                 label: ctrl.syncServerMeta?.invitationRequired == true
-                                    ? '邀请码（服务端必填）'
-                                    : '邀请码（如服务端开启）',
+                                    ? _s.t('sync.inviteRequired')
+                                    : _s.t('sync.inviteOptional'),
                                 controller: _inviteCodeCtrl,
                                 hint: ctrl.syncServerMeta?.invitationRequired == true
-                                    ? '请输入管理员提供的邀请码'
-                                    : '可选，8–64 位',
+                                    ? _s.t('sync.inviteHint')
+                                    : _s.t('sync.invitePlaceholder'),
                                 prefixIcon: LucideIcons.ticket,
                                 mono: true,
                                 required: ctrl.syncServerMeta?.invitationRequired == true,
@@ -1333,7 +1332,7 @@ class _SyncPageState extends State<SyncPage> {
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
                   title: Text(
-                    '记住登录邮箱',
+                    _s.t('sync.rememberEmail'),
                     style: TextStyle(color: c.textSecondary, fontSize: 12.5),
                   ),
                 ),
@@ -1347,8 +1346,8 @@ class _SyncPageState extends State<SyncPage> {
                   controlAffinity: ListTileControlAffinity.leading,
                   title: Text(
                     ctrl.encryptionAvailable
-                        ? '保持登录状态（刷新令牌经 ${ctrl.encryptionBackend.toUpperCase()} 加密持久化）'
-                        : '系统安全加密不可用，无法保持登录状态',
+                        ? _s.t('sync.keepSignedInEncrypted').replaceAll('{backend}', ctrl.encryptionBackend.toUpperCase())
+                        : _s.t('sync.keepSignedInUnavailable'),
                     style: TextStyle(color: c.textSecondary, fontSize: 12.5),
                   ),
                 ),
@@ -1369,11 +1368,11 @@ class _SyncPageState extends State<SyncPage> {
                                 coreColor: c.accentSecondary,
                               ),
                               const SizedBox(width: 8),
-                              const Text('正在连接...'),
+                              Text(_s.t('sync.connecting')),
                             ],
                           )
                         : Text(
-                            _authMode == 'register' ? '注册并连接' : '登录并连接',
+                            _authMode == 'register' ? _s.t('sync.registerAndConnect') : _s.t('sync.loginAndConnect'),
                           ),
                   ),
                 ),
@@ -1386,15 +1385,15 @@ class _SyncPageState extends State<SyncPage> {
                   _BannerBox(
                     color: c.warning,
                     icon: LucideIcons.triangleAlert,
-                    title: '当前正通过明文 HTTP 连接',
-                    body: '建议尽快为同步服务器启用 HTTPS 反向代理。',
+                    title: _s.t('sync.insecureConnectedTitle'),
+                    body: _s.t('sync.insecureConnectedBody'),
                   ),
                   const SizedBox(height: 10),
                 ],
-                _MetaRow('服务器', st.serverUrl),
-                _MetaRow('登录邮箱', st.email),
+                _MetaRow(_s.t('sync.server'), st.serverUrl),
+                _MetaRow(_s.t('sync.loginEmail'), st.email),
                 _MetaRow(
-                  '当前设备',
+                  _s.t('sync.currentDevice'),
                   '${st.deviceName} (${st.deviceId.length > 8 ? st.deviceId.substring(0, 8) : st.deviceId})',
                 ),
                 const SizedBox(height: 10),
@@ -1408,7 +1407,7 @@ class _SyncPageState extends State<SyncPage> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    '本地增删改后自动同步',
+                    _s.t('sync.autoSyncAfterChange'),
                     style: TextStyle(color: c.textPrimary, fontSize: 13),
                   ),
                 ),
@@ -1420,7 +1419,7 @@ class _SyncPageState extends State<SyncPage> {
                   dense: true,
                   contentPadding: EdgeInsets.zero,
                   title: Text(
-                    '保持登录状态（${ctrl.encryptionBackend.toUpperCase()} 加密）',
+                    _s.t('sync.keepSignedInBackend').replaceAll('{backend}', ctrl.encryptionBackend.toUpperCase()),
                     style: TextStyle(color: c.textPrimary, fontSize: 13),
                   ),
                 ),
@@ -1431,11 +1430,11 @@ class _SyncPageState extends State<SyncPage> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      '写入策略',
+                      _s.t('sync.writePolicy'),
                       style: TextStyle(color: c.textSecondary, fontSize: 12.5),
                     ),
                     _SegmentButton(
-                      label: '实时写入云端',
+                      label: _s.t('sync.writeRealtime'),
                       active: st.writeMode == 'realtime',
                       onTap: busy
                           ? null
@@ -1444,7 +1443,7 @@ class _SyncPageState extends State<SyncPage> {
                               ),
                     ),
                     _SegmentButton(
-                      label: '仅本地修改',
+                      label: _s.t('sync.writeLocalOnly'),
                       active: st.writeMode == 'local-only',
                       onTap: busy
                           ? null
@@ -1462,17 +1461,17 @@ class _SyncPageState extends State<SyncPage> {
                     OutlinedButton.icon(
                       onPressed: busy ? null : () => ctrl.syncLogout(revokeDevice: true),
                       icon: const Icon(LucideIcons.logOut, size: 14),
-                      label: const Text('退出登录'),
+                      label: Text(_s.t('sync.signOut')),
                     ),
                     OutlinedButton.icon(
                       onPressed: busy ? null : _showLogoutAllConfirmDialog,
                       icon: const Icon(LucideIcons.monitorOff, size: 14),
-                      label: const Text('退出全部设备'),
+                      label: Text(_s.t('sync.signOutAll')),
                     ),
                     OutlinedButton.icon(
                       onPressed: busy ? null : _showChangePasswordDialog,
                       icon: const Icon(LucideIcons.keyRound, size: 14),
-                      label: const Text('修改登录密码'),
+                      label: Text(_s.t('sync.changePassword')),
                     ),
                     OutlinedButton.icon(
                       onPressed: busy ? null : _showDeleteAccountDialog,
@@ -1481,7 +1480,7 @@ class _SyncPageState extends State<SyncPage> {
                         side: BorderSide(color: c.error.withValues(alpha: 0.45)),
                       ),
                       icon: Icon(LucideIcons.trash2, size: 14, color: c.error),
-                      label: const Text('注销账号'),
+                      label: Text(_s.t('sync.deleteAccount')),
                     ),
                   ],
                 ),
@@ -1499,10 +1498,10 @@ class _SyncPageState extends State<SyncPage> {
     final ctrl = widget.controller;
     return _SyncCard(
       icon: st.vaultUnlocked ? LucideIcons.lockOpen : LucideIcons.lock,
-      title: '零知识保管库与云端密码同步',
+      title: _s.t('sync.vaultTitle'),
       child: !st.signedIn
           ? Text(
-              '请先在左侧登录同步账号，随后可创建或解锁端到端加密保管库并开启 SSH 密码同步。',
+              _s.t('sync.vaultLoginHint'),
               style: TextStyle(color: c.textMuted, fontSize: 12.5),
             )
           : !st.vaultConfigured
@@ -1510,22 +1509,22 @@ class _SyncPageState extends State<SyncPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '首次启用同步需要设置独立的“保管库主密码”。主密码仅在本地经 Argon2id 派生加密密钥，永不上传服务器。',
+                      _s.t('sync.vaultFirstHint'),
                       style: TextStyle(color: c.textSecondary, fontSize: 12.5),
                     ),
                     const SizedBox(height: 12),
                     OrbitDialogField(
-                      label: '保管库主密码（至少 8 位）',
+                      label: _s.t('sync.vaultPasswordLabel'),
                       controller: _masterPasswordCtrl,
-                      hint: '输入保管库主密码',
+                      hint: _s.t('sync.vaultPasswordHint'),
                       prefixIcon: LucideIcons.shield,
                       obscure: true,
                     ),
                     const SizedBox(height: 12),
                     OrbitDialogField(
-                      label: '确认保管库主密码',
+                      label: _s.t('sync.vaultConfirmHint'),
                       controller: _confirmMasterPasswordCtrl,
-                      hint: '再次输入主密码',
+                      hint: _s.t('sync.vaultConfirmAgainHint'),
                       prefixIcon: LucideIcons.shieldCheck,
                       obscure: true,
                       onSubmitted: (_) => _submitCreateVault(),
@@ -1536,7 +1535,7 @@ class _SyncPageState extends State<SyncPage> {
                       child: ElevatedButton.icon(
                         onPressed: busy ? null : _submitCreateVault,
                         icon: const Icon(LucideIcons.shieldCheck, size: 14),
-                        label: const Text('创建加密保管库并生成恢复密钥'),
+                        label: Text(_s.t('sync.createVault')),
                       ),
                     ),
                   ],
@@ -1548,14 +1547,14 @@ class _SyncPageState extends State<SyncPage> {
                         Row(
                           children: [
                             _SegmentButton(
-                              label: '主密码解锁',
+                              label: _s.t('sync.unlockWithPassword'),
                               active: _vaultMode == 'unlock',
                               onTap: () =>
                                   setState(() => _vaultMode = 'unlock'),
                             ),
                             const SizedBox(width: 8),
                             _SegmentButton(
-                              label: '恢复密钥解锁',
+                              label: _s.t('sync.unlockWithRecoveryKey'),
                               active: _vaultMode == 'recover',
                               onTap: () =>
                                   setState(() => _vaultMode = 'recover'),
@@ -1565,9 +1564,9 @@ class _SyncPageState extends State<SyncPage> {
                         const SizedBox(height: 12),
                         if (_vaultMode == 'unlock') ...[
                           OrbitDialogField(
-                            label: '输入保管库主密码（密钥版本 v${st.keyVersion}）',
+                            label: _s.t('sync.vaultPasswordVersionLabel').replaceAll('{version}', '${st.keyVersion}'),
                             controller: _masterPasswordCtrl,
-                            hint: '输入保管库主密码',
+                            hint: _s.t('sync.vaultPasswordHint'),
                             prefixIcon: LucideIcons.lock,
                             obscure: true,
                             onSubmitted: (_) => _submitUnlockVault(),
@@ -1578,12 +1577,12 @@ class _SyncPageState extends State<SyncPage> {
                             child: ElevatedButton.icon(
                               onPressed: busy ? null : _submitUnlockVault,
                               icon: const Icon(LucideIcons.lockOpen, size: 14),
-                              label: const Text('解锁保管库并拉取云端数据'),
+                              label: Text(_s.t('sync.unlockVaultAction')),
                             ),
                           ),
                         ] else ...[
                           OrbitDialogField(
-                            label: '恢复密钥（SPM1-...）',
+                            label: _s.t('sync.recoveryKeyLabel'),
                             controller: _recoveryKeyCtrl,
                             hint: 'SPM1-XXXX...-XXXXXXXXXXXX',
                             prefixIcon: LucideIcons.keyRound,
@@ -1591,9 +1590,9 @@ class _SyncPageState extends State<SyncPage> {
                           ),
                           const SizedBox(height: 12),
                           OrbitDialogField(
-                            label: '重置新保管库主密码（可选，至少 8 位）',
+                            label: _s.t('sync.resetVaultPasswordLabel'),
                             controller: _resetMasterPasswordCtrl,
-                            hint: '留空则保持原主密码',
+                            hint: _s.t('sync.resetVaultPasswordHint'),
                             prefixIcon: LucideIcons.shield,
                             obscure: true,
                             onChanged: (_) => setState(() {}),
@@ -1601,9 +1600,9 @@ class _SyncPageState extends State<SyncPage> {
                           if (_resetMasterPasswordCtrl.text.isNotEmpty) ...[
                             const SizedBox(height: 12),
                             OrbitDialogField(
-                              label: '当前账号登录密码（重置主密码需身份校验）',
+                              label: _s.t('sync.resetAccountPasswordLabel'),
                               controller: _recoverAccountPasswordCtrl,
-                              hint: '输入账号登录密码',
+                              hint: _s.t('sync.accountPasswordInputHint'),
                               prefixIcon: LucideIcons.lock,
                               obscure: true,
                             ),
@@ -1614,7 +1613,7 @@ class _SyncPageState extends State<SyncPage> {
                             child: ElevatedButton.icon(
                               onPressed: busy ? null : _submitRecoverVault,
                               icon: const Icon(LucideIcons.keyRound, size: 14),
-                              label: const Text('使用恢复密钥解锁'),
+                              label: Text(_s.t('sync.unlockWithRecoveryKeyAction')),
                             ),
                           ),
                         ],
@@ -1623,14 +1622,14 @@ class _SyncPageState extends State<SyncPage> {
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _MetaRow('保管库 ID', st.vaultId ?? '—'),
+                        _MetaRow(_s.t('sync.vaultId'), st.vaultId ?? '—'),
                         _MetaRow(
-                          '密钥版本',
+                          _s.t('sync.keyVersion'),
                           'v${st.keyVersion} (AES-256-GCM + Argon2id)',
                         ),
                         _MetaRow(
-                          '同步协议',
-                          'SyncDocument v${st.supportedSchemaVersion}（含主机分组与隧道）',
+                          _s.t('sync.syncProtocol'),
+                          _s.t('sync.protocolDocument').replaceAll('{version}', '${st.supportedSchemaVersion}'),
                         ),
                         const SizedBox(height: 10),
                         // Cloud Password Sync Highlight Box
@@ -1664,7 +1663,7 @@ class _SyncPageState extends State<SyncPage> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      '云端加密同步 SSH 密码',
+                                      _s.t('sync.syncPasswordsTitle'),
                                       style: TextStyle(
                                         color: c.textPrimary,
                                         fontSize: 13.5,
@@ -1681,8 +1680,8 @@ class _SyncPageState extends State<SyncPage> {
                               ),
                               Text(
                                 st.syncPasswords
-                                    ? '已开启：当前本地已保存的 $savedPasswordCount 个 SSH 密码会端到端加密后随主机同步到其他设备；拉取到新设备后自动经系统原生加密入库。'
-                                    : '未开启：仅同步主机地址、用户名与分组，SSH 密码仅保留在本机安全存储。开启后会立即加密上传当前保存的 $savedPasswordCount 个密码。',
+                                    ? _s.t('sync.passwordSyncOn').replaceAll('{count}', '$savedPasswordCount')
+                                    : _s.t('sync.passwordSyncOff').replaceAll('{count}', '$savedPasswordCount'),
                                 style: TextStyle(
                                   color: c.textSecondary,
                                   fontSize: 12,
@@ -1711,7 +1710,7 @@ class _SyncPageState extends State<SyncPage> {
                                                 CrossAxisAlignment.start,
                                             children: [
                                               Text(
-                                                '关闭密码同步将触发保管库密钥轮换（v${st.keyVersion} → v${st.keyVersion + 1}），生成全新 Vault Key 与恢复密钥，并向云端上传剥离密码后的密文文档（本地已存密码不受影响）。',
+                                                _s.t('sync.disablePasswordSyncWarn').replaceAll('{from}', '${st.keyVersion}').replaceAll('{to}', '${st.keyVersion + 1}'),
                                                 style: TextStyle(
                                                   color: c.warning,
                                                   fontSize: 12,
@@ -1719,10 +1718,10 @@ class _SyncPageState extends State<SyncPage> {
                                               ),
                                               const SizedBox(height: 10),
                                               OrbitDialogField(
-                                                label: '当前账号登录密码',
+                                                label: _s.t('sync.accountPassword'),
                                                 controller:
                                                     _rotateAccountPasswordCtrl,
-                                                hint: '用于服务端身份校验',
+                                                hint: _s.t('sync.forServerAuth'),
                                                 prefixIcon: LucideIcons.lock,
                                                 obscure: true,
                                                 onChanged: (_) =>
@@ -1730,10 +1729,10 @@ class _SyncPageState extends State<SyncPage> {
                                               ),
                                               const SizedBox(height: 10),
                                               OrbitDialogField(
-                                                label: '保管库主密码（至少 8 位）',
+                                                label: _s.t('sync.vaultPasswordLabel'),
                                                 controller:
                                                     _rotateMasterPasswordCtrl,
-                                                hint: '用于加密新密钥',
+                                                hint: _s.t('sync.wrapVaultKeyHint'),
                                                 prefixIcon: LucideIcons.shield,
                                                 obscure: true,
                                                 onChanged: (_) =>
@@ -1763,8 +1762,8 @@ class _SyncPageState extends State<SyncPage> {
                                                       disabledForegroundColor:
                                                           c.textDisabled,
                                                     ),
-                                                    child: const Text(
-                                                      '确认关闭并轮换密钥',
+                                                    child: Text(
+                                                      _s.t('sync.confirmDisablePasswordSync'),
                                                     ),
                                                   ),
                                                   const SizedBox(width: 8),
@@ -1773,7 +1772,7 @@ class _SyncPageState extends State<SyncPage> {
                                                       () => _showRotateBox =
                                                           false,
                                                     ),
-                                                    child: const Text('取消'),
+                                                    child: Text(_s.t('sync.cancel')),
                                                   ),
                                                 ],
                                               ),
@@ -1798,7 +1797,7 @@ class _SyncPageState extends State<SyncPage> {
                             const SizedBox(width: 6),
                             Expanded(
                               child: Text(
-                                '${st.keySyncReason.isNotEmpty ? st.keySyncReason : '桌面端通过 OpenSSH Agent 管理私钥，不上传私钥。'} · 本机凭据保护：${ctrl.encryptionAvailable ? ctrl.encryptionBackend.toUpperCase() : '不可用'}',
+                                '${st.keySyncReason.isNotEmpty ? st.keySyncReason : _s.t('sync.desktopAgentKeyNote')}${_s.t('sync.localCredProtection').replaceAll('{backend}', ctrl.encryptionAvailable ? ctrl.encryptionBackend.toUpperCase() : _s.t('sync.unavailable'))}',
                                 style: TextStyle(
                                   color: c.textMuted,
                                   fontSize: 11.5,
@@ -1815,17 +1814,17 @@ class _SyncPageState extends State<SyncPage> {
                             OutlinedButton.icon(
                               onPressed: busy ? null : ctrl.syncLockVault,
                               icon: const Icon(LucideIcons.lock, size: 14),
-                              label: const Text('立即锁定'),
+                              label: Text(_s.t('sync.lockNow')),
                             ),
                             OutlinedButton.icon(
                               onPressed: busy ? null : _showChangeVaultPasswordDialog,
                               icon: const Icon(LucideIcons.shield, size: 14),
-                              label: const Text('修改主密码'),
+                              label: Text(_s.t('sync.changeMasterPassword')),
                             ),
                             OutlinedButton.icon(
                               onPressed: busy ? null : _showRotateVaultDialog,
                               icon: const Icon(LucideIcons.refreshCcw, size: 14),
-                              label: const Text('轮换密钥'),
+                              label: Text(_s.t('sync.rotateKey')),
                             ),
                             OutlinedButton.icon(
                               onPressed: busy ? null : _showDeleteVaultDialog,
@@ -1834,7 +1833,7 @@ class _SyncPageState extends State<SyncPage> {
                                 side: BorderSide(color: c.error.withValues(alpha: 0.45)),
                               ),
                               icon: Icon(LucideIcons.trash2, size: 14, color: c.error),
-                              label: const Text('删除云端保管库'),
+                              label: Text(_s.t('sync.deleteCloudVault')),
                             ),
                           ],
                         ),
@@ -1867,7 +1866,7 @@ class _SyncPageState extends State<SyncPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '检测到 ${conflicts.length} 项并发修改冲突，请逐项选择保留本地或使用云端版本',
+                  _s.t('sync.conflictBanner').replaceAll('{count}', '${conflicts.length}'),
                   style: TextStyle(
                     color: c.textPrimary,
                     fontSize: 14,
@@ -1888,7 +1887,7 @@ class _SyncPageState extends State<SyncPage> {
                               .toList(),
                         ),
                 icon: const Icon(LucideIcons.check, size: 14),
-                label: const Text('应用并同步'),
+                label: Text(_s.t('sync.applyAndSync')),
               ),
             ],
           ),
@@ -1942,7 +1941,7 @@ class _SyncPageState extends State<SyncPage> {
                     children: [
                       Expanded(
                         child: _ChoiceTile(
-                          label: '保留本地：${item.localDisplay}',
+                          label: _s.t('sync.keepLocal').replaceAll('{name}', item.localDisplay),
                           selected: _conflictChoices[item.id] == 'local',
                           onTap: () =>
                               setState(() => _conflictChoices[item.id] = 'local'),
@@ -1951,7 +1950,7 @@ class _SyncPageState extends State<SyncPage> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: _ChoiceTile(
-                          label: '使用云端：${item.remoteDisplay}',
+                          label: _s.t('sync.useCloud').replaceAll('{name}', item.remoteDisplay),
                           selected: _conflictChoices[item.id] == 'remote',
                           onTap: () => setState(
                             () => _conflictChoices[item.id] = 'remote',
@@ -1992,7 +1991,7 @@ class _SyncPageState extends State<SyncPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               _SegmentButton(
-                label: '已登录设备 (${ctrl.syncDevices.length})',
+                label: _s.t('sync.devicesTab').replaceAll('{count}', '${ctrl.syncDevices.length}'),
                 active: _manageTab == 'devices',
                 onTap: () {
                   setState(() => _manageTab = 'devices');
@@ -2000,7 +1999,7 @@ class _SyncPageState extends State<SyncPage> {
                 },
               ),
               _SegmentButton(
-                label: '历史快照 (${ctrl.syncRevisions.length})',
+                label: _s.t('sync.revisionsTab').replaceAll('{count}', '${ctrl.syncRevisions.length}'),
                 active: _manageTab == 'revisions',
                 onTap: () {
                   setState(() => _manageTab = 'revisions');
@@ -2013,7 +2012,7 @@ class _SyncPageState extends State<SyncPage> {
                 icon: ctrl.syncManageLoading
                     ? const OrbitMini3dIndicator(size: 13)
                     : const Icon(LucideIcons.refreshCw, size: 13),
-                label: const Text('刷新'),
+                label: Text(_s.t('sync.refresh')),
               ),
               if (_manageTab == 'revisions' && ctrl.syncRevisions.isNotEmpty)
                 OutlinedButton.icon(
@@ -2023,7 +2022,7 @@ class _SyncPageState extends State<SyncPage> {
                     side: BorderSide(color: c.error.withValues(alpha: 0.45)),
                   ),
                   icon: Icon(LucideIcons.trash2, size: 13, color: c.error),
-                  label: const Text('清空历史'),
+                  label: Text(_s.t('sync.clearHistory')),
                 ),
             ],
           ),
@@ -2031,20 +2030,20 @@ class _SyncPageState extends State<SyncPage> {
           if (ctrl.syncManageLoading &&
               ((_manageTab == 'devices' && ctrl.syncDevices.isEmpty) ||
                   (_manageTab != 'devices' && ctrl.syncRevisions.isEmpty)))
-            const Center(
+            Center(
               child: Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
+                padding: const EdgeInsets.symmetric(vertical: 12),
                 child: Orbit3dLoadingIndicator(
-                  key: ValueKey('sync-manage-loading-3d'),
+                  key: const ValueKey('sync-manage-loading-3d'),
                   size: 100,
-                  label: '正在加载同步记录...',
+                  label: _s.t('sync.loadingManage'),
                 ),
               ),
             )
           else if (_manageTab == 'devices')
             ctrl.syncDevices.isEmpty
                 ? Text(
-                    '暂无设备记录',
+                    _s.t('sync.noDevices'),
                     style: TextStyle(color: c.textMuted, fontSize: 12.5),
                   )
                 : Column(
@@ -2074,7 +2073,7 @@ class _SyncPageState extends State<SyncPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      '${dev.name}${dev.current ? '（当前设备）' : ''}',
+                                      '${dev.name}${dev.current ? _s.t('sync.currentDeviceSuffix') : ''}',
                                       style: TextStyle(
                                         color: c.textPrimary,
                                         fontSize: 13,
@@ -2082,7 +2081,7 @@ class _SyncPageState extends State<SyncPage> {
                                       ),
                                     ),
                                     Text(
-                                      '${dev.platform} · v${dev.appVersion} · 最近活跃 ${_formatIso(dev.lastSeenAt)}',
+                                      _s.t('sync.deviceMeta').replaceAll('{platform}', dev.platform).replaceAll('{version}', dev.appVersion).replaceAll('{at}', _formatIso(dev.lastSeenAt)),
                                       style: TextStyle(
                                         color: c.textMuted,
                                         fontSize: 11.5,
@@ -2097,7 +2096,7 @@ class _SyncPageState extends State<SyncPage> {
                                   size: 15,
                                   color: busy ? c.textMuted : c.textSecondary,
                                 ),
-                                tooltip: '重命名设备',
+                                tooltip: _s.t('sync.renameDevice'),
                                 visualDensity: VisualDensity.compact,
                                 onPressed: busy
                                     ? null
@@ -2110,7 +2109,7 @@ class _SyncPageState extends State<SyncPage> {
                                     : () => dev.current
                                         ? ctrl.syncLogout(revokeDevice: true)
                                         : ctrl.syncRevokeDevice(dev.id),
-                                child: Text(dev.current ? '退出登录' : '吊销会话'),
+                                child: Text(dev.current ? _s.t('sync.signOut') : _s.t('sync.revokeSession')),
                               ),
                             ],
                           ),
@@ -2120,7 +2119,7 @@ class _SyncPageState extends State<SyncPage> {
           else
             ctrl.syncRevisions.isEmpty
                 ? Text(
-                    '暂无历史快照',
+                    _s.t('sync.noRevisions'),
                     style: TextStyle(color: c.textMuted, fontSize: 12.5),
                   )
                 : Column(
@@ -2150,7 +2149,7 @@ class _SyncPageState extends State<SyncPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      'rev-${rev.revision} · 协议 v${rev.schemaVersion} · 密钥 v${rev.keyVersion}',
+                                      _s.t('sync.revisionMeta').replaceAll('{revision}', rev.revision.toString()).replaceAll('{schema}', rev.schemaVersion.toString()).replaceAll('{key}', rev.keyVersion.toString()),
                                       style: TextStyle(
                                         color: c.textPrimary,
                                         fontSize: 13,
@@ -2158,7 +2157,7 @@ class _SyncPageState extends State<SyncPage> {
                                       ),
                                     ),
                                     Text(
-                                      '${_formatIso(rev.createdAt)}${rev.createdByDeviceName != null ? ' · 设备 ${rev.createdByDeviceName}' : ''}',
+                                      '${_formatIso(rev.createdAt)}${rev.createdByDeviceName != null ? _s.t('sync.revisionDeviceSuffix').replaceAll('{name}', rev.createdByDeviceName!) : ''}',
                                       style: TextStyle(
                                         color: c.textMuted,
                                         fontSize: 11.5,
@@ -2172,7 +2171,7 @@ class _SyncPageState extends State<SyncPage> {
                                     ? null
                                     : () =>
                                         ctrl.syncRestoreRevision(rev.revision),
-                                child: const Text('恢复此版本'),
+                                child: Text(_s.t('sync.restoreRevision')),
                               ),
                             ],
                           ),
@@ -2190,7 +2189,7 @@ class _SyncPageState extends State<SyncPage> {
                                   ? const OrbitMini3dIndicator(size: 13)
                                   : const Icon(LucideIcons.chevronsDown, size: 13.5),
                               label: Text(
-                                ctrl.syncRevisionsLoadingMore ? '正在加载更多...' : '加载更多历史快照',
+                                ctrl.syncRevisionsLoadingMore ? _s.t('sync.loadingMore') : _s.t('sync.loadMoreRevisions'),
                               ),
                             ),
                           ),
@@ -2205,13 +2204,13 @@ class _SyncPageState extends State<SyncPage> {
   String _entityLabel(String type) {
     switch (type) {
       case 'server':
-        return 'SSH 主机';
+        return _s.t('sync.entityHost');
       case 'group':
-        return '分组';
+        return _s.t('sync.entityGroup');
       case 'tunnel':
-        return '隧道';
+        return _s.t('sync.entityTunnel');
       case 'preferences':
-        return '同步偏好';
+        return _s.t('sync.entityPrefs');
       default:
         return type;
     }
