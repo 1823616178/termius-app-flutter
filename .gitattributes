@@ -1,1 +1,2 @@
 app/scripts/*.sh text eol=lf
+.cnb/scripts/*.sh text eol=lf
