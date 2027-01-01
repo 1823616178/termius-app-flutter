@@ -42,7 +42,7 @@ alignment for Android 15 and newer devices. They produce split per-ABI APKs
 ## CNB 云原生构建（Windows / Android / Linux）
 
 `.cnb.yml` 提供与 GitHub Actions 等价的 CNB 打包流水线，环境镜像由仓库内的
-`.cnb/Dockerfile` 构建（Flutter 3.50.1、Android SDK 36 / build-tools 36.0.0 /
+`.cnb/Dockerfile` 构建（Flutter 3.50.4、Android SDK 36 / build-tools 36.0.0 /
 NDK 28.2.13676358、Rust stable、JDK 21 与 GTK 桌面依赖），版本与
 `.github/workflows` 保持一致。
 
@@ -63,7 +63,7 @@ NDK 28.2.13676358、Rust stable、JDK 21 与 GTK 桌面依赖），版本与
 - **Android / Linux** 使用 CNB 官方 amd64 构建节点，工具链由 `.cnb/Dockerfile` 提供，
   首次使用或 Dockerfile 变更时会构建镜像（约 8 分钟），之后命中镜像缓存直接复用。
 - **Windows / MSI** 需要根组织自托管 Windows 构建节点（`runner.namespace: group`，
-  `tags: [windows]`），节点需预装 Flutter 3.50.1、Rust（MSVC）、
+  `tags: [windows]`），节点需预装 Flutter 3.50.4、Rust（MSVC）、
   带 C++/CMake 的 Visual Studio 与 .NET SDK。节点离线时 `windows-*` 流水线在
   Prepare 阶段失败（这是预期行为，不影响 Android / Linux 两条流水线）。
 - Android release 签名通过 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、

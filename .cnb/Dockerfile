@@ -2,7 +2,7 @@
 # 版本与 .github/workflows 中 GitHub Actions 使用的版本保持一致。
 FROM debian:trixie-slim
 
-ARG FLUTTER_VERSION=3.50.1
+ARG FLUTTER_VERSION=3.50.4
 ARG ANDROID_CMD_TOOLS=commandlinetools-linux-17093898_latest.zip
 ARG ANDROID_PLATFORM=android-36
 ARG ANDROID_BUILD_TOOLS=36.0.0

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CNB 构建容器内共用的工具链环境变量（版本与 .github/workflows 保持一致）。
 
-export FLUTTER_VERSION="${FLUTTER_VERSION:-3.50.1}"
+export FLUTTER_VERSION="${FLUTTER_VERSION:-3.50.4}"
 export ANDROID_NDK_VERSION="${ANDROID_NDK_VERSION:-28.2.13676358}"
 export FLUTTER_ROOT="${FLUTTER_ROOT:-/opt/flutter}"
 export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
