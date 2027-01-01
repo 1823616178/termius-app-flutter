@@ -1,6 +1,8 @@
 # 剑来（Graphite Orbit）— Rust + Flutter 桌面版（SSH / SFTP）
 
-基于 **Rust 异步核心（`russh` + `russh-sftp` + `alacritty_terminal` + `rusqlite`）** 与 **Flutter Windows/Linux/macOS 原生桌面 UI** 构建的轻量级 SSH / SFTP 终端工作台。
+基于 **Rust 异步核心（`russh` + `russh-sftp` + `alacritty_terminal` + `rusqlite`）** 与 **Flutter Windows/Linux 原生桌面 UI** 构建的轻量级 SSH / SFTP 终端工作台（Android 端同样可用）。
+
+> macOS 目录仅保留 Flutter 工程骨架，缺少 Rust FFI 动态库构建与系统密钥环集成，尚未作为发布目标。
 
 ## 核心架构优势
 
@@ -12,7 +14,7 @@
 
 ```text
 G:\code\termius-app-flutter
-├── rust/                    # Rust Workspace（orbit-core / orbit-vt / orbit-ssh / orbit-sftp / orbit-ffi）
+├── rust/                    # Rust Workspace（orbit-core / orbit-vt / orbit-ssh / orbit-local / orbit-sftp / orbit-sync / orbit-ffi）
 ├── app/                     # Flutter 桌面端（dart:ffi 零拷贝桥接 + 自绘终端视口 + SFTP 抽屉）
 └── doc/                     # 架构设计与路线图文档
 ```
