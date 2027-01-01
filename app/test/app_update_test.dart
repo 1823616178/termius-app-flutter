@@ -174,6 +174,19 @@ void main() {
         parseSha256Checksum(sample, expectedFileName: 'Graphite-Orbit-1.2.0-x64.msi'),
         'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
       );
+      // A checksum file listing several files must never yield another file's digest.
+      expect(
+        parseSha256Checksum(sample, expectedFileName: 'Graphite-Orbit-1.2.0-arm64.deb'),
+        isNull,
+      );
+      // A bare digest without a file name is still usable.
+      expect(
+        parseSha256Checksum(
+          'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  \n',
+          expectedFileName: 'Graphite-Orbit-1.2.0-x64.msi',
+        ),
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      );
     });
   });
 
@@ -288,6 +301,67 @@ void main() {
       serveNotFound = true;
       expect(await service.fetchLatestRelease(), isNull);
       }, _DirectHttpOverrides());
+    });
+
+    test('refuses plain-HTTP installers and releases without a checksum', () async {
+      final tempDir = Directory.systemTemp.createTempSync('orbit-update-policy-');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final service = AppUpdateService(
+        currentVersion: '1.0.0',
+        operatingSystem: 'windows',
+        updatesDirResolver: () async => tempDir,
+      );
+      const sha =
+          'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+
+      const insecure = AppReleaseInfo(
+        tagName: 'v1.2.0',
+        version: '1.2.0',
+        title: 'v1.2.0',
+        notes: '',
+        htmlUrl: 'https://example.com/releases/tag/v1.2.0',
+        publishedAt: '2026-12-03T08:00:00Z',
+        installerAsset: AppReleaseAsset(
+          name: 'Graphite-Orbit-1.2.0-x64.msi',
+          downloadUrl: 'http://example.com/Graphite-Orbit-1.2.0-x64.msi',
+          size: 10,
+          sha256: sha,
+        ),
+      );
+      await expectLater(
+        service.downloadInstaller(insecure),
+        throwsA(
+          isA<AppUpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('HTTPS'),
+          ),
+        ),
+      );
+
+      const noChecksum = AppReleaseInfo(
+        tagName: 'v1.2.0',
+        version: '1.2.0',
+        title: 'v1.2.0',
+        notes: '',
+        htmlUrl: 'https://example.com/releases/tag/v1.2.0',
+        publishedAt: '2026-12-03T08:00:00Z',
+        installerAsset: AppReleaseAsset(
+          name: 'Graphite-Orbit-1.2.0-x64.msi',
+          downloadUrl: 'https://example.com/Graphite-Orbit-1.2.0-x64.msi',
+          size: 10,
+        ),
+      );
+      await expectLater(
+        service.downloadInstaller(noChecksum),
+        throwsA(
+          isA<AppUpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('SHA-256'),
+          ),
+        ),
+      );
     });
   });
 
