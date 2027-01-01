@@ -98,7 +98,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add app/pubspec.yaml
+          git add app/pubspec.yaml app/lib/utils/app_update_service.dart
           git diff --cached --quiet && {
             echo 'Version bump did not change app/pubspec.yaml' >&2
             exit 1
@@ -107,9 +107,68 @@ jobs:
           git tag --annotate "$RELEASE_TAG" --message "Release $RELEASE_TAG"
           git push origin "HEAD:$GITHUB_REF_NAME" "$RELEASE_TAG"
 
+  verify:
+    name: Rust & Flutter CI (release tag)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang \
+            cmake \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            liblzma-dev \
+            libssl-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run Rust workspace unit tests
+        working-directory: rust
+        run: cargo test --workspace --lib
+
+      - name: Build Rust FFI library for Flutter tests
+        working-directory: rust
+        run: cargo build -p orbit-ffi --release
+
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Run Flutter analyze
+        working-directory: app
+        run: flutter analyze
+
+      - name: Run Flutter test suite
+        working-directory: app
+        run: flutter test
+
   linux:
     name: Build Linux DEB
-    needs: prepare
+    needs: [prepare, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -168,7 +227,7 @@ jobs:
 
   android:
     name: Build Android APK & App Bundle
-    needs: prepare
+    needs: [prepare, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -282,7 +341,7 @@ jobs:
 
   windows:
     name: Build Windows MSI
-    needs: prepare
+    needs: [prepare, verify]
     uses: ./.github/workflows/build-windows.yml
     with:
       checkout_ref: ${{ needs.prepare.outputs.tag }}
