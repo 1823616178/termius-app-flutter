@@ -475,6 +475,12 @@ pub unsafe extern "C" fn orbit_set_device_vault_key(
 }
 
 fn send_owned_bytes(bytes: Vec<u8>) -> (*const u8, isize) {
+    // A zero-length Box::into_raw pointer cannot be reclaimed through
+    // `orbit_free_bytes` (which ignores len <= 0), so hand back a null pointer
+    // instead of a leaked allocation.
+    if bytes.is_empty() {
+        return (std::ptr::null(), 0);
+    }
     let boxed: Box<[u8]> = bytes.into_boxed_slice();
     let len = boxed.len() as isize;
     let ptr = Box::into_raw(boxed) as *const u8;
@@ -903,6 +909,14 @@ async fn dispatch(core: &CoreState, method: &str, payload: Value) -> Result<Valu
     let events: EventSink = Arc::new(move |ev| emit_event(&callbacks, ev));
 
     match method {
+        "diagnosticsInfo" => {
+            let path = core.diagnostics.path();
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            Ok(json!({
+                "path": path.to_string_lossy(),
+                "sizeBytes": size,
+            }))
+        }
         "bootstrap" => {
             let hosts = core.db.list_hosts()?;
             let groups = core.db.list_groups()?;
